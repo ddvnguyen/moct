@@ -204,6 +204,15 @@ finds the script either beside itself (the installed layout) or at
 `../tier-pick-audit/tier-difficulty` (the repo layout). Override with
 `--difficulty-script <path>` or `TIER_DIFFICULTY_PATH`.
 
+**Same facts as the standalone tool.** `fetch_issues()` requests `properties`
+with `--resolve-properties` (an unset card returns `[]`) plus `labels` and
+`parent_issue_id`; the risk-label and epic-parent rules therefore fire exactly
+as they do in `tier-difficulty`. Backlog cards are read separately *for the
+child count only* and are never write candidates (`--apply` still touches only
+todo/planing_2/in_progress). A row whose `properties` key is missing or is not
+a list is reported `properties_unreadable` and skipped — never mistaken for an
+unset card.
+
 **Scope is narrower than the standalone tool.** Only `todo`, `planing_2` and
 `in_progress` cards with neither field present are written. A card with any
 existing value — including the 1/1 a previous tick derived — is skipped with
@@ -221,18 +230,24 @@ tier-difficulty --unset --ledger /mnt/workspace/tier-difficulty/ledger.json
 
 **Bound and fail open.** `--max-difficulty-writes N` (default 10) caps property
 writes per pass; a card that does not fit the remaining budget is reported
-`cap` and picked up on a later tick. A missing script, unreadable ledger, CLI
-error or timeout (`--difficulty-script`, `TIER_DIFFICULTY_PATH`, 15 s write
-timeout) only adds an error to the report — routing, sweep output and the exit
-code are unchanged. The full JSON carries
+`cap` and picked up on a later tick. The ledger is proven writable *before*
+the first card is touched (an unwritable ledger means zero writes), and it is
+saved after every landed write, so an exception later in the pass cannot lose
+the rollback entry for writes that already happened. A missing script,
+unreadable ledger, CLI error or timeout (`--difficulty-script`,
+`TIER_DIFFICULTY_PATH`, 15 s write timeout) only adds an error to the report —
+routing, sweep output and the exit code are unchanged. The full JSON carries
 `difficulty: {status, apply, cap, ledger, script, set[], skipped[], errors[],
 would_set[], counts{}}`; without `--apply` it is `status: "not-applied"` and
 nothing is written.
 
 The seeded offline cases (`difficulty-*` in `orch-sweep.test.sh`) cover dry-run
 purity, existing values untouched, the per-pass cap, a failed write, a missing
-script, ledger rollback by the real `tier-difficulty --unset`, and unchanged
-board/routing when the hook runs inside a sweep.
+script, ledger rollback by the real `tier-difficulty --unset`, unchanged
+board/routing in a sweep, the real `fetch_issues()` path through a `multica`
+shim that honours `--fields` / `--resolve-properties` (label and epic-parent
+derivation, valued and unreadable rows skipped), an unwritable ledger causing
+zero writes, and a mid-apply exception keeping the landed ledger entries.
 
 ## Stuck-list triggers (M-268, deterministic, no LLM judgment)
 

@@ -317,12 +317,16 @@ def fetch_issues():
     # (in_progress + gate-waiting + assigned todos + blocked/waiting/review for
     # the M-392 invariant pass) can exceed that. Still cheap: 6 list calls.
     # `description` + `metadata` feed the v2 ref scan and `block_kind`; they
-    # ride this call instead of one `issue get` per card.
+    # ride this call instead of one `issue get` per card. M-676: properties,
+    # labels and parent_issue_id are read with the same flags as tier-difficulty
+    # (--resolve-properties turns properties into a list of {name,value}); an
+    # unset card comes back as [], so a missing key is never read as "unset".
     issues, seen, errors = [], set(), []
     for st in ("in_progress", "planing_2", "todo", "blocked", "wait_for_decision",
                "agent_review_deploy"):
         d = sh_json(["multica", "issue", "list", "--output", "json", "--status", st,
-                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata"])
+                     "--resolve-properties",
+                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata,properties,labels,parent_issue_id"])
         if isinstance(d, dict) and "__error__" in d:
             errors.append({"status": st, "error": d["__error__"]})
             continue
@@ -694,6 +698,19 @@ def load_difficulty_module(path=None):
         return None, None, "script_load_failed:%s" % repr(exc)[:150]
 
 
+def difficulty_children():
+    """Backlog cards, read only to feed tier-difficulty's epic-parent rule.
+
+    The board fetch intentionally excludes backlog, but tier-difficulty counts
+    non-closed children from one full list pass. Read backlog here and pass it
+    to the hook for the child count only — never as write candidates.
+    """
+    d = sh_json(["multica", "issue", "list", "--output", "json", "--status", "backlog",
+                 "--fields", "id,parent_issue_id,status", "--limit", "100", "--offset", "0"])
+    rows = d if isinstance(d, list) else (d.get("issues", []) if isinstance(d, dict) else [])
+    return [r for r in rows if isinstance(r, dict)]
+
+
 class DifficultySource:
     """tier-difficulty Source over the issues this sweep pass already read.
 
@@ -728,7 +745,10 @@ class DifficultySource:
         if op == "set":
             args += ["--value", str(value)]
         args += ["--output", "json"]
-        rc, out, err = sh(args, timeout=self.timeout)
+        try:
+            rc, out, err = sh(args, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001 - a write error is a report, not a crash
+            rc, out, err = 1, "", repr(exc)[:200]
         self.calls.append({"op": op, "issue_id": issue_id, "name": name,
                            "value": value, "rc": rc})
         return rc, out, err
@@ -740,15 +760,50 @@ class DifficultySource:
         return self._write("unset", issue_id, name)
 
 
+class DifficultySourceView:
+    """Delegate writes to an injected Source, but make its reads authoritative.
+
+    Validation of `properties` must hold even when a caller injects a source:
+    a row we could not read is never handed to tier-difficulty as "unset".
+    """
+
+    def __init__(self, delegate, issues):
+        self._delegate = delegate
+        self._issues = issues
+        for attr in ("calls", "writes"):  # keep write traces visible on the view
+            if hasattr(delegate, attr):
+                setattr(self, attr, getattr(delegate, attr))
+
+    def issues(self):
+        return self._issues
+
+    def runs(self, ref):
+        return self._delegate.runs(ref)
+
+    def pull_requests(self, ref):
+        return self._delegate.pull_requests(ref)
+
+    def prop_set(self, issue_id, name, value):
+        return self._delegate.prop_set(issue_id, name, value)
+
+    def prop_unset(self, issue_id, name):
+        return self._delegate.prop_unset(issue_id, name)
+
+
 def difficulty_backfill(issues, apply=False, cap=DIFFICULTY_WRITES_DEFAULT,
-                        ledger_path=None, script_path=None, source=None):
+                        ledger_path=None, script_path=None, source=None, children=None):
     """Fill difficulty fields on untouched cards. Always returns a report.
 
     Scope is deliberately narrower than tier-difficulty's own --apply: only
     todo/planing_2/in_progress cards with BOTH fields unset. An existing value
     (including a 1/1 the tool derived itself on an earlier pass) is never
     changed, so the resolver always sees the first derived value as the card's
-    baseline and rollback stays exact.
+    baseline and rollback stays exact. `children` are backlog cards used only
+    for the epic-parent rule; they are never write candidates.
+
+    `issues` must come from fetch_issues() with --resolve-properties: an unset
+    card has `properties: []`, so a missing/non-list field is reported as
+    unreadable instead of being mistaken for "unset".
     """
     ledger_path = ledger_path or DIFFICULTY_LEDGER_DEFAULT
     result = {"status": "not-applied", "apply": bool(apply), "cap": cap,
@@ -769,9 +824,26 @@ def difficulty_backfill(issues, apply=False, cap=DIFFICULTY_WRITES_DEFAULT,
         result["status"] = "ledger_unreadable"
         result["errors"].append({"reason": repr(exc)[:200]})
         return result
-    src = source or DifficultySource(issues)
+    # Validate the shape tier-difficulty expects. With --resolve-properties an
+    # unset card has `properties: []`; a missing key or a map means we could
+    # not read the card at all, never that its fields are unset.
+    unreadable, readable = [], []
+    for issue in issues:
+        props = issue.get("properties")
+        if ("properties" not in issue or not isinstance(props, list)
+                or any(not isinstance(p, dict) for p in props)):
+            unreadable.append(issue)
+        else:
+            readable.append(issue)
+    for issue in unreadable:
+        result["skipped"].append({"card": issue.get("identifier") or issue.get("id"),
+                                  "reason": "properties_unreadable"})
+    read_rows = readable + list(children or [])
+    src = DifficultySource(read_rows) if source is None else DifficultySourceView(source, read_rows)
     try:
         rows = module.build_plan(src, False, False, ledger)
+        # Backlog rows exist only to feed the epic-parent child count.
+        rows = [r for r in rows if r.get("status") != "backlog"]
     except Exception as exc:  # noqa: BLE001
         result["status"] = "plan_failed"
         result["errors"].append({"reason": repr(exc)[:200]})
@@ -833,22 +905,36 @@ def difficulty_backfill(issues, apply=False, cap=DIFFICULTY_WRITES_DEFAULT,
     result["status"] = "ok"
     if not chosen:
         return result
+    def save_ledger_now():
+        module.save_ledger(ledger_path, ledger)
+
     try:
         os.makedirs(os.path.dirname(ledger_path) or ".", exist_ok=True)
-    except OSError as exc:
+        # Preflight: prove the rollback ledger is writable BEFORE any card is
+        # touched. An unwritable ledger means zero writes, not a partial board.
+        save_ledger_now()
+    except Exception as exc:  # noqa: BLE001
         result["status"] = "ledger_unwritable"
         result["errors"].append({"reason": repr(exc)[:200]})
         return result
     try:
-        applied, errors = module.apply_plan(src, rows, ledger, ledger_path)
+        # on_write saves after each landed write, so a later exception cannot
+        # lose the rollback entry for a write that already happened.
+        applied, errors = module.apply_plan(src, rows, ledger, ledger_path,
+                                            on_write=save_ledger_now)
     except Exception as exc:  # noqa: BLE001 - a failed write never fails the tick
         result["status"] = "apply_failed"
         result["errors"].append({"reason": repr(exc)[:200]})
-        # Report writes that already landed before the failure; the ledger may
-        # not have been saved, but the report must not claim nothing happened.
+        # Report the writes that landed before the failure. DifficultySource
+        # records call results; a test source may only record the tuple.
+        calls = getattr(src, "calls", None)
+        if not calls and hasattr(src, "writes"):
+            calls = [{"op": w[0], "issue_id": w[1], "name": w[2],
+                      "value": w[3] if len(w) > 3 else None, "rc": 0}
+                     for w in src.writes]
         result["set"] = [
             {"card": c.get("issue_id"), "field": c.get("name"), "to": c.get("value")}
-            for c in getattr(src, "calls", [])
+            for c in (calls or [])
             if isinstance(c, dict) and c.get("op") == "set" and c.get("rc", 0) == 0
         ]
         return result
@@ -1400,10 +1486,17 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     # tier-difficulty install only adds an error report, never routing or a
     # non-zero exit.
     try:
+        # Backlog is not on the board, but tier-difficulty's epic-parent rule
+        # counts its children. Read it for the count only, never as a write
+        # candidate; a failed read just loses that one signal.
+        child_rows = difficulty_children() if difficulty_apply else []
+    except Exception:  # noqa: BLE001
+        child_rows = []
+    try:
         difficulty = difficulty_backfill(
             issues, apply=difficulty_apply, cap=difficulty_cap,
             ledger_path=difficulty_ledger, script_path=difficulty_script,
-            source=difficulty_source)
+            source=difficulty_source, children=child_rows)
     except Exception as exc:  # noqa: BLE001 - belt and braces for the tick
         difficulty = {"status": "error", "apply": bool(difficulty_apply),
                       "cap": difficulty_cap, "ledger": difficulty_ledger or DIFFICULTY_LEDGER_DEFAULT,

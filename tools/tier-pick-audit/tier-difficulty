@@ -476,8 +476,13 @@ def build_plan(source, with_runs, with_prs, ledger):
 # apply / rollback
 # --------------------------------------------------------------------------- #
 
-def apply_plan(source, rows, ledger, ledger_path):
-    """Writes every row actioned 'set'. Returns (applied, errors)."""
+def apply_plan(source, rows, ledger, ledger_path, on_write=None):
+    """Writes every row actioned 'set'. Returns (applied, errors).
+
+    `on_write`, when given, is called after each successful property write and
+    ledger update. Callers that need crash-safe rollback (orch-sweep) save the
+    ledger there instead of waiting for the single write at the end.
+    """
     applied, errors = [], []
     entries = ledger.setdefault("entries", [])
     for row in rows:
@@ -517,6 +522,8 @@ def apply_plan(source, rows, ledger, ledger_path):
                     "%Y-%m-%dT%H:%M:%SZ")
             applied.append({"card": row["identifier"], "field": name,
                             "from": row["current"][name], "to": want})
+            if on_write is not None:
+                on_write()
     if ledger_path and (applied or True):
         save_ledger(ledger_path, ledger)
     return applied, errors
