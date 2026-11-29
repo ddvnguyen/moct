@@ -158,6 +158,42 @@ with tempfile.TemporaryDirectory(dir=HERE) as folder:
         [os.path.join(folder, "a.jsonl")], SINCE, UNTIL, ["a.jsonl"])
     check("exclude path", (len(excluded_runs), excluded_sessions), (0, 0))
 
+# --- inject-header run splitting (M-664 review) -----------------------------
+INJECT = "## MOCT memory (pre-run inject)\n\n#### [convention] foo\n\n"
+check("inject + comment", mod.classify_trigger(INJECT + CODING +
+      "Your assigned issue ID is: abc\n\n[NEW COMMENT] hi\n"), "comment")
+# A quoted [NEW COMMENT] in the memory block must not win over the real prompt.
+QUOTED = (INJECT.replace("foo", "[NEW COMMENT] quoted") + CODING +
+          "Your assigned issue ID is: abc\n")
+check("quoted marker ignored", mod.classify_trigger(QUOTED), "assignment")
+# Header only quoted mid-text does not start a run.
+check("quoted header unknown", mod.classify_trigger("prefix\n" + INJECT + CODING +
+      "Your assigned issue ID is: abc\n"), "unknown")
+
+# Transcript whose second prompt carries the inject header splits into two runs.
+with tempfile.TemporaryDirectory(dir=HERE) as folder:
+    recs = [
+        {"type": "api-request-blob", "message": {"content": [{"type": "text", "text": BRIEF}]}},
+        user("2026-11-16T00:00:00Z", CODING + "Your assigned issue ID is: abc\n"),
+        assistant("2026-11-16T00:01:00Z", "r1", "claude-sonnet-5-5",
+                  {"input_tokens": 10, "cache_creation": {"ephemeral_1h_input_tokens": 100}}),
+        user("2026-11-16T00:05:00Z", INJECT + CODING +
+             "Your assigned issue ID is: abc\n\n[NEW COMMENT] hi\n"),
+        assistant("2026-11-16T00:06:00Z", "r2", "claude-sonnet-5-5",
+                  {"input_tokens": 20, "cache_creation": {"ephemeral_1h_input_tokens": 200}}),
+    ]
+    path = write("inject.jsonl", recs, folder)
+    runs, sessions, unknown = mod.read_sessions([path], SINCE, UNTIL, [])
+    check("inject split runs", [r["trigger"] for r in runs], ["assignment", "comment"])
+    check("inject split count", len(runs), 2)
+    # per_run sums equal totals
+    report = mod.summarize(runs, sessions, unknown, SINCE, UNTIL, "fixture", [])
+    pr = report["per_run"]
+    check("per_run count", len(pr), 2)
+    check("per_run req sum", sum(r["requests"] for r in pr), report["requests"])
+    approx("per_run cost sum", sum(r["cost"] for r in pr), report["totals"]["cost"])
+    check("no runs_detail", "runs_detail" not in report, True)
+
 # --- baseline check logic --------------------------------------------------
 report = {"totals": {"cost": 336.5,
                      "shares": {"w1": 0.718, "rd": 0.167, "out": 0.113}}}

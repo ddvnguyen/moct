@@ -85,8 +85,10 @@ def trigger_match(text):
     """
     if not text:
         return None
-    header_pos = text.find(INJECT_HEADER)
-    search_from = header_pos if header_pos >= 0 else 0
+    # Only treat the inject header as such when it is at the very start of the
+    # message; a quoted copy mid-text must not start a run.
+    header_pos = 0 if text.startswith(INJECT_HEADER) else -1
+    search_from = 0 if header_pos >= 0 else 0
     for match in TRIGGER_LINE_RE.finditer(text):
         if match.start() < search_from:
             continue
@@ -334,7 +336,6 @@ def summarize(runs, session_count, unknown, since, until, pattern, excluded):
         "by_agent_trigger": {f"{agent} / {trigger}": dict(value)
                              for (agent, trigger), value in sorted(by_pair.items())},
         "per_run": per_run,
-        "runs_detail": per_run,
     }
     report["totals"]["shares"] = shares(total)
     return report
