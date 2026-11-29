@@ -97,9 +97,14 @@ LEADER_SCOPE = "Leader decision 01a1b51a (2026-11-07): observed-signal ledger, r
 # The server's `stall_resume_reclaim` point observes a claim-path redelivery of
 # a dispatched task, not the board card decision. That decision is this sweep's
 # board[].action/reason. The shadow observes it without touching the output:
-# one noul question per stalled card, logged to a side-channel JSONL file.
+# one noul question per observed card, logged to a side-channel JSONL file.
+# M-675: the question is neutral about "stall" and versioned in every row.
 JEV_SHADOW_ACTIONS = ("resumable", "wakeup-pending", "cooldown-routing")
 JEV_SHADOW_QUESTION_KEY = "needs_resume"
+# M-675: the neutral question and its plain-word resume policy replaced the
+# leading "stalled card" wording. Bump on any question/criteria change so an
+# older week of rows is never compared with the new wording.
+JEV_SHADOW_QUESTION_VERSION = 2
 JEV_SHADOW_THRESHOLD = 0.5
 JEV_SHADOW_DEFAULT_DIR = "/mnt/workspace/orch-shadow"
 JEV_SHADOW_DEFAULT_ENV = os.path.expanduser("~/.local/share/multica/.env")
@@ -996,6 +1001,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         selected = selected[:max_cards]
 
     board, checked = [], 0
+    # M-675: shadow-only facts the resume policy needs. Kept off the board so
+    # the sweep's stdout is byte-identical with the flag on or off.
+    jev_facts = {}
     sig_detections = {}
     tcache, chcache = {}, {}  # M-284 r1: target-issue statuses, children statuses
     for i in selected:
@@ -1017,6 +1025,12 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         idle = idle_minutes(i.get("last_activity_at"))
         live_w, wdetail = wakeup_liveness(wakeups, key, idle, t_start, tcache, chcache)
         wpending = [w for w in wakeups if w.get("enabled") and not w.get("disabled_at")]
+        jev_facts[key] = {
+            "wakeup_fired": any((w.get("fire_count") or 0) > 0 for w in wpending),
+            "wakeup_age_hours": max(
+                (a for a in (wakeup_age_hours(w, t_start) for w in wpending)
+                 if a is not None), default=None),
+        }
         row = agent_row.get(i.get("assignee_id"), {})
         acct_state = row_state(row, t_start) if row else None
         cw = prs_for_card(key, all_prs)
@@ -1231,7 +1245,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     if jev_opts and jev_opts.get("enabled"):
         try:
             jev_shadow(board, {i.get("identifier"): i.get("assignee_type") for i in issues},
-                       jev_opts, http_fn=jev_http_fn)
+                       jev_opts, http_fn=jev_http_fn, facts=jev_facts)
         except Exception:  # noqa: BLE001 - observation must never fail a tick
             pass
     return {"board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
@@ -2558,9 +2572,26 @@ def jev_save_state(directory, state):
         pass
 
 
-def jev_shadow_state(entry, assignee_type=None):
-    """Structured metadata only: no title, body, comment or error text."""
+def jev_shadow_state(entry, assignee_type=None, facts=None):
+    """Structured metadata only: no title, body, comment or error text.
+
+    M-675: include the facts the resumed-run policy needs — whether a wakeup
+    has fired / how old it is, whether any wakeup is dead or stale, and
+    whether the card's account is cooling. ``facts`` is the slim map the
+    sweep builds from its raw wakeups (never part of the printed board);
+    the board entry's metadata is the fallback so direct callers see them.
+    """
     idle = entry.get("activity_minutes")
+    facts = facts if isinstance(facts, dict) else {}
+    detail = [d for d in (entry.get("wakeup_detail") or []) if isinstance(d, dict)]
+    fired = facts.get("wakeup_fired", entry.get(
+        "wakeup_fired", any(bool(d.get("fired")) for d in detail)))
+    age = facts.get("wakeup_age_hours", entry.get("wakeup_age_hours"))
+    if age is None:
+        ages = [d.get("age_hours") for d in detail
+                if isinstance(d.get("age_hours"), (int, float))]
+        age = max(ages) if ages else None
+    cooling = facts.get("account_cooling", entry.get("account_state") == "cooling")
     return {
         "decision": "stall_resume_card",
         "issue": {
@@ -2569,6 +2600,11 @@ def jev_shadow_state(entry, assignee_type=None):
             "idle_minutes": int(idle) if isinstance(idle, (int, float)) else 0,
             "has_live_run": bool(entry.get("active_run")),
             "wakeup_pending": bool(entry.get("wakeup_pending")),
+            "wakeup_fired": bool(fired),
+            "wakeup_age_hours": round(float(age), 1) if isinstance(age, (int, float)) else None,
+            "wakeup_dead": any(d.get("live") is False for d in detail),
+            "wakeup_stale": any(d.get("dead_reason") == "condition-stale" for d in detail),
+            "account_cooling": bool(cooling),
             "open_pr": any((p.get("state") or "").upper() == "OPEN"
                            for p in (entry.get("prs") or []) if isinstance(p, dict)),
             "failure_class": entry.get("failure_class"),
@@ -2577,17 +2613,34 @@ def jev_shadow_state(entry, assignee_type=None):
 
 
 def jev_shadow_payload(state, model):
-    """The exact {state, model, questions} shape of server/internal/jev."""
+    """The exact {state, model, questions} shape of server/internal/jev.
+
+    M-675: a neutral question — no "stalled" wording — that asks whether the
+    operator should start a new run. The criteria state the sweep's resume
+    policy in plain words using the sweep's own idle thresholds, without
+    naming the sweep's computed action and without leaking action/reason/
+    expected into the request.
+    """
     return {
         "state": state,
         "model": model,
         "questions": {
             JEV_SHADOW_QUESTION_KEY: {
                 "type": "noul",
-                "instructions": "This stalled board card has no active run. Should it be resumed now?",
+                "instructions": "Should the operator start a new run for this card now?",
                 "criteria": {
-                    "true": "resume this card now",
-                    "false": "leave this card parked; do not resume it now",
+                    "true": (
+                        "Yes: nothing else will move this card now. There is no pending "
+                        "wakeup that will fire, no recent activity (the card has been idle "
+                        f"for more than {IDLE_THRESHOLD_MIN} minutes), and no account "
+                        "cooling period in effect. Yes also when its only wakeups are dead "
+                        f"or stale (they have not fired within {STALE_WAKEUP_HOURS} hours)."
+                    ),
+                    "false": (
+                        "No: a live wakeup, recent activity (idle for at most "
+                        f"{IDLE_THRESHOLD_MIN} minutes), or an account cooldown already "
+                        "covers this card."
+                    ),
                 },
             }
         },
@@ -2681,7 +2734,7 @@ def jev_log(directory, when, row):
         pass
 
 
-def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
+def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None, facts=None):
     """Observe board[].action for stalled cards. No board/output/exit changes."""
     if not opts or not opts.get("enabled"):
         return {"enabled": False, "calls": 0, "skipped": 0}
@@ -2722,7 +2775,9 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
            time.monotonic() >= deadline:
             skipped += 1
             continue
-        state_payload = jev_shadow_state(entry, (assignee_types or {}).get(card))
+        state_payload = jev_shadow_state(
+            entry, (assignee_types or {}).get(card),
+            facts=(facts or {}).get(card))
         result = jev_shadow_call(state_payload, model, api_base, key, call_timeout,
                                  http_fn=http_fn)
         calls += 1
@@ -2739,6 +2794,7 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
             "agreed": (answer == expected) if answer else None,
             "error_kind": error_kind, "model": result.get("model"),
             "latency_ms": result.get("latency_ms"), "state": state_payload,
+            "question_version": JEV_SHADOW_QUESTION_VERSION,
         })
     # Persist even when this pass made no call: episode closures and an open
     # 429 breaker must survive to the next tick.
@@ -2747,11 +2803,17 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
 
 
 def jev_report(directory, days=7, now_fn=None):
-    """Agreement per action from the UTC day JSONL files."""
+    """Agreement per action, grouped by question version.
+
+    M-675: rows written before the neutral question carry no version and are
+    counted as v1; the new wording writes version 2. The two are never mixed
+    in one agreement bucket, so a week of old wording cannot contaminate the
+    measurement of the new question.
+    """
     end = (now_fn or now)()
     paths = [os.path.join(directory, (end - timedelta(days=d)).strftime("%Y-%m-%d") + ".jsonl")
              for d in range(max(1, int(days)))]
-    actions, rows = {}, 0
+    versions, rows = {}, 0
     for path in paths:
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -2766,10 +2828,17 @@ def jev_report(directory, days=7, now_fn=None):
             if not isinstance(row, dict):
                 continue
             rows += 1
+            try:
+                version = int(row.get("question_version") or 1)
+            except (TypeError, ValueError):
+                version = 1
+            bucket = versions.setdefault(version, {"rows": 0, "actions": {}})
+            bucket["rows"] += 1
             action = row.get("action") or "unknown"
-            s = actions.setdefault(action, {"rows": 0, "resume": 0, "not_resume": 0,
-                                            "errors": 0, "compared": 0, "agreed": 0,
-                                            "latency_ms": 0, "models": {}})
+            s = bucket["actions"].setdefault(action, {
+                "rows": 0, "resume": 0, "not_resume": 0,
+                "errors": 0, "compared": 0, "agreed": 0,
+                "latency_ms": 0, "models": {}})
             s["rows"] += 1
             if row.get("error_kind"):
                 s["errors"] += 1
@@ -2789,11 +2858,14 @@ def jev_report(directory, days=7, now_fn=None):
             model = row.get("model")
             if isinstance(model, str) and model:
                 s["models"][model] = s["models"].get(model, 0) + 1
-    for s in actions.values():
-        s["agreement_pct"] = round(100.0 * s["agreed"] / s["compared"], 1) if s["compared"] else None
-        s["mean_latency_ms"] = round(s["latency_ms"] / s["rows"], 1) if s["rows"] else 0
-        del s["latency_ms"]
-    return {"files": sum(1 for p in paths if os.path.exists(p)), "rows": rows, "actions": actions}
+    for bucket in versions.values():
+        for s in bucket["actions"].values():
+            s["agreement_pct"] = (round(100.0 * s["agreed"] / s["compared"], 1)
+                                  if s["compared"] else None)
+            s["mean_latency_ms"] = round(s["latency_ms"] / s["rows"], 1) if s["rows"] else 0
+            del s["latency_ms"]
+    return {"files": sum(1 for p in paths if os.path.exists(p)), "rows": rows,
+            "versions": {str(v): versions[v] for v in sorted(versions)}}
 
 
 # --------------------------------------------------------------------- main

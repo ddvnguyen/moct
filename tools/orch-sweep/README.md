@@ -309,9 +309,22 @@ For every board card with no active run whose action is `resumable`,
 `wakeup-pending` or `cooldown-routing`, the shadow POSTs
 `{JEV_API_BASE}/systemone` with `{state, model, questions}` in the same shape
 as `server/internal/jev` in `multica-x`. `state` is structured metadata only
-(status, assignee type, idle minutes, run/wakeup/PR facts, failure class): no
-titles, bodies, comments or error text. One `noul` question asks whether the
-card should be resumed now; `noul >= 0.5` reads as `resume`.
+(status, assignee type, idle minutes, run/wakeup/PR facts, wakeup fired/age/dead/
+stale, account cooling, failure class): no titles, bodies, comments or error
+text. The slim wakeup facts are built from the sweep's own wakeups and passed
+to the shadow outside the board, so the printed sweep output stays identical
+with the flag on or off.
+
+Since M-675 the single `noul` question is neutral: "Should the operator start a
+new run for this card now?" — it never calls the card "stalled" and never sends
+the sweep's computed `action` / `reason` / `expected` in the request. Its
+criteria state the resume policy in plain words using the sweep's own
+thresholds (`IDLE_THRESHOLD_MIN`, `STALE_WAKEUP_HOURS`): `true` means nothing
+else will move the card (no pending wakeup, no recent activity, no cooling
+account) or its wakeup is dead/stale; `false` means a live wakeup, recent
+activity or a cooldown already covers it. `noul >= 0.5` reads as `resume`.
+The question wording is versioned (`question_version`, currently 2) so a week
+of the old leading wording can never be compared with the new one.
 
 Quota is deliberately shared in spirit with the server shadow: at most one
 call per (card, action) stall episode, a per-hour cap (`--jev-hour-cap`,
@@ -323,13 +336,16 @@ Rows go to UTC day files `<dir>/<YYYY-MM-DD>.jsonl` (default dir
 `/mnt/workspace/orch-shadow`, override with `--jev-shadow-dir`):
 `time`, `card`, `action`, `reason`, `expected`, `answer`, `agreed`,
 `error_kind`, `model`, `latency_ms`, `state` (the metadata-only payload sent
-to Jev). `expected` is `resume` for `resumable`
+to Jev), and `question_version` (2 for rows written after M-675; rows without
+the field count as version 1). `expected` is `resume` for `resumable`
 and `not_resume` for the other two actions, so agreement covers both classes.
 
-`--jev-report [--jev-report-days N]` prints agreement per action from those
-files. Offline seeded coverage is in `orch-sweep.test.sh` (`jev-*` cases:
-disabled, identical output, yes/no, cap, 429, episode dedupe, key redaction,
-sanitized state, timeout, report).
+`--jev-report [--jev-report-days N]` prints agreement per action grouped under
+`versions` (e.g. `"1"` / `"2"`); rows from different question versions are
+never mixed in one bucket. Offline seeded coverage is in `orch-sweep.test.sh`
+(`jev-*` cases: disabled, identical output, yes/no, cap, 429, episode dedupe,
+key redaction, sanitized state, timeout, report, versioned report, neutral
+payload, request leak, state facts).
 
 ## Deploy
 
