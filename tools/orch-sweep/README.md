@@ -179,7 +179,10 @@ From the sweep board, wake the Leader when ANY holds:
 - (b) card idle >2 h with a resume already tried
   (`orch_baseline.resume.<card>.count>=1`);
 - (c) card `blocked` >4 h;
-- (d) ≥3 cards share one `failure_class`/`reason` code.
+- (d) ≥3 cards share one **problem** code: any `failure_class`, or a `reason`
+  of `dead-wakeup` / `partial-stop` / `wakeup-stale` / `idle`. Healthy or
+  routing reasons (`run-live`, `fresh`, `live-wakeup`, `cooldown-routing`) do
+  not count — they do not mean a card needs committee action (M-649).
 
 Items are `{card, trigger, age_min, pr}`. The `hash` covers stable identity
 only (card+trigger+pr) — `age_min` drifts every minute and must not re-arm
