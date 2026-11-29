@@ -75,7 +75,7 @@ ddv-server:
 | Cache read share | 16.7% | 16.7% | ±1 point |
 | Output share | 11.3% | 11.3% | ±1 point |
 
-336 sessions, 893 runs, 6,352 requests. `1h writes` are 71.8% of cost but
+336 sessions, 1,009 runs, 6,352 requests (run count rose after fixing run splitting; cost unchanged). `1h writes` are 71.8% of cost but
 only ~10% of tokens; reads are 16.7% of cost and ~89% of tokens. This is why
 P0b (5-minute TTL) targets writes, not reads.
 
@@ -92,3 +92,6 @@ P0b (5-minute TTL) targets writes, not reads.
 - Requests are deduplicated by `requestId` per transcript, last assistant
   record wins (same rule as `replay.py`). A request split across two transcript
   files would be counted twice, which this cohort does not exhibit.
+- Subagent transcripts (nested `*/subagents/*.jsonl`) and sidechain records
+  (`isSidechain: true`) are excluded; in this window they account for 10
+  requests and about $0.02. Only top-level session transcripts are measured.

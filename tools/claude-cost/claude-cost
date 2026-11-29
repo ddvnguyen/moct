@@ -67,7 +67,33 @@ DEFAULT_UNTIL = "2026-11-29T15:00:00Z"
 BASELINE = {"cost": 337.6, "w1": 0.719, "rd": 0.167, "out": 0.113}
 
 AGENT_RE = re.compile(r"\*\*You are: ([^*\n]+)\*\*\s*\(ID: `([^`]+)`\)")
-TRIGGER_RE = re.compile(r"^You are running as a .+? for a Multica workspace\.", re.I)
+# Trigger line may be preceded by the "## MOCT memory (pre-run inject)" header,
+# so it is not always at position 0. Match it only at a line boundary, and only
+# after that inject header when one is present, so quoted prompts do not split
+# runs. Search semantics: use TRIGGER_LINE_RE.finditer and filter by position.
+TRIGGER_LINE_RE = re.compile(r"^You are running as a .+? for a Multica workspace\.", re.I | re.M)
+TRIGGER_RE = TRIGGER_LINE_RE
+INJECT_HEADER = "## MOCT memory (pre-run inject)"
+
+
+def trigger_match(text):
+    """Return the regex match for the real trigger line, or None.
+
+    The trigger must sit at a line boundary. When an MOCT memory inject header
+    is present, only lines after it count; otherwise the trigger must be at the
+    very start of the text (original behaviour).
+    """
+    if not text:
+        return None
+    header_pos = text.find(INJECT_HEADER)
+    search_from = header_pos if header_pos >= 0 else 0
+    for match in TRIGGER_LINE_RE.finditer(text):
+        if match.start() < search_from:
+            continue
+        if header_pos < 0 and match.start() != 0:
+            continue
+        return match
+    return None
 
 
 def parse_ts(value):
@@ -92,19 +118,24 @@ def window_bound(value, name):
 
 def classify_trigger(text):
     """Return the trigger label for a Multica task prompt, or 'unknown'."""
-    if not text or not TRIGGER_RE.match(text):
+    match = trigger_match(text)
+    if match is None:
         return "unknown"
-    if "You are running as a chat assistant" in text:
+    # Markers are only meaningful in the prompt text from the trigger line on;
+    # the inject header (and any quoted prompt before it) must not split runs.
+    tail = text[match.start():]
+    trigger_line = tail.splitlines()[0] if tail.splitlines() else ""
+    if "You are running as a chat assistant" in trigger_line:
         return "chat"
-    if "You are running as a quick-create assistant" in text:
+    if "You are running as a quick-create assistant" in trigger_line:
         return "quick-create"
-    if "[NEW COMMENT]" in text:
+    if "[NEW COMMENT]" in tail:
         return "comment"
-    if "[WAKEUP" in text:
+    if "[WAKEUP" in tail:
         return "wakeup"
-    if "Your assigned issue ID is:" in text:
+    if "Your assigned issue ID is:" in tail:
         return "assignment"
-    if "Autopilot" in text:
+    if "Autopilot" in tail:
         return "autopilot"
     return "coding-agent"
 
@@ -168,6 +199,7 @@ def read_sessions(paths, since, until, excluded):
     for path in paths:
         if any(token in path for token in excluded):
             continue
+        session_id = os.path.splitext(os.path.basename(path))[0]
         agent = "<unknown>"
         # Agent identity lives in the prompt captured by api-request-blob;
         # find it before assigning requests to runs.
@@ -185,7 +217,8 @@ def read_sessions(paths, since, until, excluded):
             if kind == "user" and not record.get("isSidechain"):
                 trigger = classify_trigger(message_text(record.get("message") or {}))
                 if trigger != "unknown":
-                    runs.append({"agent": agent, "trigger": trigger, "requests": []})
+                    runs.append({"agent": agent, "trigger": trigger, "requests": [],
+                                 "session_id": session_id})
                     current_index = len(runs) - 1
                 continue
             if kind != "assistant" or record.get("isSidechain"):
@@ -208,7 +241,8 @@ def read_sessions(paths, since, until, excluded):
                 requests[key][0].update(tokens)  # same API request, final block wins
                 continue
             if current_index is None:
-                runs.append({"agent": agent, "trigger": "unknown", "requests": []})
+                runs.append({"agent": agent, "trigger": "unknown", "requests": [],
+                             "session_id": session_id})
                 current_index = len(runs) - 1
             requests[key] = (dict(tokens, model=model, first=ts, last=ts), current_index)
 
@@ -261,12 +295,31 @@ def summarize(runs, session_count, unknown, since, until, pattern, excluded):
     by_agent = collections.defaultdict(empty_stats)
     by_trigger = collections.defaultdict(empty_stats)
     by_pair = collections.defaultdict(empty_stats)
+    per_run = []
     for run in runs:
         if not run["requests"]:
             continue
         for stats in (total, by_agent[run["agent"]], by_trigger[run["trigger"]],
                       by_pair[(run["agent"], run["trigger"])]):
             add_run(stats, run)
+        peak = max((sum(r[field] for field in CONTEXT_FIELDS) for r in run["requests"]), default=0)
+        tokens = {field: sum(r[field] for r in run["requests"]) for field in FIELDS}
+        run_cost = sum(cost_of(r) for r in run["requests"])
+        per_run.append({
+            "session_id": run.get("session_id"),
+            "start": min(r["first"] for r in run["requests"]).isoformat(),
+            "agent": run["agent"],
+            "trigger": run["trigger"],
+            "requests": len(run["requests"]),
+            "inp": tokens["inp"],
+            "w5": tokens["w5"],
+            "w1": tokens["w1"],
+            "rd": tokens["rd"],
+            "out": tokens["out"],
+            "cost": run_cost,
+            "context_peak": peak,
+        })
+    per_run.sort(key=lambda row: (row["start"], row.get("session_id") or ""))
     report = {
         "window": {"since": since.isoformat(), "until": until.isoformat()},
         "source_pattern": pattern,
@@ -280,6 +333,8 @@ def summarize(runs, session_count, unknown, since, until, pattern, excluded):
         "by_trigger": {key: dict(value) for key, value in sorted(by_trigger.items())},
         "by_agent_trigger": {f"{agent} / {trigger}": dict(value)
                              for (agent, trigger), value in sorted(by_pair.items())},
+        "per_run": per_run,
+        "runs_detail": per_run,
     }
     report["totals"]["shares"] = shares(total)
     return report
@@ -379,6 +434,20 @@ def render_markdown(report, check=None):
     return "\n".join(lines) + "\n"
 
 
+def render_csv(report):
+    """Render per-run rows as CSV."""
+    import csv
+    import io
+    fields = ["session_id", "start", "agent", "trigger", "requests", "inp", "w5",
+              "w1", "rd", "out", "cost", "context_peak"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields)
+    writer.writeheader()
+    for row in report.get("per_run", []):
+        writer.writerow({k: row.get(k) for k in fields})
+    return buf.getvalue()
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--since", default=DEFAULT_SINCE, help="RFC3339 start (default: M-664 baseline)")
@@ -387,6 +456,7 @@ def parse_args(argv):
     parser.add_argument("--exclude", action="append", default=[], help="path substring to exclude (repeatable)")
     parser.add_argument("--out-dir", help="write claude-cost.{json,md} here (never written implicitly)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of markdown")
+    parser.add_argument("--csv", action="store_true", help="print per-run CSV instead of markdown")
     parser.add_argument("--markdown", action="store_true", help="print markdown (default)")
     parser.add_argument("--no-baseline-check", action="store_true", help="omit the baseline PASS/FAIL block")
     return parser.parse_args(argv)
@@ -415,9 +485,13 @@ def main(argv=None):
         with open(os.path.join(args.out_dir, "claude-cost.json"), "w") as handle:
             json.dump({"report": report, "baseline": check}, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        print(f"wrote {args.out_dir}/claude-cost.{{md,json}}", file=sys.stderr)
+        with open(os.path.join(args.out_dir, "claude-cost.csv"), "w") as handle:
+            handle.write(render_csv(report))
+        print(f"wrote {args.out_dir}/claude-cost.{{md,json,csv}}", file=sys.stderr)
     if args.json:
         print(json.dumps({"report": report, "baseline": check}, indent=2, sort_keys=True))
+    elif args.csv:
+        print(render_csv(report), end="")
     else:
         print(markdown, end="")
     return 0
