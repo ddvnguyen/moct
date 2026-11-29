@@ -48,6 +48,12 @@ A card is driven when it has an active run, a live wakeup, or an open ask.
 an open card with none of the three: the sweep lists it as a violator with the
 driver it would use. Do not sit in `in_progress` waiting for a person.
 
+An open ask satisfies D2: a legacy structured question, a native ask card parked
+on a run (`question_answer`), or a run parked on a plan verdict (`plan_verdict`,
+`blocked`, no `completed_at`). That last one is an open Owner wait exactly like an
+ask: the card is driven by the Owner's verdict, so leave its assignee and status
+alone — do not reassign, re-arm a wake, or start a paid run (M-657).
+
 # D3 BLOCKED — a kind and a driver, never a parking space
 
 `blocked` is a state with an owner, not a place to leave work:
@@ -94,6 +100,9 @@ When `leader_ping.arm` is true (or you were woken by it), handle the queue once:
 - `decisions` — `wait_for_decision` cards with no open ask: post the ONE grilling
   comment, or move the card back.
 - `plans` — `planing_2` cards past the gate: approve with reasons, or reject.
+  Skip a card whose `gate_waiting` row has `routable: false` /
+  `waiting_on_owner` (a parked ask or plan verdict). It is already waiting on
+  the Owner: leave its assignee and status alone, do not reassign or re-wake it.
 - `verdicts` — green PRs with no verdict on the head SHA: review or route.
 - `reassign` — dead-account cards: assign to a live engineer.
 - `cut_next` — an engineer is idle and the board has no `todo`: cut the next card
