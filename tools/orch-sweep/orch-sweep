@@ -653,6 +653,28 @@ def wakeup_age_hours(w, t):
     return (t - c).total_seconds() / 3600.0 if c else None
 
 
+TIME_WAKEUP_KINDS = ("at", "every", "cron")
+
+
+def wakeup_fires_in_future(w, t):
+    """M-672: a scheduled wakeup (at/every/cron) whose next fire is still ahead
+    of `t` has not been missed — it is a live driver, never a stale wait. The
+    platform reports the scheduled time in `next_fire_at`."""
+    if w.get("kind") not in TIME_WAKEUP_KINDS:
+        return False
+    nxt = parse_ts(w.get("next_fire_at"))
+    return nxt is not None and nxt > t
+
+
+def stale_wakeups(live_wakeups, t):
+    """M-672: unfired waits old enough to count as stale. A time wakeup whose
+    next fire is still in the future is excluded: it is wakeup-pending, not
+    wakeup-stale (M-613's 2026-12-01 fire was read as stale on 2026-11-30)."""
+    return [w for w in live_wakeups if (w.get("fire_count") or 0) == 0
+            and (wakeup_age_hours(w, t) or 0) > STALE_WAKEUP_HOURS
+            and not wakeup_fires_in_future(w, t)]
+
+
 def target_status(identifier):
     """Status of another issue by M-key, or None when it cannot be read."""
     d = sh_json(["multica", "issue", "get", identifier, "--output", "json"])
@@ -754,7 +776,11 @@ CARD_KEY_RE = re.compile(r"M-\d+")
 
 
 def prs_for_card(key, all_prs):
-    return [p for p in all_prs if p.get("n") and key in (p.get("title") or "")]
+    """M-672: match the WHOLE M-key. A plain `key in title` let M-61 claim
+    M-619's PR; a digit boundary on both sides keeps multi-key titles such as
+    `M-60/M-61: ...` working without cross-matching longer keys."""
+    pattern = re.compile(r"(?<!\d)" + re.escape(key) + r"(?!\d)")
+    return [p for p in all_prs if p.get("n") and pattern.search(p.get("title") or "")]
 
 
 def fetch_status_page(status, limit=100, offset=0):
@@ -1024,11 +1050,11 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         # condition such as until-pr checks): a scheduled resume or running CI
         # must not be doubled. A stale passive event wait (comment.created)
         # does not block partial-stop. wakeup-stale needs an old unfired wait:
-        # a wakeup armed minutes ago has not had its chance yet.
+        # a wakeup armed minutes ago has not had its chance yet, and a time
+        # wakeup still due in the future is pending (stale_wakeups, M-672).
         strong_live = [w for w in live_w
                        if (w.get("condition") or w.get("kind") in ("at", "every", "cron"))]
-        stale_wait = [w for w in live_w if (w.get("fire_count") or 0) == 0
-                      and (wakeup_age_hours(w, t_start) or 0) > STALE_WAKEUP_HOURS]
+        stale_wait = stale_wakeups(live_w, t_start)
         if entry["active_run"]:
             entry["action"], entry["reason"] = "run-live", "run-live"
         elif wpending and not live_w:

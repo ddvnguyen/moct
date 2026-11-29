@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..95"
+echo "1..97"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -1524,6 +1524,54 @@ check_jev "jev-episode-error-row"
 check_jev "jev-key-no-redirect"
 check_jev "jev-timeout"
 check_jev "jev-report"
+
+# M-672 fix 2: a PR title must match the WHOLE M-key. The old `key in title`
+# let M-61 claim M-619's PR #64; multi-key titles must still match both keys.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+prs = [{"n": 64, "title": "M-619: mmx-scan cleanup"},
+       {"n": 71, "title": "M-61: give orch-sweep a timeout"},
+       {"n": 72, "title": "M-60/M-61: follow-up fixes"},
+       {"n": 73, "title": "M-6: unrelated"}]
+assert [p["n"] for p in s.prs_for_card("M-61", prs)] == [71, 72]
+assert [p["n"] for p in s.prs_for_card("M-619", prs)] == [64]
+assert [p["n"] for p in s.prs_for_card("M-60", prs)] == [72]
+print("PASS M-672 pr-match: whole key, no M-61/M-619 bleed, multi-key titles kept")
+EOF
+  npass=$((npass+1)); echo "ok - m672-pr-whole-key"
+else
+  nfail=$((nfail+1)); echo "not ok - m672-pr-whole-key"
+fi
+
+# M-672 fix 1: an at/every/cron wakeup created >24 h ago but still due in the
+# future is a live driver (wakeup-pending), never a stale wait. The stale rule
+# stays for condition/event waits and for scheduled fires already in the past.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+t = s.parse_ts("2026-11-30T00:00:00Z")
+future_at = {"id": "w1", "kind": "at", "created_at": "2026-11-28T00:00:00Z",
+             "next_fire_at": "2026-12-01T02:00:00Z", "fire_count": 0, "enabled": True}
+cond = {"id": "w2", "condition": {"type": "other_issue", "identifier": "M-616"},
+        "created_at": "2026-11-28T00:00:00Z", "next_fire_at": None,
+        "fire_count": 0, "enabled": True}
+past_at = dict(future_at, id="w3", next_fire_at="2026-11-29T00:00:00Z")
+fresh_at = dict(future_at, id="w4", created_at="2026-11-29T23:00:00Z")
+assert s.stale_wakeups([future_at], t) == []
+assert s.stale_wakeups([cond], t) == [cond]
+assert s.stale_wakeups([past_at], t) == [past_at]
+assert s.stale_wakeups([fresh_at], t) == []
+print("PASS M-672 stale: future at wakeup pending, old condition and past-at stale, fresh not stale")
+EOF
+  npass=$((npass+1)); echo "ok - m672-future-wakeup-pending"
+else
+  nfail=$((nfail+1)); echo "not ok - m672-future-wakeup-pending"
+fi
 
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]
