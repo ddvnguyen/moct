@@ -1,5 +1,5 @@
 /**
- * M-588 B1b/B1d + M-650/M-652/M-657 + M-670/M-675: the sweep ships a seeded, offline bash test (TAP-style, 99 cases).
+ * M-588 B1b/B1d + M-650/M-652/M-657 + M-670 + M-672/M-675: the sweep ships a seeded, offline bash test (TAP-style, 101 cases).
  * CI's only test door is `pnpm test` (vitest), so this wrapper keeps that test
  * inside the existing gate without touching `.github/workflows/ci.yml`.
  */
@@ -17,6 +17,6 @@ describe("orch-sweep", () => {
       encoding: "utf8",
       timeout: 120_000,
     });
-    expect(out).toContain("# passed=99 failed=0");
+    expect(out).toContain("# passed=101 failed=0");
   }, 20_000);
 });
