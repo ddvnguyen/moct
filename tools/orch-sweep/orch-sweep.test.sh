@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..77"
+echo "1..80"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -966,6 +966,80 @@ EOF
   npass=$((npass+1)); echo "ok - m652-queue-rearm"
 else
   nfail=$((nfail+1)); echo "not ok - m652-queue-rearm"
+fi
+
+# M-657: a run parked on the Owner's plan verdict is an open Owner wait. A
+# planing_2 card with such a run is not a D2 violator, is absent from the Leader
+# queue's `plans`, and its gate_waiting row is marked non-routable. Without the
+# parked run the card is still reported as before.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-29T13:00:00Z")
+plan_run = {"id": "parked-plan", "status": "blocked", "completed_at": None,
+            "trigger_evidence_kind": "plan_verdict",
+            "attribution": {"evidence": {"kind": "plan_verdict",
+                                          "ref_id": "01a22665-7701-720a-a365-4f60a0645e6c"}}}
+ask_run = {"id": "parked-ask", "status": "blocked", "completed_at": None,
+           "trigger_evidence_kind": "question_answer",
+           "attribution": {"evidence": {"kind": "question_answer", "ref_id": "ask-1"}}}
+# General helper counts the plan verdict; ask-only helper stays back-compatible.
+assert s.parked_owner_waits([plan_run]) == [
+    {"kind": "plan_verdict", "ref": "01a22665-7701-720a-a365-4f60a0645e6c"}]
+assert s.parked_ask_refs([plan_run]) == []
+assert s.parked_ask_refs([ask_run]) == ["ask-1"]
+assert s.parked_owner_waits([dict(plan_run, completed_at="2026-11-29T12:00:00Z")]) == []
+assert s.parked_owner_waits([dict(plan_run, status="cancelled")]) == []
+assert s.parked_owner_waits([dict(plan_run, trigger_evidence_kind="issue_assignment")]) == []
+
+issue = {"id": "i629", "identifier": "M-629", "status": "planing_2",
+         "assignee_id": "member", "last_activity_at": "2026-11-29T09:00:00Z",
+         "title": "M-629 plan", "description": "", "metadata": {}}
+
+# gate_waiting rows: parked -> non-routable; bare -> routable.
+parked_row = s.gate_waiting_rows([issue], lambda cid: [plan_run])[0]
+assert parked_row["card"] == "M-629" and parked_row["routable"] is False, parked_row
+assert parked_row["waiting_on_owner"] == ["plan_verdict"], parked_row
+bare_row = s.gate_waiting_rows([issue], lambda cid: [])[0]
+assert bare_row.get("routable") is not False and "waiting_on_owner" not in bare_row, bare_row
+
+
+def sweep_with(runs):
+    s.card_runs = lambda cid: runs
+    s.card_wakeups = lambda cid: []
+    s.read_open_questions = lambda cid: (0, None)
+    s.children_statuses = lambda key: None
+    s.target_status = lambda ref: None
+
+    def fake_sh(args, timeout=90):
+        if args[0:4] == ["multica", "question", "list"]:
+            return 0, json.dumps({"questions": []}), ""
+        if args[0:3] == ["multica", "issue", "get"]:
+            return 0, json.dumps({"id": "epic"}), ""
+        if args[0:4] == ["multica", "issue", "metadata", "get"]:
+            return 1, "", "key not found"
+        raise AssertionError("unexpected call " + repr(args))
+    s.sh = fake_sh
+    return s.sweep_v2([issue], T, {}, [], apply=False, limit=6, card_cap=40,
+                      agent_row={}, todos=[{"identifier": "M-9"}], wip={})
+
+
+parked = sweep_with([plan_run])
+assert parked["violators"] == [] and parked["satisfied_by"]["ask"] == 1, parked
+assert parked["leader_queue"]["plans"] == [], parked["leader_queue"]
+fact = s.collect_v2_facts(issue, T, [], {}, {}, {})
+assert "plan_verdict" in fact["owner_wait_kinds"], fact
+# Verdict delivered: the park is cancelled, so the card is reported again.
+answered = sweep_with([dict(plan_run, status="cancelled", completed_at="2026-11-29T12:00:00Z")])
+assert [v["card"] for v in answered["violators"]] == ["M-629"], answered["violators"]
+assert [x["card"] for x in answered["leader_queue"]["plans"]] == ["M-629"], answered["leader_queue"]
+print("PASS M-657 plan verdict: parked run satisfies D2, clears plans, marks gate non-routable; bare card reported")
+EOF
+  npass=$((npass+1)); echo "ok - m657-plan-verdict-park"
+else
+  nfail=$((nfail+1)); echo "not ok - m657-plan-verdict-park"
 fi
 
 # M-588 B1b: the deterministic role split. Pure-function cases, no board and

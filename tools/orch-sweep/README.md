@@ -51,8 +51,13 @@ driver it would use (`wake:<cause>`, `ask`, `reassign`, `inspect`). An open
 ask satisfies D2: legacy structured questions come from `question list`, and a
 native ask card is read from its still-parked run (`issue runs` shows a
 `blocked`, unfinished run with `question_answer` evidence and the card id).
-There is no CLI list of native ask cards by issue — `question-card show`
-needs a card id and the asking agent's or project lead's permission. An
+A run parked on a plan verdict (`plan_verdict` evidence, `blocked`, no
+`completed_at`) is the same open Owner wait (M-657): D2 counts it as satisfied,
+`leader_queue.plans` omits it, and its `gate_waiting` row is marked
+`routable: false` / `waiting_on_owner`, so the card is never rerouted while the
+Owner's verdict is pending. There is no CLI list of native ask cards by issue —
+`question-card show` needs a card id and the asking agent's or project lead's
+permission. An
 answered or expired ask cancels the park, so it no longer satisfies D2 and a
 stale card returns to the Leader queue.
 

@@ -890,6 +890,27 @@ def seed_ledger(applied):
         applied["error"] = err.strip()[:200]
 
 
+def gate_waiting_rows(planing, runs_for):
+    """Plan-gate rows; a card parked on an Owner ask/plan verdict is marked
+    non-routable so the Orchestrator leaves its assignee and status alone.
+
+    `runs_for(card_id)` is injectable so this stays a pure, board-free helper
+    (the test harness has no real CLI). An unreadable run list fails open to
+    routable: the D2 pass still reports the card as a violator in that case.
+    """
+    rows = []
+    for i in planing or []:
+        runs = runs_for(i["id"]) if callable(runs_for) else []
+        waits = parked_owner_waits(runs if isinstance(runs, list) else [])
+        row = {"card": i.get("identifier"), "assignee_id": i.get("assignee_id"),
+               "idle_minutes": idle_minutes(i.get("last_activity_at"))}
+        if waits:
+            row["waiting_on_owner"] = sorted({w["kind"] for w in waits})
+            row["routable"] = False
+        rows.append(row)
+    return rows
+
+
 # -------------------------------------------------------------------- board
 def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=260,
           apply_incomplete_turns=False, v2_enabled=True, v2_apply=False,
@@ -1062,8 +1083,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             todo_reroutes.append({"card": i.get("identifier"), "owner_account": row["account"],
                                   "next_account": first_ok_account(exclude=row["account"])})
 
-    gate_waiting = [{"card": i.get("identifier"), "assignee_id": i.get("assignee_id"),
-                     "idle_minutes": idle_minutes(i.get("last_activity_at"))} for i in planing]
+    gate_waiting = gate_waiting_rows(planing, card_runs)
 
     # WIP counts engineer-owned in_progress cards only; the Leader tracks its own
     # cards outside WIP-1 (tick refinement 2026-10-31).
@@ -1117,7 +1137,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         "cooldown_routing": sum(1 for b in board if b.get("action") == "cooldown-routing"),
         "unknown_failure": sum(1 for b in board if b.get("failure_class") == "unknown"),
         "fresh_<=60m": sum(1 for b in board if b.get("action") == "fresh"),
-        "gate_waiting": len(gate_waiting), "todo_reroutes": len(todo_reroutes),
+        "gate_waiting": len(gate_waiting),
+        "gate_waiting_routable": sum(1 for r in gate_waiting if r.get("routable") is not False),
+        "todo_reroutes": len(todo_reroutes),
         "loop_seconds": round((now() - t_start).total_seconds(), 1),
     }
     stuck = build_stuck_list(board, issues, t_start, baseline_resume())
@@ -1693,30 +1715,40 @@ def read_open_questions(card_id):
 
 ASK_PARK_STATUS = "blocked"
 ASK_EVIDENCE_KINDS = ("question_answer", "question_card")
+PLAN_VERDICT_EVIDENCE_KIND = "plan_verdict"
+OWNER_WAIT_EVIDENCE_KINDS = ASK_EVIDENCE_KINDS + (PLAN_VERDICT_EVIDENCE_KIND,)
 
 
-def parked_ask_refs(runs):
-    """Ask-card ids from runs still parked on a native ask (open).
+def parked_owner_waits(runs):
+    """[{kind, ref}] from unfinished runs parked on an Owner ask or plan verdict.
 
-    The platform stamps `question_answer` evidence on both the parked run and
-    the resume run it enqueues after an answer. Only an unfinished `blocked`
-    run is still waiting: an answer cancels the park and an expired/withdrawn
-    ask is reaped the same way, so neither leaves a parked run behind.
-    `multica issue runs` already exposes this to the sweep.
+    A native ask and a plan verdict have no CLI list-by-issue; their open state
+    is the unfinished `blocked` run parked on them. An answer/verdict cancels
+    the park, and an expired/withdrawn card is reaped the same way, so neither
+    leaves a parked run behind. `multica issue runs` already exposes this.
     """
-    refs = []
+    waits = []
     for r in runs or []:
         if not isinstance(r, dict) or r.get("completed_at"):
             continue
         if (r.get("status") or "").lower() != ASK_PARK_STATUS:
             continue
         evidence = (r.get("attribution") or {}).get("evidence") or {}
-        if (r.get("trigger_evidence_kind") or evidence.get("kind")) not in ASK_EVIDENCE_KINDS:
+        kind = r.get("trigger_evidence_kind") or evidence.get("kind")
+        if kind not in OWNER_WAIT_EVIDENCE_KINDS:
             continue
-        ref = evidence.get("ref_id")
-        if ref:
-            refs.append(str(ref))
-    return refs
+        waits.append({"kind": kind, "ref": evidence.get("ref_id")})
+    return waits
+
+
+def parked_ask_refs(runs):
+    """Ask-card ids from runs still parked on a native ask (open).
+
+    Kept for callers that only care about asks; `parked_owner_waits` is the
+    generalized form that also covers a run parked on a plan verdict.
+    """
+    return [str(w["ref"]) for w in parked_owner_waits(runs)
+            if w["kind"] in ASK_EVIDENCE_KINDS and w["ref"]]
 
 
 def is_pr_ref(ref):
@@ -1873,7 +1905,8 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
          "idle_min": idle_minutes(issue.get("last_activity_at")),
          "active_run": False, "live_wakeups": 0, "open_asks": 0, "errors": [],
          "prs": prs_for_card(key, all_prs), "refs": [], "ref_status": {},
-         "open_pr": None, "children_progressible": False}
+         "open_pr": None, "children_progressible": False,
+         "owner_wait_kinds": [], "owner_wait_refs": []}
     md = issue.get("metadata") if isinstance(issue.get("metadata"), dict) else {}
     f["block_kind"] = md.get("block_kind")
     f["block_on"] = md.get("block_on")
@@ -1894,8 +1927,15 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
         if qerr:
             f["errors"].append("questions")
         else:
-            # Legacy structured questions + native ask cards parked on a run.
-            f["open_asks"] = n + len(parked_ask_refs(runs if isinstance(runs, list) else []))
+            # Legacy structured questions + runs parked on an Owner ask or plan
+            # verdict. A parked `plan_verdict` is an open Owner wait exactly like
+            # an ask: the card is driven by the Owner's verdict, not routable by
+            # the sweep (M-657).
+            waits = parked_owner_waits(runs if isinstance(runs, list) else [])
+            f["open_asks"] = n + len(waits)
+            if waits:
+                f["owner_wait_kinds"] = sorted({w["kind"] for w in waits})
+                f["owner_wait_refs"] = [str(w["ref"]) for w in waits if w["ref"]]
     text = (issue.get("title") or "") + "\n" + (issue.get("description") or "")
     f["refs"] = [r for r in sorted(set(CARD_KEY_RE.findall(text))) if r != key][:3]
     for ref in f["refs"][:2]:
@@ -1936,6 +1976,10 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         if v["proposed"].get("action") == "ask" and v.get("status") == "wait_for_decision":
             q["decisions"].append({"card": v["card"], "idle_min": v.get("idle_min")})
         if v.get("status") == "planing_2" and (f.get("idle_min") or 0) > PLAN_GATE_MIN:
+            # A run parked on the Owner's plan verdict is an open Owner wait, so
+            # this card is not routable and must not appear in the Leader queue.
+            if f.get("owner_wait_kinds"):
+                continue
             q["plans"].append({"card": v["card"], "idle_min": f.get("idle_min"),
                                "assignee_id": f.get("assignee_id")})
         for p in f.get("prs") or []:
