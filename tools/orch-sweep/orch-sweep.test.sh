@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..75"
+echo "1..77"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -301,6 +301,44 @@ EOF
 else
   nfail=$((nfail+1)); echo "not ok - incomplete-turn-collector"
 fi
+
+# M-650: `multica issue metadata get ... --output json` returns a raw JSON
+# string (the ledger state itself), not the old `{"value": ...}` wrapper.
+# Seed both shapes through the fake `multica` (s.sh) so the CLI boundary is
+# exercised: the strict version returned (None, "bad metadata response") for
+# the raw string and lost the whole 40-run incomplete-turn ledger.
+check_meta() { # check_meta <name> <stdout-of-fake-multica>
+  local name="$1" reply="$2"
+  if python3 - "$name" "$reply" <<'EOF'; then
+import importlib.machinery, importlib.util, json, sys
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+name, reply = sys.argv[1], sys.argv[2]
+calls = []
+def fake_sh(args, timeout=90):
+    calls.append(args)
+    assert args[0:4] == ["multica", "issue", "metadata", "get"], args
+    return 0, reply, ""
+s.sh = fake_sh
+state, error = s.load_incomplete_turns_state()
+ok = (error is None and isinstance(state, dict)
+      and state.get("last_sweep_at") == "2026-11-17T00:00:00Z"
+      and state.get("processed_run_ids") == ["run-1"]
+      and state.get("counts") == {"M-1:a": 1}
+      and calls and calls[0][-1] == s.INCOMPLETE_TURNS_KEY)
+detail = json.dumps({"state": state, "error": error})
+print(("PASS " if ok else "FAIL ") + name + " :: " + detail)
+sys.exit(0 if ok else 1)
+EOF
+    npass=$((npass+1)); echo "ok - $name"
+  else
+    nfail=$((nfail+1)); echo "not ok - $name"
+  fi
+}
+META_STATE='{"last_sweep_at":"2026-11-17T00:00:00Z","processed_run_ids":["run-1"],"counts":{"M-1:a":1}}'
+check_meta "meta-raw-string" "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$META_STATE")"
+check_meta "meta-dict-value" "$(python3 -c 'import json,sys; print(json.dumps({"value": sys.argv[1]}))' "$META_STATE")"
 
 # M-328: freeq_matches + freeq_has_ask_card, no network. Pure-function cases:
 # trailing "?", Owner-decision phrases, and the three exclusions (WAKEUP

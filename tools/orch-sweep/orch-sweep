@@ -1191,12 +1191,14 @@ def incomplete_turns_default_state():
 def load_incomplete_turns_state():
     d = sh_json(["multica", "issue", "metadata", "get", M86_ID,
                  "--key", INCOMPLETE_TURNS_KEY])
-    if not isinstance(d, dict) or "__error__" in d:
-        error = d.get("__error__", "unreadable metadata") if isinstance(d, dict) else "bad metadata response"
+    if isinstance(d, dict) and "__error__" in d:
+        error = d.get("__error__", "unreadable metadata")
         if "not found on issue" in error.lower():
             return incomplete_turns_default_state(), None
         return None, error
-    value = d.get("value")
+    if not isinstance(d, (dict, str, list)):
+        return None, "bad metadata response"
+    value = d.get("value") if isinstance(d, dict) else d
     if value in (None, ""):
         return incomplete_turns_default_state(), None
     try:
