@@ -322,16 +322,14 @@ persisted in `<dir>/state.json` across ticks. Calls are bounded per call
 Rows go to UTC day files `<dir>/<YYYY-MM-DD>.jsonl` (default dir
 `/mnt/workspace/orch-shadow`, override with `--jev-shadow-dir`):
 `time`, `card`, `action`, `reason`, `expected`, `answer`, `agreed`,
-`error_kind`, `model`, `latency_ms`. `expected` is `resume` for `resumable`
+`error_kind`, `model`, `latency_ms`, `state` (the metadata-only payload sent
+to Jev). `expected` is `resume` for `resumable`
 and `not_resume` for the other two actions, so agreement covers both classes.
 
 `--jev-report [--jev-report-days N]` prints agreement per action from those
 files. Offline seeded coverage is in `orch-sweep.test.sh` (`jev-*` cases:
 disabled, identical output, yes/no, cap, 429, episode dedupe, key redaction,
 sanitized state, timeout, report).
-
-NOT deployed: the Leader copies the reviewed script to `/mnt/workspace/bin`
-and edits the Orchestrator tick after review.
 
 ## Deploy
 

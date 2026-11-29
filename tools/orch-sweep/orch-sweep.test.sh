@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..91"
+echo "1..95"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -1401,7 +1401,9 @@ try:
               all(set(p["state"]["issue"]) <= fields for p in calls) and
               all(p["model"] == "jev-1.13-free" for p in calls) and
               all(p["questions"]["needs_resume"]["type"] == "noul" for p in calls) and
-              calls[1]["state"]["issue"]["assignee_type"] == "member")
+              calls[1]["state"]["issue"]["assignee_type"] == "member" and
+              all(r.get("state", {}).get("issue", {}).get("assignee_type")
+                  for r in rows() if r.get("card") in ("M-1", "M-2", "M-3")))
         detail = json.dumps(calls[0])
     elif name == "jev-timeout":
         buf = io.StringIO()
@@ -1410,6 +1412,75 @@ try:
         r = rows()[0]
         ok = r["error_kind"] == "timeout" and buf.getvalue() == ""
         detail = json.dumps(r)
+    elif name == "jev-fetch-assignee-type":
+        argv = []
+        def strict(args, timeout=90):
+            argv.append(args)
+            if "list" not in args or "--fields" not in args:
+                return {}
+            fields = args[args.index("--fields") + 1].split(",")
+            row = {"identifier": "M-1", "id": "i1", "status": "in_progress",
+                   "assignee_id": "a1", "assignee_type": "agent",
+                   "updated_at": "2026-11-30T09:00:00Z",
+                   "last_activity_at": "2026-11-30T09:00:00Z", "priority": "medium",
+                   "title": "x", "description": "y", "metadata": {}}
+            return {"issues": [{k: v for k, v in row.items() if k in fields}],
+                    "has_more": False}
+        s.sh_json = strict
+        d = s.fetch_issues()
+        ok = (len(argv) == 6 and
+              all("assignee_type" in a[a.index("--fields") + 1].split(",") for a in argv) and
+              d["issues"][0].get("assignee_type") == "agent")
+        detail = json.dumps({"fields": argv[0][argv[0].index("--fields") + 1],
+                             "seen": d["issues"][0].get("assignee_type")})
+    elif name == "jev-episode-reset":
+        stall = [card("M-1", "resumable", "idle")]
+        live = [card("M-1", "run-live", "run-live", active_run=True)]
+        s.jev_shadow(stall, {}, opts, http_fn=yes, clock=lambda: fixed)
+        first = len(calls)
+        s.jev_shadow(live, {}, opts, http_fn=yes, clock=lambda: fixed)
+        after_live = len(calls)
+        s.jev_shadow(stall, {}, opts, http_fn=yes, clock=lambda: fixed)
+        ok = (first, after_live, len(calls)) == (1, 1, 2)
+        detail = "stall=%d live=%d restall=%d" % (first, after_live, len(calls))
+    elif name == "jev-episode-error-row":
+        stall = [card("M-1", "resumable", "idle")]
+        s.jev_shadow(stall, {}, opts, http_fn=yes, clock=lambda: fixed)
+        s.jev_shadow([{"card": "M-1", "error": "runs_unreadable"}], {}, opts,
+                     http_fn=yes, clock=lambda: fixed)
+        s.jev_shadow(stall, {}, opts, http_fn=yes, clock=lambda: fixed)
+        ep = s.jev_load_state(logdir)["episodes"].get("M-1")
+        ok = len(calls) == 1 and ep == {"action": "resumable", "at": "2026-11-30T12:00:00Z"}
+        detail = json.dumps({"calls": len(calls), "episode": ep})
+    elif name == "jev-key-no-redirect":
+        captured = []
+        real_urlopen = s.urllib.request.urlopen
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def getcode(self): return 200
+            headers = {}
+            def read(self, n):
+                return json.dumps({"model": "m", "answers": {
+                    "needs_resume": {"noul": 0.9}}}).encode()
+        def fake(req, timeout=None):
+            captured.append(req)
+            return Resp()
+        s.urllib.request.urlopen = fake
+        try:
+            out = s.jev_shadow_call({"state": {}}, "m", "https://a.invalid", KEY, 1)
+        finally:
+            s.urllib.request.urlopen = real_urlopen
+        req = captured[0]
+        normal = {k.lower() for k in req.headers}
+        unredirected = {k.lower() for k in req.unredirected_hdrs}
+        redirected = s.urllib.request.HTTPRedirectHandler().redirect_request(
+            req, None, 302, "", {}, "https://other.invalid/systemone")
+        leaked = bool(redirected and KEY in json.dumps(dict(redirected.headers)))
+        ok = (out.get("answer") == "resume" and "authorization" not in normal
+              and "authorization" in unredirected and not leaked)
+        detail = json.dumps({"normal": sorted(normal), "unredirected": sorted(unredirected),
+                             "leaked": leaked})
     elif name == "jev-report":
         os.makedirs(logdir, exist_ok=True)
         with open(os.path.join(logdir, "2026-11-30.jsonl"), "w") as fh:
@@ -1447,6 +1518,10 @@ check_jev "jev-429-pause"
 check_jev "jev-episode-dedupe"
 check_jev "jev-key-not-logged"
 check_jev "jev-state-sanitized"
+check_jev "jev-fetch-assignee-type"
+check_jev "jev-episode-reset"
+check_jev "jev-episode-error-row"
+check_jev "jev-key-no-redirect"
 check_jev "jev-timeout"
 check_jev "jev-report"
 
