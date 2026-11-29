@@ -59,9 +59,12 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 
@@ -89,6 +92,26 @@ INCOMPLETE_LEADER_ID = "bd7b7aae-88e9-4260-a7b5-301993757e59"
 # Owner/Architect, blocked on a fix) never auto-fires children_done.
 PROGRESSIBLE = ("todo", "planing_2", "in_progress", "agent_review_deploy")
 LEADER_SCOPE = "Leader decision 01a1b51a (2026-11-07): observed-signal ledger, role pools, --after 1m resume"
+
+# --- M-670: opt-in Jev shadow of the card-level stall-resume decision -------
+# The server's `stall_resume_reclaim` point observes a claim-path redelivery of
+# a dispatched task, not the board card decision. That decision is this sweep's
+# board[].action/reason. The shadow observes it without touching the output:
+# one noul question per stalled card, logged to a side-channel JSONL file.
+JEV_SHADOW_ACTIONS = ("resumable", "wakeup-pending", "cooldown-routing")
+JEV_SHADOW_QUESTION_KEY = "needs_resume"
+JEV_SHADOW_THRESHOLD = 0.5
+JEV_SHADOW_DEFAULT_DIR = "/mnt/workspace/orch-shadow"
+JEV_SHADOW_DEFAULT_ENV = os.path.expanduser("~/.local/share/multica/.env")
+JEV_SHADOW_DEFAULT_CAP = 20
+JEV_SHADOW_CALL_TIMEOUT_S = 2.0
+JEV_SHADOW_PASS_TIMEOUT_S = 30.0
+JEV_SHADOW_BREAKER_DEFAULT_S = 3600
+JEV_SHADOW_BREAKER_MAX_S = 24 * 3600
+# A Go-shaped UA: python-urllib's default gets a Cloudflare 1010 (403) from the
+# inference endpoint, while the server client's Go default passes.
+JEV_SHADOW_USER_AGENT = "Go-http-client/1.1"
+JEV_STATE_FILE = "state.json"
 
 # --- Role pools (agent ids; names resolved from `multica agent list`) -------
 # M-284 reason codes: every board entry carries `reason` (run-live | fresh |
@@ -917,7 +940,8 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
           v2_cards=INVARIANT_CARDS_DEFAULT, wake_limit=WAKE_LIMIT_DEFAULT,
           role_pilot_apply=False, role_pilot_config_path=None,
           role_pilot_cards=ROLE_PILOT_MAX_CARDS,
-          role_pilot_route_fn=None, role_pilot_route_now=None):
+          role_pilot_route_fn=None, role_pilot_route_now=None,
+          jev_opts=None, jev_http_fn=None):
     t_start = now()
     issues_d = fetch_issues()
     if isinstance(issues_d, list):
@@ -1175,6 +1199,15 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
                       "counts": {"role": 0, "named": 0, "skipped": 0, "existing": 0,
                                  "fallback": 0, "intended_role": 0},
                       "truncated": 0}
+    # M-670: the Jev shadow is a side channel. It consumes the board this
+    # pass just built and can never change it, print, write to a card or fail
+    # the sweep. Its only trace is a JSONL row under the shadow directory.
+    if jev_opts and jev_opts.get("enabled"):
+        try:
+            jev_shadow(board, {i.get("identifier"): i.get("assignee_type") for i in issues},
+                       jev_opts, http_fn=jev_http_fn)
+        except Exception:  # noqa: BLE001 - observation must never fail a tick
+            pass
     return {"board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
             "cooldown_writes": cooldown_writes, "counts": counts, "stuck": stuck,
             "v2": v2,
@@ -2442,6 +2475,292 @@ def scan_illegal_endings(issues, hours, names=None):
 
 
 
+# --------------------------------------------------------- M-670 Jev shadow
+# Everything below is a side channel. It reads the board the sweep already
+# built, asks one yes/no question per stalled card, writes a JSONL row and
+# state file, and returns a tiny summary that main() never prints. The sweep's
+# actions, writes, stdout and exit code are untouched with the flag on, off,
+# slow or failing.
+def jev_read_env(path):
+    """Read only the three JEV lines. The key stays in memory, never in a log."""
+    wanted = ("JEV_API_BASE", "JEV_MODEL", "JEV_API_KEY")
+    found = {k: None for k in wanted}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, sep, value = line.partition("=")
+                name = name.strip()
+                if not sep or name not in found:
+                    continue
+                value = value.strip().strip('"').strip("'")
+                found[name] = value or None
+    except OSError:
+        return None, None, None
+    return found["JEV_API_BASE"], found["JEV_MODEL"], found["JEV_API_KEY"]
+
+
+def jev_load_state(directory):
+    try:
+        with open(os.path.join(directory, JEV_STATE_FILE), "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict):
+            raise ValueError("state is not an object")
+    except (OSError, ValueError, json.JSONDecodeError):
+        state = {}
+    for key, default in (("hour_start", 0), ("calls", 0), ("pause_until", 0)):
+        try:
+            state[key] = float(state.get(key) or 0)
+        except (TypeError, ValueError):
+            state[key] = 0.0
+    if not isinstance(state.get("episodes"), dict):
+        state["episodes"] = {}
+    return state
+
+
+def jev_save_state(directory, state):
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, JEV_STATE_FILE)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, separators=(",", ":"), ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def jev_shadow_state(entry, assignee_type=None):
+    """Structured metadata only: no title, body, comment or error text."""
+    idle = entry.get("activity_minutes")
+    return {
+        "decision": "stall_resume_card",
+        "issue": {
+            "status": entry.get("status"),
+            "assignee_type": assignee_type,
+            "idle_minutes": int(idle) if isinstance(idle, (int, float)) else 0,
+            "has_live_run": bool(entry.get("active_run")),
+            "wakeup_pending": bool(entry.get("wakeup_pending")),
+            "open_pr": any((p.get("state") or "").upper() == "OPEN"
+                           for p in (entry.get("prs") or []) if isinstance(p, dict)),
+            "failure_class": entry.get("failure_class"),
+        },
+    }
+
+
+def jev_shadow_payload(state, model):
+    """The exact {state, model, questions} shape of server/internal/jev."""
+    return {
+        "state": state,
+        "model": model,
+        "questions": {
+            JEV_SHADOW_QUESTION_KEY: {
+                "type": "noul",
+                "instructions": "This stalled board card has no active run. Should it be resumed now?",
+                "criteria": {
+                    "true": "resume this card now",
+                    "false": "leave this card parked; do not resume it now",
+                },
+            }
+        },
+    }
+
+
+def jev_retry_after(value):
+    if value:
+        try:
+            seconds = int(str(value).strip())
+            if 0 <= seconds <= JEV_SHADOW_BREAKER_MAX_S:
+                return seconds
+        except (TypeError, ValueError):
+            pass
+    return JEV_SHADOW_BREAKER_DEFAULT_S
+
+
+def jev_http_call(payload, api_base, key, timeout_s):
+    """One POST {apiBase}/systemone, mirroring the Go client's headers."""
+    req = urllib.request.Request(
+        api_base.rstrip("/") + "/systemone",
+        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        headers={
+            "authorization": "Bearer " + key,
+            "content-type": "application/json",
+            "accept": "application/json",
+            "user-agent": JEV_SHADOW_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.getcode(), dict(resp.headers.items()), resp.read(1 << 20), None
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read(1 << 20), None
+    except (socket.timeout, TimeoutError):
+        return None, {}, b"", "timeout"
+    except urllib.error.URLError as err:
+        reason = getattr(err, "reason", None)
+        kind = "timeout" if isinstance(reason, (socket.timeout, TimeoutError)) else "transport"
+        return None, {}, b"", kind
+    except OSError:
+        return None, {}, b"", "transport"
+
+
+def jev_shadow_call(state, model, api_base, key, timeout_s, http_fn=None):
+    """One observation -> {answer, model, error_kind, latency_ms, retry_after_s}."""
+    started = time.monotonic()
+    out = {"answer": None, "model": None, "error_kind": None,
+           "latency_ms": 0, "retry_after_s": None}
+    if not (api_base and model and key):
+        out["error_kind"] = "config"
+        return out
+    payload = jev_shadow_payload(state, model)
+    call = http_fn or (lambda p: jev_http_call(p, api_base, key, timeout_s))
+    try:
+        status, headers, raw, kind = call(payload)
+    except Exception:  # noqa: BLE001 - a shadow call must never break the sweep
+        status, headers, raw, kind = None, {}, b"", "transport"
+    if kind:
+        out["error_kind"] = kind
+    elif status == 429:
+        out["error_kind"] = "rate_limited"
+        out["retry_after_s"] = jev_retry_after((headers or {}).get("Retry-After"))
+    elif status is None or status < 200 or status >= 300:
+        out["error_kind"] = "http"
+    else:
+        try:
+            doc = json.loads(raw.decode("utf-8", "replace"))
+            answers = doc.get("answers") or {}
+            answer = answers.get(JEV_SHADOW_QUESTION_KEY)
+            if not isinstance(doc.get("model"), str) or not doc["model"] or \
+               not isinstance(answer, dict) or "noul" not in answer:
+                raise ValueError("bad answer envelope")
+            score = float(answer["noul"])
+            out["answer"] = "resume" if score >= JEV_SHADOW_THRESHOLD else "not_resume"
+            out["model"] = doc["model"]
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            out["error_kind"] = "protocol"
+    out["latency_ms"] = int((time.monotonic() - started) * 1000)
+    return out
+
+
+def jev_log(directory, when, row):
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, when.strftime("%Y-%m-%d") + ".jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
+    """Observe board[].action for stalled cards. No board/output/exit changes."""
+    if not opts or not opts.get("enabled"):
+        return {"enabled": False, "calls": 0, "skipped": 0}
+    when = (clock or now)()
+    directory = opts.get("dir") or JEV_SHADOW_DEFAULT_DIR
+    cap = int(opts.get("cap") or JEV_SHADOW_DEFAULT_CAP)
+    call_timeout = float(opts.get("call_timeout") or JEV_SHADOW_CALL_TIMEOUT_S)
+    pass_timeout = float(opts.get("pass_timeout") or JEV_SHADOW_PASS_TIMEOUT_S)
+    api_base, model, key = jev_read_env(opts.get("env_file") or JEV_SHADOW_DEFAULT_ENV)
+    if not (api_base and model and key):
+        return {"enabled": True, "calls": 0, "skipped": 0, "reason": "config_missing"}
+    state = jev_load_state(directory)
+    epoch = when.timestamp()
+    if epoch - state["hour_start"] >= 3600:
+        state["hour_start"], state["calls"] = epoch, 0
+    calls, skipped = 0, 0
+    deadline = time.monotonic() + pass_timeout
+    stamp = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for entry in board:
+        action = entry.get("action")
+        if action not in JEV_SHADOW_ACTIONS or entry.get("active_run"):
+            continue
+        card = entry.get("card") or "?"
+        reason = entry.get("reason")
+        expected = "resume" if action == "resumable" else "not_resume"
+        episode = state["episodes"].get(card)
+        if isinstance(episode, dict) and episode.get("action") == action:
+            skipped += 1  # one call per (card, action) stall episode
+            continue
+        if epoch < state["pause_until"] or state["calls"] >= cap or \
+           time.monotonic() >= deadline:
+            skipped += 1
+            continue
+        result = jev_shadow_call(
+            jev_shadow_state(entry, (assignee_types or {}).get(card)),
+            model, api_base, key, call_timeout, http_fn=http_fn)
+        calls += 1
+        state["calls"] += 1
+        state["episodes"][card] = {"action": action, "at": stamp}
+        error_kind = result.get("error_kind")
+        if error_kind == "rate_limited":
+            until = epoch + (result.get("retry_after_s") or JEV_SHADOW_BREAKER_DEFAULT_S)
+            state["pause_until"] = max(state["pause_until"], min(until, epoch + JEV_SHADOW_BREAKER_MAX_S))
+        answer = result.get("answer")
+        jev_log(directory, when, {
+            "time": stamp, "card": card, "action": action, "reason": reason,
+            "expected": expected, "answer": answer,
+            "agreed": (answer == expected) if answer else None,
+            "error_kind": error_kind, "model": result.get("model"),
+            "latency_ms": result.get("latency_ms"),
+        })
+        jev_save_state(directory, state)
+    return {"enabled": True, "calls": calls, "skipped": skipped}
+
+
+def jev_report(directory, days=7, now_fn=None):
+    """Agreement per action from the UTC day JSONL files."""
+    end = (now_fn or now)()
+    paths = [os.path.join(directory, (end - timedelta(days=d)).strftime("%Y-%m-%d") + ".jsonl")
+             for d in range(max(1, int(days)))]
+    actions, rows = {}, 0
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            rows += 1
+            action = row.get("action") or "unknown"
+            s = actions.setdefault(action, {"rows": 0, "resume": 0, "not_resume": 0,
+                                            "errors": 0, "compared": 0, "agreed": 0,
+                                            "latency_ms": 0, "models": {}})
+            s["rows"] += 1
+            if row.get("error_kind"):
+                s["errors"] += 1
+            if row.get("answer") == "resume":
+                s["resume"] += 1
+            elif row.get("answer") == "not_resume":
+                s["not_resume"] += 1
+            if row.get("agreed") is True:
+                s["agreed"] += 1
+                s["compared"] += 1
+            elif row.get("agreed") is False:
+                s["compared"] += 1
+            try:
+                s["latency_ms"] += int(row.get("latency_ms") or 0)
+            except (TypeError, ValueError):
+                pass
+            model = row.get("model")
+            if isinstance(model, str) and model:
+                s["models"][model] = s["models"].get(model, 0) + 1
+    for s in actions.values():
+        s["agreement_pct"] = round(100.0 * s["agreed"] / s["compared"], 1) if s["compared"] else None
+        s["mean_latency_ms"] = round(s["latency_ms"] / s["rows"], 1) if s["rows"] else 0
+        del s["latency_ms"]
+    return {"files": sum(1 for p in paths if os.path.exists(p)), "rows": rows, "actions": actions}
+
+
 # --------------------------------------------------------------------- main
 def main():
     args = sys.argv[1:]
@@ -2471,6 +2790,31 @@ def main():
     rp_cards = ROLE_PILOT_MAX_CARDS
     if "--max-role-pilot-cards" in args:
         rp_cards = max(1, int(args[args.index("--max-role-pilot-cards") + 1]))
+    # M-670: opt-in, off by default. The env file is read for exactly three
+    # lines by jev_read_env; nothing here copies, prints or logs the key.
+    jev_dir = JEV_SHADOW_DEFAULT_DIR
+    if "--jev-shadow-dir" in args:
+        jev_dir = args[args.index("--jev-shadow-dir") + 1]
+    if "--jev-report" in args:
+        days = 7
+        if "--jev-report-days" in args:
+            days = max(1, int(args[args.index("--jev-report-days") + 1]))
+        print(json.dumps({"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "tool": "orch-sweep", "mode": "jev-report", "days": days,
+                          **jev_report(jev_dir, days)}, indent=1, ensure_ascii=False))
+        return 0
+    jev_opts = None
+    if "--jev-shadow" in args:
+        jev_opts = {
+            "enabled": True,
+            "dir": jev_dir,
+            "env_file": (args[args.index("--jev-env-file") + 1]
+                         if "--jev-env-file" in args else JEV_SHADOW_DEFAULT_ENV),
+            "cap": max(1, int(args[args.index("--jev-hour-cap") + 1]))
+                   if "--jev-hour-cap" in args else JEV_SHADOW_DEFAULT_CAP,
+            "call_timeout": JEV_SHADOW_CALL_TIMEOUT_S,
+            "pass_timeout": JEV_SHADOW_PASS_TIMEOUT_S,
+        }
 
     if "--free-questions" in args:
         fq_names = agent_names()
@@ -2504,7 +2848,7 @@ def main():
                    v2_enabled=not stuck_list, v2_apply=v2_apply,
                    v2_cards=v2_cards, wake_limit=wake_limit,
                    role_pilot_apply=v2_apply, role_pilot_config_path=rp_config,
-                   role_pilot_cards=rp_cards)
+                   role_pilot_cards=rp_cards, jev_opts=jev_opts)
     if stuck_list:
         print(json.dumps({"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                           "tool": "orch-sweep", "mode": "stuck-list",
