@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..95"
+echo "1..102"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -1524,6 +1524,172 @@ check_jev "jev-episode-error-row"
 check_jev "jev-key-no-redirect"
 check_jev "jev-timeout"
 check_jev "jev-report"
+
+# M-676: difficulty backfill under --apply. Offline: an in-memory Source
+# records every property write, a scratch ledger proves rollback by the real
+# tier-difficulty tool, and a stubbed sweep proves routing is unaffected.
+check_difficulty() {
+  local name="$1"
+  if python3 - "$name" <<'EOF'; then
+import importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+name = sys.argv[1]
+TD = os.path.realpath("../tier-pick-audit/tier-difficulty")
+tmp = tempfile.mkdtemp(prefix=".diff-", dir=".")
+ledger = os.path.join(tmp, "ledger.json")
+
+class Src:
+    def __init__(self, issues, fail=()):
+        self._issues = json.loads(json.dumps(issues))
+        self.writes = []
+        self.fail = set(fail)
+    def issues(self): return self._issues
+    def runs(self, ref): return []
+    def pull_requests(self, ref): return {"pull_requests": []}
+    def prop_set(self, i, n, v):
+        self.writes.append(("set", i, n, v))
+        if (i, n) in self.fail: return 1, "", "boom"
+        for issue in self._issues:
+            if issue.get("id") == i:
+                props = issue.setdefault("properties", [])
+                for p in props:
+                    if p.get("name") == n: p["value"] = v; break
+                else: props.append({"name": n, "value": v})
+        return 0, "{}", ""
+    def prop_unset(self, i, n):
+        self.writes.append(("unset", i, n))
+        for issue in self._issues:
+            if issue.get("id") == i:
+                issue["properties"] = [p for p in issue.get("properties", []) if p.get("name") != n]
+        return 0, "{}", ""
+
+def issue(i, st="todo", props=(), prio="high", desc="short"):
+    return {"id": i, "identifier": "M-" + i.upper(), "status": st, "priority": prio,
+            "description": desc, "labels": [], "parent_issue_id": None,
+            "properties": [{"name": n, "value": v} for n, v in props]}
+
+def base():
+    return [issue("a"), issue("b", props=(("important_level", 4), ("complexity", 3))),
+            issue("c", props=(("complexity", 2),)), issue("d", st="in_review")]
+
+ok, detail = True, ""
+try:
+    if name == "difficulty-dry-run-no-write":
+        src = Src(base())
+        r = s.difficulty_backfill(base(), apply=False, ledger_path=ledger, source=src)
+        ok = (r["status"] == "not-applied" and r["set"] == [] and src.writes == []
+              and not os.path.exists(ledger) and r["skipped"] == [] and r["errors"] == [])
+        detail = json.dumps({"status": r["status"], "writes": len(src.writes)})
+    elif name == "difficulty-only-unset":
+        src = Src(base())
+        r = s.difficulty_backfill(base(), apply=True, cap=10, ledger_path=ledger, source=src)
+        cards = sorted({x["card"] for x in r["set"]})
+        reasons = {x["card"]: x["reason"] for x in r["skipped"]}
+        data = json.load(open(ledger))
+        entries = data["entries"]
+        ok = (cards == ["M-A"] and len(r["set"]) == 2
+              and reasons == {"M-B": "skip-has-value", "M-C": "skip-has-value", "M-D": "skip-status"}
+              and len(entries) == 2 and all(e["previous"] is None for e in entries)
+              and data["tool"] == "tier-difficulty" and data["version"] == 1
+              and r["status"] == "ok")
+        detail = json.dumps({"set": r["set"], "skipped": r["skipped"]})
+    elif name == "difficulty-cap":
+        issues = [issue("k%d" % n) for n in range(6)]
+        src = Src(issues)
+        r = s.difficulty_backfill(issues, apply=True, cap=4, ledger_path=ledger, source=src)
+        chosen = sorted({x["card"] for x in r["set"]})
+        capped = [x for x in r["skipped"] if x["reason"] == "cap"]
+        ok = (len(r["set"]) == 4 and len(src.writes) == 4
+              and chosen == ["M-K0", "M-K1"] and len(capped) == 4
+              and len(r["would_set"]) == 12)
+        detail = json.dumps({"chosen": chosen, "cap_skips": len(capped)})
+    elif name == "difficulty-write-failure":
+        issues = [issue("a"), issue("b")]
+        src = Src(issues, fail={("a", "complexity")})
+        r = s.difficulty_backfill(issues, apply=True, ledger_path=ledger, source=src)
+        ok = (len(r["errors"]) == 1 and r["status"] == "partial"
+              and r["errors"][0]["card"] == "M-A" and r["errors"][0]["field"] == "complexity"
+              and len(r["set"]) == 3 and os.path.exists(ledger))
+        detail = json.dumps({"errors": r["errors"], "set": len(r["set"])})
+    elif name == "difficulty-script-missing":
+        src = Src(base())
+        r = s.difficulty_backfill(base(), apply=True, ledger_path=ledger,
+                                  script_path=os.path.join(tmp, "missing"), source=src)
+        ok = (r["status"] == "script_missing" and r["set"] == [] and src.writes == []
+              and len(r["errors"]) == 1 and not os.path.exists(ledger))
+        detail = json.dumps({"status": r["status"], "error": r["errors"]})
+    elif name == "difficulty-ledger-rollback":
+        issues = [issue("a"), issue("e")]
+        src = Src(issues)
+        r = s.difficulty_backfill(issues, apply=True, ledger_path=ledger, source=src)
+        data = json.load(open(ledger))
+        # Replay the sweep writes into a fixture so the real tool can roll back.
+        fixture = {"issues": json.loads(json.dumps(issues))}
+        for entry in data["entries"]:
+            for item in fixture["issues"]:
+                if item["id"] == entry["issue_id"]:
+                    item["properties"] = [p for p in item["properties"] if p["name"] != entry["field"]]
+                    item["properties"].append({"name": entry["field"], "value": entry["set"]})
+        fp = os.path.join(tmp, "state.json")
+        json.dump(fixture, open(fp, "w"))
+        proc = subprocess.run(["python3", TD, "--fixture", fp, "--ledger", ledger, "--unset"],
+                              capture_output=True, text=True)
+        ok = (proc.returncode == 0 and len(data["entries"]) == 4
+              and "restored 4 values" in proc.stdout
+              and json.load(open(ledger))["entries"] == []
+              and len(r["set"]) == 4)
+        detail = proc.stdout.strip().replace("\n", " | ")
+    elif name == "difficulty-sweep-integration":
+        fixed = s.parse_ts("2026-11-30T12:00:00Z")
+        def stub():
+            s.fetch_issues = lambda: {"issues": [{"id": "i1", "identifier": "M-1",
+                                                  "status": "in_progress", "assignee_type": "agent",
+                                                  "assignee_id": "a1", "last_activity_at": "2026-11-30T09:00:00Z"}],
+                                      "has_more": False}
+            s.card_runs = lambda i: []
+            s.card_wakeups = lambda i: []
+            s.fetch_queues = lambda t: {}
+            s.read_seats = lambda: None
+            s.baseline_resume = lambda: {}
+            s.collect_incomplete_turns = lambda issues, issue_errors=None: {"state": None, "actions": []}
+            s.role_pilot_config = lambda p: ({"pct": 0, "engineer_role_id": "e", "lead_role_id": "l"}, None)
+            s.now = lambda: fixed
+        stub()
+        off = s.sweep({"rows": []}, {}, all_prs=[], apply_cooldown=False, max_cards=0)
+        stub()
+        on = s.sweep({"rows": []}, {}, all_prs=[], apply_cooldown=False, max_cards=0,
+                     difficulty_apply=True, difficulty_cap=10, difficulty_ledger=ledger,
+                     difficulty_source=Src([issue("a")]))
+        ok = (off["difficulty"]["status"] == "not-applied"
+              and on["difficulty"]["status"] == "ok" and len(on["difficulty"]["set"]) == 2
+              and off["board"] == on["board"] and off["role_pilot"] == on["role_pilot"]
+              and off["counts"] == on["counts"])
+        detail = json.dumps({"off": off["difficulty"]["status"], "on": on["difficulty"]["status"],
+                             "set": len(on["difficulty"]["set"])})
+    else:
+        ok, detail = False, "unknown case " + name
+except Exception as exc:
+    ok, detail = False, "raised " + repr(exc)[:300]
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+print(("PASS " if ok else "FAIL ") + name + " :: " + detail)
+sys.exit(0 if ok else 1)
+EOF
+    npass=$((npass+1)); echo "ok - $name"
+  else
+    nfail=$((nfail+1)); echo "not ok - $name"
+  fi
+}
+
+check_difficulty "difficulty-dry-run-no-write"
+check_difficulty "difficulty-only-unset"
+check_difficulty "difficulty-cap"
+check_difficulty "difficulty-write-failure"
+check_difficulty "difficulty-script-missing"
+check_difficulty "difficulty-ledger-rollback"
+check_difficulty "difficulty-sweep-integration"
 
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]
