@@ -1396,9 +1396,13 @@ try:
                      http_fn=yes, clock=lambda: fixed)
         allowed = {"state", "model", "questions"}
         fields = {"status", "assignee_type", "idle_minutes", "has_live_run",
-                  "wakeup_pending", "open_pr", "failure_class"}
+                  "wakeup_pending", "open_pr", "failure_class", "wakeup_fired",
+                  "wakeup_age_hours", "wakeup_dead", "wakeup_stale", "account_cooling"}
         ok = (all(set(p) <= allowed for p in calls) and
               all(set(p["state"]["issue"]) <= fields for p in calls) and
+              all({"wakeup_fired", "wakeup_age_hours", "wakeup_dead",
+                   "wakeup_stale", "account_cooling"} <= set(p["state"]["issue"])
+                  for p in calls) and
               all(p["model"] == "jev-1.13-free" for p in calls) and
               all(p["questions"]["needs_resume"]["type"] == "noul" for p in calls) and
               calls[1]["state"]["issue"]["assignee_type"] == "member" and
@@ -1484,16 +1488,86 @@ try:
     elif name == "jev-report":
         os.makedirs(logdir, exist_ok=True)
         with open(os.path.join(logdir, "2026-11-30.jsonl"), "w") as fh:
-            for row in [{"time": "t", "card": "M-1", "action": "resumable", "answer": "resume", "agreed": True, "latency_ms": 10, "model": "jev-1.13-free"},
-                        {"time": "t", "card": "M-2", "action": "wakeup-pending", "answer": "resume", "agreed": False, "latency_ms": 20, "model": "jev-1.13-free"},
-                        {"time": "t", "card": "M-3", "action": "resumable", "error_kind": "http", "answer": None, "agreed": None, "latency_ms": 5, "model": None}]:
+            for row in [{"time": "t", "card": "M-1", "action": "resumable", "answer": "resume", "agreed": True, "latency_ms": 10, "model": "jev-1.13-free", "question_version": 2},
+                        {"time": "t", "card": "M-2", "action": "wakeup-pending", "answer": "resume", "agreed": False, "latency_ms": 20, "model": "jev-1.13-free", "question_version": 2},
+                        {"time": "t", "card": "M-3", "action": "resumable", "error_kind": "http", "answer": None, "agreed": None, "latency_ms": 5, "model": None, "question_version": 2}]:
                 fh.write(json.dumps(row) + "\n")
         rep = s.jev_report(logdir, days=1, now_fn=lambda: fixed)
-        a = rep["actions"]
-        ok = (rep["rows"] == 3 and a["resumable"]["agreement_pct"] == 100.0
+        a = rep["versions"]["2"]["actions"]
+        ok = (rep["rows"] == 3 and set(rep["versions"]) == {"2"}
+              and a["resumable"]["agreement_pct"] == 100.0
               and a["resumable"]["errors"] == 1
               and a["wakeup-pending"]["agreement_pct"] == 0.0)
         detail = json.dumps(rep)
+    elif name == "jev-report-versioned":
+        os.makedirs(logdir, exist_ok=True)
+        v1 = {"card": "old", "action": "resumable", "answer": "not_resume", "agreed": False,
+              "latency_ms": 5, "model": "old-model"}
+        v2 = dict(v1, card="new", answer="resume", agreed=True, question_version=2)
+        with open(os.path.join(logdir, "2026-11-30.jsonl"), "w") as fh:
+            for r in (v1, v2):
+                fh.write(json.dumps(r) + "\n")
+        rep = s.jev_report(logdir, days=1, now_fn=lambda: fixed)
+        versions = rep["versions"]
+        ok = (set(versions) == {"1", "2"} and rep["rows"] == 2
+              and versions["1"]["rows"] == 1 and versions["2"]["rows"] == 1
+              and set(versions["1"]["actions"]) == {"resumable"}
+              and set(versions["2"]["actions"]) == {"resumable"}
+              and versions["1"]["actions"]["resumable"]["agreement_pct"] == 0.0
+              and versions["2"]["actions"]["resumable"]["agreement_pct"] == 100.0)
+        detail = json.dumps(rep)
+    elif name == "jev-payload-neutral":
+        q = s.jev_shadow_payload({"state": {}}, "m")["questions"]["needs_resume"]
+        text = json.dumps(q, ensure_ascii=False).lower()
+        crit = q["criteria"]
+        ok = ("stalled" not in text
+              and q["instructions"] == "Should the operator start a new run for this card now?"
+              and all(word not in text for word in
+                      ("resumable", "wakeup-pending", "cooldown-routing", "run-live"))
+              and str(s.IDLE_THRESHOLD_MIN) in crit["true"]
+              and str(s.IDLE_THRESHOLD_MIN) in crit["false"]
+              and str(s.STALE_WAKEUP_HOURS) in crit["true"]
+              and "live wakeup" in crit["false"] and "cooling" in crit["true"]
+              and "cooldown" in crit["false"] and "dead" in crit["true"]
+              and "stale" in crit["true"] and s.JEV_SHADOW_QUESTION_VERSION == 2)
+        detail = json.dumps(q, ensure_ascii=False)
+    elif name == "jev-request-no-leak":
+        s.jev_shadow(board, {}, opts, http_fn=yes, clock=lambda: fixed)
+        p = calls[0]
+        def keys(o):
+            if isinstance(o, dict):
+                out = set()
+                for k, v in o.items():
+                    out.add(k)
+                    out |= keys(v)
+                return out
+            if isinstance(o, list):
+                out = set()
+                for v in o:
+                    out |= keys(v)
+                return out
+            return set()
+        ok = (set(p) == {"state", "model", "questions"}
+              and not (keys(p) & {"action", "reason", "expected"})
+              and all(r.get("question_version") == s.JEV_SHADOW_QUESTION_VERSION
+                      for r in rows()))
+        detail = json.dumps({"keys": sorted(keys(p)), "rows": len(rows())})
+    elif name == "jev-state-facts":
+        facts = {"M-1": {"wakeup_fired": True, "wakeup_age_hours": 30.26,
+                         "account_cooling": True}}
+        s.jev_shadow(board[:1], {}, opts, http_fn=yes, clock=lambda: fixed, facts=facts)
+        issue = rows()[0]["state"]["issue"]
+        ok = (issue["wakeup_fired"] is True and issue["wakeup_age_hours"] == 30.3
+              and issue["account_cooling"] is True)
+        # Board metadata is the fallback when no slim facts map is supplied.
+        s.jev_shadow([card("M-9", "resumable", "idle", wakeup_detail=[
+            {"id": "abcdef12", "kind": "children_done", "live": False,
+             "dead_reason": "condition-stale", "age_hours": 50.0, "fired": False}])],
+            {}, opts, http_fn=yes, clock=lambda: fixed)
+        i9 = [r for r in rows() if r["card"] == "M-9"][0]["state"]["issue"]
+        ok = ok and i9["wakeup_dead"] is True and i9["wakeup_stale"] is True \
+            and i9["wakeup_age_hours"] == 50.0 and i9["account_cooling"] is False
+        detail = json.dumps({"facts": issue, "board_fallback": i9})
     else:
         ok, detail = False, "unknown case " + name
 except Exception as exc:  # a test failure must be visible with its cause
@@ -1524,6 +1598,10 @@ check_jev "jev-episode-error-row"
 check_jev "jev-key-no-redirect"
 check_jev "jev-timeout"
 check_jev "jev-report"
+check_jev "jev-report-versioned"
+check_jev "jev-payload-neutral"
+check_jev "jev-request-no-leak"
+check_jev "jev-state-facts"
 
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]
