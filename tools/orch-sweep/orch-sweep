@@ -322,7 +322,7 @@ def fetch_issues():
     for st in ("in_progress", "planing_2", "todo", "blocked", "wait_for_decision",
                "agent_review_deploy"):
         d = sh_json(["multica", "issue", "list", "--output", "json", "--status", st,
-                     "--fields", "identifier,id,status,assignee_id,updated_at,last_activity_at,priority,title,description,metadata"])
+                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata"])
         if isinstance(d, dict) and "__error__" in d:
             errors.append({"status": st, "error": d["__error__"]})
             continue
@@ -2584,14 +2584,14 @@ def jev_http_call(payload, api_base, key, timeout_s):
     req = urllib.request.Request(
         api_base.rstrip("/") + "/systemone",
         data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-        headers={
-            "authorization": "Bearer " + key,
-            "content-type": "application/json",
-            "accept": "application/json",
-            "user-agent": JEV_SHADOW_USER_AGENT,
-        },
         method="POST",
     )
+    req.add_header("content-type", "application/json")
+    req.add_header("accept", "application/json")
+    req.add_header("user-agent", JEV_SHADOW_USER_AGENT)
+    # urllib copies normal headers to a redirect target. The key must never
+    # leave the original host, so it is an unredirected header.
+    req.add_unredirected_header("authorization", "Bearer " + key)
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return resp.getcode(), dict(resp.headers.items()), resp.read(1 << 20), None
@@ -2675,10 +2675,17 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
     deadline = time.monotonic() + pass_timeout
     stamp = when.strftime("%Y-%m-%dT%H:%M:%SZ")
     for entry in board:
+        card = entry.get("card") or "?"
+        # An unreadable board row says nothing about the card's stall: keep
+        # its episode rather than treating the missing action as a recovery.
+        if entry.get("error"):
+            continue
         action = entry.get("action")
         if action not in JEV_SHADOW_ACTIONS or entry.get("active_run"):
+            # A live run or a non-shadow action closes this stall episode, so
+            # the same card can be observed again if it stalls later.
+            state["episodes"].pop(card, None)
             continue
-        card = entry.get("card") or "?"
         reason = entry.get("reason")
         expected = "resume" if action == "resumable" else "not_resume"
         episode = state["episodes"].get(card)
@@ -2689,9 +2696,9 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
            time.monotonic() >= deadline:
             skipped += 1
             continue
-        result = jev_shadow_call(
-            jev_shadow_state(entry, (assignee_types or {}).get(card)),
-            model, api_base, key, call_timeout, http_fn=http_fn)
+        state_payload = jev_shadow_state(entry, (assignee_types or {}).get(card))
+        result = jev_shadow_call(state_payload, model, api_base, key, call_timeout,
+                                 http_fn=http_fn)
         calls += 1
         state["calls"] += 1
         state["episodes"][card] = {"action": action, "at": stamp}
@@ -2705,9 +2712,11 @@ def jev_shadow(board, assignee_types, opts, http_fn=None, clock=None):
             "expected": expected, "answer": answer,
             "agreed": (answer == expected) if answer else None,
             "error_kind": error_kind, "model": result.get("model"),
-            "latency_ms": result.get("latency_ms"),
+            "latency_ms": result.get("latency_ms"), "state": state_payload,
         })
-        jev_save_state(directory, state)
+    # Persist even when this pass made no call: episode closures and an open
+    # 429 breaker must survive to the next tick.
+    jev_save_state(directory, state)
     return {"enabled": True, "calls": calls, "skipped": skipped}
 
 
