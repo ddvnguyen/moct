@@ -5,8 +5,9 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
 
 - `orch-sweep` — the script. Run with no flags for the full tick JSON,
   including the `v2` block (invariant, blocked kinds, wakes, Leader queue).
-  `--apply` is the only mode that writes: it arms the v2 wakes and records the
-  per-card budget. `--invariant` and `--blocked-kinds` print those slices and
+  `--apply` is the only mode that writes: it arms the v2 wakes, records the
+  per-card budget, and backfills difficulty fields (see M-676 below) before
+  routing. `--invariant` and `--blocked-kinds` print those slices and
   write nothing. `--role-pilot-config <path>` (default `role-pilot.json` beside
   the script) and `--max-role-pilot-cards N` (default 20) tune the M-588 role
   split; `--apply` is what records an arm. Role readiness is decided by a
@@ -37,7 +38,10 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   runtime, stale runtime, no capacity, all tiers manual/cooldown, and a probe
   error each land on `named` with a precise `reason`. The harness puts a
   `multica` shim on `PATH` (empty JSON for any un-stubbed call except a seeded
-  `role-route`), so it runs in CI where no CLI exists.
+  `role-route`), so it runs in CI where no CLI exists. The M-676 `difficulty-*`
+  cases use an in-memory source and a scratch ledger: dry run, unset cards
+  only, existing values untouched, cap, failed write, missing script, rollback
+  by the real `tier-difficulty --unset`, and unchanged board/routing.
 - `tick-prompt-delta.md` — the Orchestrator prompt text to apply with the
   deploy; without it the tick still carries the hash gate and v2 is inert.
 
@@ -185,6 +189,65 @@ eligible[], skipped[], recorded[], counts{role,named,skipped,existing,fallback,
 intended_role}, truncated}`. `counts.fallback` is the intent-to-treat count:
 cards that hashed into the role arm but were routed `named` because a Role was
 unavailable.
+
+## Difficulty backfill (M-676)
+
+`--apply` fills `important_level` / `complexity` on cards that have **both**
+fields unset, immediately before the role-pilot / routing step reads them. The
+M-423 resolver reads a missing field as 1/1, so without this the tier quality
+floor never rises for cards created without planning (M-588 B4).
+
+**Rules live in one place.** The sweep imports
+`tools/tier-pick-audit/tier-difficulty` (M-598) and calls its `build_plan` /
+`apply_plan` / `load_ledger` functions; no derivation rule is copied here. It
+finds the script either beside itself (the installed layout) or at
+`../tier-pick-audit/tier-difficulty` (the repo layout). Override with
+`--difficulty-script <path>` or `TIER_DIFFICULTY_PATH`.
+
+**Same facts as the standalone tool.** `fetch_issues()` requests `properties`
+with `--resolve-properties` (an unset card returns `[]`) plus `labels` and
+`parent_issue_id`; the risk-label and epic-parent rules therefore fire exactly
+as they do in `tier-difficulty`. Backlog cards are read separately *for the
+child count only* and are never write candidates (`--apply` still touches only
+todo/planing_2/in_progress). A row whose `properties` key is missing or is not
+a list is reported `properties_unreadable` and skipped — never mistaken for an
+unset card.
+
+**Scope is narrower than the standalone tool.** Only `todo`, `planing_2` and
+`in_progress` cards with neither field present are written. A card with any
+existing value — including the 1/1 a previous tick derived — is skipped with
+reason `skip-has-value`; closed/review statuses are `skip-status`. An existing
+human value is therefore never changed, and every card gets both fields at
+once (no half-set cards).
+
+**Ledger.** Writes go to the same ledger format as `tier-difficulty`, at the
+stable host path `/mnt/workspace/tier-difficulty/ledger.json` (override with
+`--difficulty-ledger <path>`). Rollback is the standalone tool:
+
+```sh
+tier-difficulty --unset --ledger /mnt/workspace/tier-difficulty/ledger.json
+```
+
+**Bound and fail open.** `--max-difficulty-writes N` (default 10) caps property
+writes per pass; a card that does not fit the remaining budget is reported
+`cap` and picked up on a later tick. The ledger is proven writable *before*
+the first card is touched (an unwritable ledger means zero writes), and it is
+saved after every landed write, so an exception later in the pass cannot lose
+the rollback entry for writes that already happened. A missing script,
+unreadable ledger, CLI error or timeout (`--difficulty-script`,
+`TIER_DIFFICULTY_PATH`, 15 s write timeout) only adds an error to the report —
+routing, sweep output and the exit code are unchanged. The full JSON carries
+`difficulty: {status, apply, cap, ledger, script, set[], skipped[], errors[],
+would_set[], counts{}}`; without `--apply` it is `status: "not-applied"` and
+nothing is written.
+
+The seeded offline cases (`difficulty-*` in `orch-sweep.test.sh`) cover dry-run
+purity, existing values untouched, the per-pass cap, a failed write, a missing
+script, ledger rollback by the real `tier-difficulty --unset`, unchanged
+board/routing in a sweep, the real `fetch_issues()` path through a `multica`
+shim that honours `--fields` / `--resolve-properties` (label and epic-parent
+derivation, valued and unreadable rows skipped), an unwritable ledger causing
+zero writes, and a mid-apply exception keeping the landed ledger entries.
 
 ## Stuck-list triggers (M-268, deterministic, no LLM judgment)
 
@@ -355,7 +418,12 @@ prompt text from `tick-prompt-delta.md`:
 
 ```sh
 cp tools/orch-sweep/orch-sweep /mnt/workspace/bin/orch-sweep
+cp tools/tier-pick-audit/tier-difficulty /mnt/workspace/bin/tier-difficulty
 ```
+
+Both files must be installed **side by side** — the sweep imports the script
+next to itself. Do not install them or edit the autopilot from a build PR: the
+Leader does that after review.
 
 Rollback for M-268: remove the trigger paragraph from the Orchestrator
 instructions + tick autopilot; the committee stops because no wakeups arrive.

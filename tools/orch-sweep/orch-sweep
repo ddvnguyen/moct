@@ -322,12 +322,16 @@ def fetch_issues():
     # (in_progress + gate-waiting + assigned todos + blocked/waiting/review for
     # the M-392 invariant pass) can exceed that. Still cheap: 6 list calls.
     # `description` + `metadata` feed the v2 ref scan and `block_kind`; they
-    # ride this call instead of one `issue get` per card.
+    # ride this call instead of one `issue get` per card. M-676: properties,
+    # labels and parent_issue_id are read with the same flags as tier-difficulty
+    # (--resolve-properties turns properties into a list of {name,value}); an
+    # unset card comes back as [], so a missing key is never read as "unset".
     issues, seen, errors = [], set(), []
     for st in ("in_progress", "planing_2", "todo", "blocked", "wait_for_decision",
                "agent_review_deploy"):
         d = sh_json(["multica", "issue", "list", "--output", "json", "--status", st,
-                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata"])
+                     "--resolve-properties",
+                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata,properties,labels,parent_issue_id"])
         if isinstance(d, dict) and "__error__" in d:
             errors.append({"status": st, "error": d["__error__"]})
             continue
@@ -653,6 +657,301 @@ def build_role_pilot(issues, board_runs, names, cfg, cfg_error, apply=False,
     }
 
 
+# ------------------------------------------- M-676: difficulty backfill on tick
+# The M-423 resolver reads missing important_level/complexity as 1/1, so the
+# quality floor never rises for a card that was never planned (M-588 B4).
+# tier-difficulty (M-598) owns both the derivation rules and the ledger format;
+# this hook imports that module and reuses it — the rules must not be copied
+# into a second place. It runs only under --apply, before routing reads the
+# card, and fails open: no error here may change routing or the exit code.
+DIFFICULTY_STATUSES = {"todo", "planing_2", "in_progress"}
+DIFFICULTY_WRITES_DEFAULT = 10
+DIFFICULTY_LEDGER_DEFAULT = "/mnt/workspace/tier-difficulty/ledger.json"
+DIFFICULTY_TIMEOUT_S = 15
+
+
+def difficulty_script_path(path=None):
+    """Find tier-difficulty in either install layout (or an explicit path)."""
+    env = path or os.environ.get("TIER_DIFFICULTY_PATH")
+    if env:
+        return env
+    here = os.path.dirname(os.path.realpath(__file__))
+    # The README installs both scripts side by side in /mnt/workspace/bin;
+    # the repo keeps tier-difficulty in ../tier-pick-audit.
+    candidates = (os.path.join(here, "tier-difficulty"),
+                  os.path.join(here, os.pardir, "tier-pick-audit", "tier-difficulty"))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.realpath(candidate)
+    return candidates[0]  # reported as script_missing, never written
+
+
+def load_difficulty_module(path=None):
+    """(module, path, error). A broken install only produces an error string."""
+    script = difficulty_script_path(path)
+    if not os.path.isfile(script):
+        return None, None, "script_missing:%s" % script
+    try:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("tier_difficulty_sweep", script)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module, script, None
+    except Exception as exc:  # noqa: BLE001 - fail open on a bad install
+        return None, None, "script_load_failed:%s" % repr(exc)[:150]
+
+
+def difficulty_children():
+    """Backlog cards, read only to feed tier-difficulty's epic-parent rule.
+
+    The board fetch intentionally excludes backlog, but tier-difficulty counts
+    non-closed children from one full list pass. Read backlog here and pass it
+    to the hook for the child count only — never as write candidates.
+    """
+    d = sh_json(["multica", "issue", "list", "--output", "json", "--status", "backlog",
+                 "--fields", "id,parent_issue_id,status", "--limit", "100", "--offset", "0"])
+    rows = d if isinstance(d, list) else (d.get("issues", []) if isinstance(d, dict) else [])
+    return [r for r in rows if isinstance(r, dict)]
+
+
+class DifficultySource:
+    """tier-difficulty Source over the issues this sweep pass already read.
+
+    Reads are in-memory (no second board call); writes use the same CLI call
+    tier-difficulty makes, with a hard timeout so a wedged CLI cannot stall a
+    tick. A caller may inject write_fn for offline tests.
+    """
+
+    def __init__(self, issues, cli=None, timeout=DIFFICULTY_TIMEOUT_S, write_fn=None):
+        self._issues = issues
+        self.cli = cli or os.environ.get("MULTICA_CLI_PATH") or "multica"
+        self.timeout = timeout
+        self.write_fn = write_fn
+        self.calls = []
+
+    def issues(self):
+        return self._issues
+
+    def runs(self, issue_ref):
+        return []  # difficulty_backfill never requests --with-runs
+
+    def pull_requests(self, issue_ref):
+        return {"pull_requests": []}  # nor --with-prs
+
+    def _write(self, op, issue_id, name, value=None):
+        if self.write_fn is not None:
+            result = self.write_fn(op, issue_id, name, value)
+            self.calls.append({"op": op, "issue_id": issue_id,
+                               "name": name, "value": value})
+            return result
+        args = [self.cli, "issue", "property", op, issue_id, "--name", name]
+        if op == "set":
+            args += ["--value", str(value)]
+        args += ["--output", "json"]
+        try:
+            rc, out, err = sh(args, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001 - a write error is a report, not a crash
+            rc, out, err = 1, "", repr(exc)[:200]
+        self.calls.append({"op": op, "issue_id": issue_id, "name": name,
+                           "value": value, "rc": rc})
+        return rc, out, err
+
+    def prop_set(self, issue_id, name, value):
+        return self._write("set", issue_id, name, value)
+
+    def prop_unset(self, issue_id, name):
+        return self._write("unset", issue_id, name)
+
+
+class DifficultySourceView:
+    """Delegate writes to an injected Source, but make its reads authoritative.
+
+    Validation of `properties` must hold even when a caller injects a source:
+    a row we could not read is never handed to tier-difficulty as "unset".
+    """
+
+    def __init__(self, delegate, issues):
+        self._delegate = delegate
+        self._issues = issues
+        for attr in ("calls", "writes"):  # keep write traces visible on the view
+            if hasattr(delegate, attr):
+                setattr(self, attr, getattr(delegate, attr))
+
+    def issues(self):
+        return self._issues
+
+    def runs(self, ref):
+        return self._delegate.runs(ref)
+
+    def pull_requests(self, ref):
+        return self._delegate.pull_requests(ref)
+
+    def prop_set(self, issue_id, name, value):
+        return self._delegate.prop_set(issue_id, name, value)
+
+    def prop_unset(self, issue_id, name):
+        return self._delegate.prop_unset(issue_id, name)
+
+
+def difficulty_backfill(issues, apply=False, cap=DIFFICULTY_WRITES_DEFAULT,
+                        ledger_path=None, script_path=None, source=None, children=None):
+    """Fill difficulty fields on untouched cards. Always returns a report.
+
+    Scope is deliberately narrower than tier-difficulty's own --apply: only
+    todo/planing_2/in_progress cards with BOTH fields unset. An existing value
+    (including a 1/1 the tool derived itself on an earlier pass) is never
+    changed, so the resolver always sees the first derived value as the card's
+    baseline and rollback stays exact. `children` are backlog cards used only
+    for the epic-parent rule; they are never write candidates.
+
+    `issues` must come from fetch_issues() with --resolve-properties: an unset
+    card has `properties: []`, so a missing/non-list field is reported as
+    unreadable instead of being mistaken for "unset".
+    """
+    ledger_path = ledger_path or DIFFICULTY_LEDGER_DEFAULT
+    result = {"status": "not-applied", "apply": bool(apply), "cap": cap,
+              "ledger": ledger_path, "script": None,
+              "set": [], "skipped": [], "errors": [], "would_set": [],
+              "counts": {"in_scope": 0, "set": 0, "skipped": 0, "errors": 0}}
+    if not apply:
+        return result
+    module, script, error = load_difficulty_module(script_path)
+    result["script"] = script
+    if error:
+        result["status"] = error.split(":")[0]
+        result["errors"].append({"reason": error})
+        return result
+    try:
+        ledger = module.load_ledger(ledger_path)
+    except Exception as exc:  # noqa: BLE001
+        result["status"] = "ledger_unreadable"
+        result["errors"].append({"reason": repr(exc)[:200]})
+        return result
+    # Validate the shape tier-difficulty expects. With --resolve-properties an
+    # unset card has `properties: []`; a missing key or a map means we could
+    # not read the card at all, never that its fields are unset.
+    unreadable, readable = [], []
+    for issue in issues:
+        props = issue.get("properties")
+        if ("properties" not in issue or not isinstance(props, list)
+                or any(not isinstance(p, dict) for p in props)):
+            unreadable.append(issue)
+        else:
+            readable.append(issue)
+    for issue in unreadable:
+        result["skipped"].append({"card": issue.get("identifier") or issue.get("id"),
+                                  "reason": "properties_unreadable"})
+    read_rows = readable + list(children or [])
+    src = DifficultySource(read_rows) if source is None else DifficultySourceView(source, read_rows)
+    try:
+        rows = module.build_plan(src, False, False, ledger)
+        # Backlog rows exist only to feed the epic-parent child count.
+        rows = [r for r in rows if r.get("status") != "backlog"]
+    except Exception as exc:  # noqa: BLE001
+        result["status"] = "plan_failed"
+        result["errors"].append({"reason": repr(exc)[:200]})
+        return result
+
+    for row in rows:
+        present = row.get("current_raw_present") or {}
+        if row["status"] not in DIFFICULTY_STATUSES or not row["in_scope"]:
+            row["in_scope"] = False
+            reason = "skip-status"
+        elif any(present.get(name) for name in module.DIFFICULTY):
+            row["in_scope"] = False
+            reason = "skip-has-value"
+        else:
+            reason = None  # both unset: in scope, tier-difficulty's rules apply
+        row["scope_reason"] = reason
+        if not row["in_scope"]:
+            for name in module.DIFFICULTY:
+                if row["actions"][name] == "set":
+                    row["actions"][name] = reason
+        # Belt and braces: never overwrite a present field even if the
+        # imported planner would want to (human values are owned by the human).
+        for name in module.DIFFICULTY:
+            if present.get(name) and row["actions"][name] == "set":
+                row["actions"][name] = "skip-has-value"
+
+    candidates = [r for r in rows if r["in_scope"]
+                  and any(r["actions"][n] == "set" for n in module.DIFFICULTY)]
+    result["would_set"] = [
+        {"card": r["identifier"], "field": name, "to": r["derived"][name]}
+        for r in candidates for name in module.DIFFICULTY
+        if r["actions"][name] == "set"
+    ]
+    # Cap counts property writes, not cards. Keep each card whole: a card that
+    # does not fit the remaining budget is skipped so it can never be left
+    # half-set (which would make the next tick skip it as "has value").
+    budget = max(0, int(cap))
+    chosen = set()
+    for row in candidates:
+        need = sum(1 for n in module.DIFFICULTY if row["actions"][n] == "set")
+        if need <= budget:
+            budget -= need
+            chosen.add(row["issue_id"])
+        else:
+            row["cap_skipped"] = True
+    for row in rows:
+        if row["issue_id"] in chosen:
+            continue
+        if row.get("cap_skipped"):
+            reason = "cap"
+        else:
+            reason = row.get("scope_reason") or "cap"
+        result["skipped"].append({"card": row["identifier"], "reason": reason})
+        for name in module.DIFFICULTY:
+            if row["actions"][name] == "set":
+                row["actions"][name] = "skip-" + reason
+    result["counts"] = {"in_scope": len(candidates), "set": len(chosen),
+                        "skipped": len(result["skipped"]), "errors": 0}
+    result["status"] = "ok"
+    if not chosen:
+        return result
+    def save_ledger_now():
+        module.save_ledger(ledger_path, ledger)
+
+    try:
+        os.makedirs(os.path.dirname(ledger_path) or ".", exist_ok=True)
+        # Preflight: prove the rollback ledger is writable BEFORE any card is
+        # touched. An unwritable ledger means zero writes, not a partial board.
+        save_ledger_now()
+    except Exception as exc:  # noqa: BLE001
+        result["status"] = "ledger_unwritable"
+        result["errors"].append({"reason": repr(exc)[:200]})
+        return result
+    try:
+        # on_write saves after each landed write, so a later exception cannot
+        # lose the rollback entry for a write that already happened.
+        applied, errors = module.apply_plan(src, rows, ledger, ledger_path,
+                                            on_write=save_ledger_now)
+    except Exception as exc:  # noqa: BLE001 - a failed write never fails the tick
+        result["status"] = "apply_failed"
+        result["errors"].append({"reason": repr(exc)[:200]})
+        # Report the writes that landed before the failure. DifficultySource
+        # records call results; a test source may only record the tuple.
+        calls = getattr(src, "calls", None)
+        if not calls and hasattr(src, "writes"):
+            calls = [{"op": w[0], "issue_id": w[1], "name": w[2],
+                      "value": w[3] if len(w) > 3 else None, "rc": 0}
+                     for w in src.writes]
+        result["set"] = [
+            {"card": c.get("issue_id"), "field": c.get("name"), "to": c.get("value")}
+            for c in (calls or [])
+            if isinstance(c, dict) and c.get("op") == "set" and c.get("rc", 0) == 0
+        ]
+        return result
+    result["set"] = applied
+    result["errors"].extend(errors)
+    result["counts"]["set"] = len(applied)
+    result["counts"]["errors"] = len(errors)
+    if errors:
+        result["status"] = "partial"
+    return result
+
+
 def wakeup_age_hours(w, t):
     c = parse_ts(w.get("created_at"))
     return (t - c).total_seconds() / 3600.0 if c else None
@@ -972,6 +1271,8 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
           role_pilot_apply=False, role_pilot_config_path=None,
           role_pilot_cards=ROLE_PILOT_MAX_CARDS,
           role_pilot_route_fn=None, role_pilot_route_now=None,
+          difficulty_apply=False, difficulty_cap=DIFFICULTY_WRITES_DEFAULT,
+          difficulty_ledger=None, difficulty_script=None, difficulty_source=None,
           jev_opts=None, jev_http_fn=None):
     t_start = now()
     issues_d = fetch_issues()
@@ -1220,6 +1521,26 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     if v2_enabled:
         v2 = sweep_v2(issues, t_start, names, all_prs, v2_apply, wake_limit, v2_cards,
                       agent_row, todos, wip)
+    # M-676: under --apply only, fill difficulty fields on untouched cards
+    # before the role-pilot / routing step reads them. Fail open: a broken
+    # tier-difficulty install only adds an error report, never routing or a
+    # non-zero exit.
+    try:
+        # Backlog is not on the board, but tier-difficulty's epic-parent rule
+        # counts its children. Read it for the count only, never as a write
+        # candidate; a failed read just loses that one signal.
+        child_rows = difficulty_children() if difficulty_apply else []
+    except Exception:  # noqa: BLE001
+        child_rows = []
+    try:
+        difficulty = difficulty_backfill(
+            issues, apply=difficulty_apply, cap=difficulty_cap,
+            ledger_path=difficulty_ledger, script_path=difficulty_script,
+            source=difficulty_source, children=child_rows)
+    except Exception as exc:  # noqa: BLE001 - belt and braces for the tick
+        difficulty = {"status": "error", "apply": bool(difficulty_apply),
+                      "cap": difficulty_cap, "ledger": difficulty_ledger or DIFFICULTY_LEDGER_DEFAULT,
+                      "script": None, "set": [], "skipped": [], "errors": [{"reason": repr(exc)[:200]}]}
     # M-588 B1b: deterministic role split for cards entering todo/in_progress
     # that have not been run yet. Never raises: a pilot error must not stall the tick.
     # Only rows whose run count was actually read: an error row carries no
@@ -1251,6 +1572,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     return {"board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
             "cooldown_writes": cooldown_writes, "counts": counts, "stuck": stuck,
             "v2": v2,
+            "difficulty": difficulty,
             "role_pilot": role_pilot,
             "incomplete_turns": incomplete_turns,
             "queues": fetch_queues(t_start),
@@ -2897,6 +3219,16 @@ def main():
     rp_cards = ROLE_PILOT_MAX_CARDS
     if "--max-role-pilot-cards" in args:
         rp_cards = max(1, int(args[args.index("--max-role-pilot-cards") + 1]))
+    # M-676: difficulty backfill, --apply only. Cap counts property writes.
+    diff_cap = DIFFICULTY_WRITES_DEFAULT
+    if "--max-difficulty-writes" in args:
+        diff_cap = max(1, int(args[args.index("--max-difficulty-writes") + 1]))
+    diff_ledger = DIFFICULTY_LEDGER_DEFAULT
+    if "--difficulty-ledger" in args:
+        diff_ledger = args[args.index("--difficulty-ledger") + 1]
+    diff_script = None
+    if "--difficulty-script" in args:
+        diff_script = args[args.index("--difficulty-script") + 1]
     # M-670: opt-in, off by default. The env file is read for exactly three
     # lines by jev_read_env; nothing here copies, prints or logs the key.
     jev_dir = JEV_SHADOW_DEFAULT_DIR
@@ -2955,7 +3287,10 @@ def main():
                    v2_enabled=not stuck_list, v2_apply=v2_apply,
                    v2_cards=v2_cards, wake_limit=wake_limit,
                    role_pilot_apply=v2_apply, role_pilot_config_path=rp_config,
-                   role_pilot_cards=rp_cards, jev_opts=jev_opts)
+                   role_pilot_cards=rp_cards,
+                   difficulty_apply=v2_apply, difficulty_cap=diff_cap,
+                   difficulty_ledger=diff_ledger, difficulty_script=diff_script,
+                   jev_opts=jev_opts)
     if stuck_list:
         print(json.dumps({"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                           "tool": "orch-sweep", "mode": "stuck-list",
