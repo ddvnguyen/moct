@@ -47,11 +47,22 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
 wakeup, or an open ask. `in_review`, `done` and `cancelled` are Owner-held and
 out of scope. `--invariant` prints `{checked, scope, cap, satisfied_by,
 violators[], violators_after[], escalations[]}`; each violator carries the one
-driver it would use (`wake:<cause>`, `ask`, `reassign`, `inspect`). Batched
-Leader work lands in `leader_queue` and is delivered by ONE `leader_ping` wake
-on `M-256` — at most one per 60 min, none while a Leader wake is pending, none
-on an empty queue. That replaces the stuck-list hash gate and the global
-4/day cap.
+driver it would use (`wake:<cause>`, `ask`, `reassign`, `inspect`). An open
+ask satisfies D2: legacy structured questions come from `question list`, and a
+native ask card is read from its still-parked run (`issue runs` shows a
+`blocked`, unfinished run with `question_answer` evidence and the card id).
+There is no CLI list of native ask cards by issue — `question-card show`
+needs a card id and the asking agent's or project lead's permission. An
+answered or expired ask cancels the park, so it no longer satisfies D2 and a
+stale card returns to the Leader queue.
+
+Batched Leader work lands in `leader_queue` and is delivered by ONE
+`leader_ping` wake on `M-269` — at most one per 60 min, none while a Leader
+wake is pending, none on an empty queue. An unchanged queue (identity = queue
+kind + cards/PR heads; idle minutes and the idle-engineer list excluded) is
+re-armed at most once per 6 h, recorded in the Leader card's
+`leader_queue_arm` metadata; a new or changed item uses the 60 min spacing.
+That replaces the stuck-list hash gate and the global 4/day cap.
 
 **D3 blocked kinds.** `blocked` is never parked. `metadata block_kind`
 (`owner | dependency | agent`) plus `block_on` (`M-key` or `PR#n`) is the

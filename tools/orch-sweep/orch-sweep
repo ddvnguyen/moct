@@ -140,8 +140,10 @@ DEP_WAIT_EXPIRES = "72h"
 CHILDREN_WAIT_EXPIRES = "72h"
 PR_WAIT_EXPIRES = "24h"
 LEADER_PING_MIN = 60
+LEADER_REARM_MIN = 6 * 60  # unchanged queue: at most one Leader wake per 6 h
+LEADER_QUEUE_ARM_KEY = "leader_queue_arm"  # Leader-card metadata: last armed queue identity
 WAKE_MAX_FIRES_DEFAULT = 3  # repeating event/every/cron rules stop themselves
-LEADER_CARD = "M-256"  # epic the batched Leader queue is delivered on
+LEADER_CARD = "M-269"  # epic the batched Leader queue is delivered on
 PLAN_GATE_MIN = 60     # planing_2 idle this long with no driver -> Leader queue
 WAKE_KIND_FLAGS = ("after", "at", "until-pr", "until-issue", "until-children-done",
                    "until-status", "every", "cron")
@@ -1673,13 +1675,48 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None):
 
 
 def read_open_questions(card_id):
-    """(count, error): open structured asks are a card's driver (D2)."""
+    """(count, error): open legacy structured asks are a card's driver (D2).
+
+    `multica question list` only sees the legacy `questions` table. Native ask
+    cards have no CLI list-by-issue: `question-card show` needs a card id plus
+    the asking agent's or the project lead's permission, and there is no
+    documented list command. Their open state is read from the parked run
+    instead (see `parked_ask_refs`), never from a guessed endpoint.
+    """
     d = sh_json(["multica", "question", "list", card_id, "--status", "open",
                  "--output", "json"], timeout=60)
     if isinstance(d, dict) and "__error__" in d:
         return None, d["__error__"][:120]
     rows = d if isinstance(d, list) else (d.get("questions", []) if isinstance(d, dict) else [])
     return len(rows or []), None
+
+
+ASK_PARK_STATUS = "blocked"
+ASK_EVIDENCE_KINDS = ("question_answer", "question_card")
+
+
+def parked_ask_refs(runs):
+    """Ask-card ids from runs still parked on a native ask (open).
+
+    The platform stamps `question_answer` evidence on both the parked run and
+    the resume run it enqueues after an answer. Only an unfinished `blocked`
+    run is still waiting: an answer cancels the park and an expired/withdrawn
+    ask is reaped the same way, so neither leaves a parked run behind.
+    `multica issue runs` already exposes this to the sweep.
+    """
+    refs = []
+    for r in runs or []:
+        if not isinstance(r, dict) or r.get("completed_at"):
+            continue
+        if (r.get("status") or "").lower() != ASK_PARK_STATUS:
+            continue
+        evidence = (r.get("attribution") or {}).get("evidence") or {}
+        if (r.get("trigger_evidence_kind") or evidence.get("kind")) not in ASK_EVIDENCE_KINDS:
+            continue
+        ref = evidence.get("ref_id")
+        if ref:
+            refs.append(str(ref))
+    return refs
 
 
 def is_pr_ref(ref):
@@ -1857,7 +1894,8 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
         if qerr:
             f["errors"].append("questions")
         else:
-            f["open_asks"] = n
+            # Legacy structured questions + native ask cards parked on a run.
+            f["open_asks"] = n + len(parked_ask_refs(runs if isinstance(runs, list) else []))
     text = (issue.get("title") or "") + "\n" + (issue.get("description") or "")
     f["refs"] = [r for r in sorted(set(CARD_KEY_RE.findall(text))) if r != key][:3]
     for ref in f["refs"][:2]:
@@ -1918,10 +1956,64 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
     return q
 
 
+QUEUE_KINDS = ("owner_asks", "decisions", "plans", "reassign", "verdicts", "cut_next")
+
+
+def leader_queue_identity(queue):
+    """Stable identity of the work the Leader must judge: kind + cards/PR heads.
+
+    Idle minutes and the idle-engineer list change every tick without changing
+    the work, so neither is part of the identity. A `cut_next` item is a
+    marker: its identity is the kind itself, not which engineers are idle.
+    """
+    parts = []
+    for kind in QUEUE_KINDS:
+        items = queue.get(kind) or []
+        if not items:
+            continue
+        keys = []
+        for item in items:
+            if kind == "owner_asks":
+                cards = ",".join(sorted(str(c) for c in (item.get("cards") or [])))
+                keys.append(f"{item.get('cluster') or ''}:{cards}")
+            elif kind == "verdicts":
+                keys.append(str(item.get("pr") or ""))  # includes the PR head
+            elif kind == "cut_next":
+                keys.append("idle")
+            else:
+                keys.append(str(item.get("card") or ""))
+        parts.append(kind + "[" + ";".join(sorted(keys)) + "]")
+    return "|".join(parts)
+
+
+def read_leader_arm(card_id):
+    """(state, error) of the last armed queue, from Leader-card metadata."""
+    d = sh_json(["multica", "issue", "metadata", "get", card_id, "--key", LEADER_QUEUE_ARM_KEY])
+    if isinstance(d, dict) and "__error__" in d:
+        err = d["__error__"]
+        return {}, ("absent" if "not found" in err.lower() else err[:120])
+    val = d.get("value") if isinstance(d, dict) else d
+    if val in (None, ""):
+        return {}, "absent"
+    try:
+        state = json.loads(val) if isinstance(val, str) else val
+    except json.JSONDecodeError:
+        return {}, "bad-json"
+    return (state, None) if isinstance(state, dict) else ({}, "bad-shape")
+
+
+def write_leader_arm(card_id, state):
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    rc, _, err = sh(["multica", "issue", "metadata", "set", card_id, "--key", LEADER_QUEUE_ARM_KEY,
+                     "--value", payload, "--type", "string"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
 def ping_leader(queue, issues, t, apply, agent_row, names):
     """One batched Leader wake. Replaces the stuck-hash gate and the global
     4/day cap: arm when the queue is non-empty, no Leader wakeup is pending,
-    and the last one was at least LEADER_PING_MIN ago."""
+    and the last one was at least LEADER_PING_MIN ago. An unchanged queue is
+    re-armed at most once per LEADER_REARM_MIN (6 h)."""
     ping = {"arm": False, "items": queue.get("items") or 0}
     if not queue.get("items"):
         ping["reason"] = "queue-empty"
@@ -1946,13 +2038,25 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
     if pending:
         ping["reason"] = "leader-wake-pending"
         return ping
+
+    sig = leader_queue_identity(queue)
+    ping["queue_sig"] = sig
+    arm_state, arm_err = read_leader_arm(card_id)
+    ping["arm_state_error"] = arm_err
+    last_at = parse_ts(arm_state.get("at"))
+    if (arm_state.get("sig") == sig and last_at and last_at.tzinfo
+            and 0 <= (t - last_at).total_seconds() < LEADER_REARM_MIN * 60):
+        ping.update({"reason": "unchanged-queue",
+                     "unchanged_min": round((t - last_at).total_seconds() / 60.0, 1)})
+        return ping
+
     ages = [(t - parse_ts(w.get("created_at"))).total_seconds() / 60.0 for w in mine
             if parse_ts(w.get("created_at"))]
     if ages and min(ages) < LEADER_PING_MIN:
         ping.update({"reason": "spaced", "last_min_ago": round(min(ages), 1)})
         return ping
     bits = []
-    for k in ("owner_asks", "decisions", "plans", "reassign", "verdicts", "cut_next"):
+    for k in QUEUE_KINDS:
         if queue.get(k):
             cards = [x.get("card") or x.get("agent") or "idle-engineers" for x in queue[k]]
             bits.append(f"{k} {len(queue[k])} ({', '.join(str(c) for c in cards[:4])})")
@@ -1969,6 +2073,11 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
     ping["reason"] = "armed" if rc == 0 else "arm-failed"
     if rc != 0:
         ping["error"] = (err.strip() or out.strip())[:200]
+        return ping
+    ok, werr = write_leader_arm(card_id, {"sig": sig, "at": t.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    ping["arm_state_written"] = ok
+    if werr:
+        ping["arm_state_write_error"] = werr
     return ping
 
 

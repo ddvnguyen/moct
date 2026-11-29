@@ -782,7 +782,7 @@ lead = s.LEAD_POOL[0]
 issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
 q = {"owner_asks": [{"cluster": "PR#200", "cards": ["M-31"]}], "decisions": [],
      "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
-calls, wakeups = [], [[]]
+calls, wakeups, arm_state = [], [[]], {"v": None}
 
 
 def platform_wakeup_ok(args):
@@ -801,6 +801,13 @@ def fake_sh(args, timeout=90):
     if args[0:4] == ["multica", "issue", "wakeup", "create"]:
         assert platform_wakeup_ok(args), "platform: select at least one supported event " + repr(args)
         return 0, json.dumps({"id": "lw1"}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "get"]:
+        if arm_state["v"] is None:
+            return 1, "", "key not found"
+        return 0, json.dumps({"value": json.dumps(arm_state["v"])}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "set"]:
+        arm_state["v"] = json.loads(args[args.index("--value") + 1])
+        return 0, "", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 s.card_wakeups = lambda cid: wakeups[0]
@@ -811,7 +818,9 @@ assert ping["arm"] is False and ping["reason"] == "queue-empty" and calls == []
 
 # non-empty, nothing pending: one wake on the epic, addressed to the Leader
 dry = s.ping_leader(q, issues, T, False, {}, {})
-assert dry["arm"] is False and dry["reason"] == "would-arm" and calls == [], calls
+assert dry["arm"] is False and dry["reason"] == "would-arm", dry
+assert not [c for c in calls if c[0:4] in (["multica", "issue", "wakeup", "create"],
+                                           ["multica", "issue", "metadata", "set"])], calls
 ping = s.ping_leader(q, issues, T, True, {}, {})
 assert ping["arm"] is True and ping["reason"] == "armed"
 arm = next(c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"])
@@ -826,7 +835,9 @@ wakeups[0] = [{"id": "w", "agent_id": lead, "enabled": True, "disabled_at": None
 ping = s.ping_leader(q, issues, T, True, {}, {})
 assert ping["arm"] is False and ping["reason"] == "leader-wake-pending" and calls == []
 
-# fired wakeups do not block, but the 60-min spacing does
+# fired wakeups do not block, but the 60-min spacing does. Clear the recorded
+# arm from the call above so this case exercises spacing, not the 6 h gate.
+arm_state["v"] = None
 wakeups[0] = [{"id": "w", "agent_id": lead, "enabled": False, "disabled_at": None,
                "condition": {}, "event_types": [], "created_at": "2026-11-17T02:30:00Z"}]
 ping = s.ping_leader(q, issues, T, True, {}, {})
@@ -835,12 +846,126 @@ wakeups[0] = [{"id": "w", "agent_id": lead, "enabled": False, "disabled_at": Non
                "condition": {}, "event_types": [], "created_at": "2026-11-17T01:00:00Z"}]
 calls.clear()
 ping = s.ping_leader(q, issues, T, True, {}, {})
-assert ping["arm"] is True and len(calls) == 1, ping
+assert ping["arm"] is True and ping["reason"] == "armed", ping
+assert len([c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"]]) == 1, calls
 print("PASS v2 leader ping: batched, once per 60 min, skipped when pending or empty")
 EOF
   npass=$((npass+1)); echo "ok - v2-leader-ping"
 else
   nfail=$((nfail+1)); echo "not ok - v2-leader-ping"
+fi
+
+# M-652: a native ask card has no CLI list-by-issue. Its open state is the
+# unfinished run parked on it; an answered or expired ask leaves no parked run.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-29T09:00:00Z")
+ask_run = {"id": "parked", "status": "blocked", "completed_at": None,
+           "trigger_evidence_kind": "question_answer",
+           "attribution": {"evidence": {"kind": "question_answer", "ref_id": "ask-1"}}}
+assert s.parked_ask_refs([ask_run]) == ["ask-1"]
+assert s.parked_ask_refs([dict(ask_run, completed_at="2026-11-29T08:00:00Z")]) == []
+assert s.parked_ask_refs([dict(ask_run, status="cancelled")]) == []
+assert s.parked_ask_refs([dict(ask_run, trigger_evidence_kind="issue_assignment")]) == []
+assert s.parked_ask_refs([{"status": "blocked", "attribution": {}}]) == []
+
+
+def queue_for(runs):
+    s.card_runs = lambda cid: runs
+    s.card_wakeups = lambda cid: []
+    s.read_open_questions = lambda cid: (0, None)  # legacy questions only
+    s.children_statuses = lambda key: None
+    s.target_status = lambda ref: None
+
+    def fake_sh(args, timeout=90):
+        if args[0:4] == ["multica", "question", "list"]:
+            return 0, json.dumps({"questions": []}), ""
+        if args[0:3] == ["multica", "issue", "get"]:
+            return 0, json.dumps({"id": "epic"}), ""
+        if args[0:4] == ["multica", "issue", "metadata", "get"]:
+            return 1, "", "key not found"
+        raise AssertionError("unexpected call " + repr(args))
+    s.sh = fake_sh
+    issues = [{"id": "i591", "identifier": "M-591", "status": "wait_for_decision",
+               "assignee_id": "owner", "last_activity_at": "2026-11-29T04:00:00Z",
+               "title": "M-591", "description": "", "metadata": {}}]
+    return s.sweep_v2(issues, T, {}, [], apply=False, limit=6, card_cap=40,
+                      agent_row={}, todos=[{"identifier": "M-9"}], wip={})
+
+
+open_q = queue_for([ask_run])
+assert open_q["violators"] == [] and open_q["satisfied_by"]["ask"] == 1, open_q
+assert open_q["leader_queue"]["decisions"] == [], open_q["leader_queue"]
+# Answered: the park is cancelled, so the stale card goes back to the Leader.
+answered_q = queue_for([dict(ask_run, status="cancelled", completed_at="2026-11-29T08:00:00Z")])
+assert [x["card"] for x in answered_q["leader_queue"]["decisions"]] == ["M-591"], answered_q["leader_queue"]
+print("PASS M-652 ask card: open native ask satisfies D2, answered ask returns to decisions")
+EOF
+  npass=$((npass+1)); echo "ok - m652-open-ask"
+else
+  nfail=$((nfail+1)); echo "not ok - m652-open-ask"
+fi
+
+# M-652: an unchanged Leader queue is re-armed at most once per 6 h. Identity
+# is kind + cards/PR heads; idle minutes and the idle-agent list are excluded.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+from datetime import timedelta
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-29T09:00:00Z")
+lead = s.LEAD_POOL[0]
+issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
+def q(decision, idle=120):
+    return {"owner_asks": [], "decisions": [{"card": decision, "idle_min": idle}],
+            "plans": [], "reassign": [], "verdicts": [],
+            "cut_next": [{"agents": ["a", "b"], "names": ["A", "B"]}], "items": 2}
+state, wakeups, calls = {"v": None}, [[]], []
+wakeups[0] = [{"id": "w", "agent_id": lead, "enabled": False, "disabled_at": None,
+               "condition": None, "event_types": [], "created_at": "2026-11-29T06:00:00Z"}]
+
+def fake_sh(args, timeout=90):
+    calls.append(args)
+    if args[0:4] == ["multica", "issue", "metadata", "get"]:
+        if state["v"] is None:
+            return 1, "", "key not found"
+        return 0, json.dumps({"value": json.dumps(state["v"])}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "set"]:
+        state["v"] = json.loads(args[args.index("--value") + 1])
+        return 0, "", ""
+    if args[0:4] == ["multica", "issue", "wakeup", "create"]:
+        return 0, json.dumps({"id": "lw1"}), ""
+    raise AssertionError("unexpected call " + repr(args))
+s.sh = fake_sh
+s.card_wakeups = lambda cid: wakeups[0]
+
+# first arm records the queue identity
+p = s.ping_leader(q("M-1"), issues, T, True, {}, {})
+assert p["arm"] and state["v"]["sig"] == s.leader_queue_identity(q("M-1")), p
+assert state["v"]["at"] == "2026-11-29T09:00:00Z", state
+# idle minutes and the idle-agent list change, but the queue does not
+calls.clear()
+p2 = s.ping_leader(q("M-1", idle=999), issues, T + timedelta(hours=2), True, {}, {})
+assert not p2["arm"] and p2["reason"] == "unchanged-queue", p2
+assert not [c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"]]
+# a changed card arms under the 60-min spacing and replaces the identity
+p3 = s.ping_leader(q("M-2"), issues, T + timedelta(hours=2), True, {}, {})
+assert p3["arm"] and p3["reason"] == "armed", p3
+assert state["v"]["sig"] == s.leader_queue_identity(q("M-2"))
+# unchanged again, but past the 6 h window -> arm once more
+calls.clear()
+p4 = s.ping_leader(q("M-2"), issues, T + timedelta(hours=9), True, {}, {})
+assert p4["arm"] and p4["reason"] == "armed", p4
+assert any(c[0:4] == ["multica", "issue", "wakeup", "create"] for c in calls)
+print("PASS M-652 leader re-arm: unchanged 6h gate, changed card arms, idle noise excluded")
+EOF
+  npass=$((npass+1)); echo "ok - m652-queue-rearm"
+else
+  nfail=$((nfail+1)); echo "not ok - m652-queue-rearm"
 fi
 
 # M-588 B1b: the deterministic role split. Pure-function cases, no board and
