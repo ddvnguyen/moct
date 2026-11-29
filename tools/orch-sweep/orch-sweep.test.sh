@@ -66,6 +66,24 @@ elif case == "c-fires":
 elif case == "d-fires":
     ok = any(i["trigger"].startswith("shared:") for i in r["items"]) and len(r["items"]) == 3
     detail = json.dumps(r["items"])
+elif case.startswith("d-ignores-"):
+    # Healthy/routing reasons never produce a (d) item or a committee arm.
+    ok = r["items"] == [] and r["triggers"] == []
+    detail = json.dumps({"items": r["items"], "triggers": r["triggers"]})
+elif case == "d-fires-problem-reason":
+    ok = (len(r["items"]) == 3
+          and all(i["trigger"] == "shared:dead-wakeup" for i in r["items"])
+          and "shared" in r["triggers"])
+    detail = json.dumps(r["items"])
+elif case == "d-failure-class-outranks-healthy-reason":
+    ok = (len(r["items"]) == 3
+          and all(i["trigger"] == "shared:unknown" for i in r["items"])
+          and "shared" in r["triggers"])
+    detail = json.dumps(r["items"])
+elif case == "d-mixed-healthy-majority":
+    # 5 healthy live-wakeup + only 2 problem idle cards: no code reaches 3.
+    ok = r["items"] == [] and r["triggers"] == []
+    detail = json.dumps({"items": r["items"], "triggers": r["triggers"]})
 elif case == "hash-stable":
     r2 = s.build_stuck_list(board, issues, s.now(), resume)
     ok = r["hash"] == r2["hash"] and len(r["hash"]) == 12
@@ -92,9 +110,20 @@ GREEN_PR='{"repo":"r","n":1,"state":"OPEN","head":"abc","verdict_on_head":null,"
 mkboard() { # mkboard <json-board> <json-issues> <json-resume>
   python3 -c "import json,sys; print(json.dumps({'board':json.loads(sys.argv[1]),'issues':json.loads(sys.argv[2]),'resume':json.loads(sys.argv[3])}))" "$1" "$2" "$3"
 }
+mkreasons() { # mkreasons <reason:failure_class_json:card,...> -> full payload
+  python3 -c '
+import json, sys
+rows = []
+for spec in sys.argv[1].split(","):
+    reason, fc, card = spec.split(":")
+    rows.append({"card": card, "activity_minutes": 5, "active_run": False,
+                 "wakeup_pending": False, "prs": [],
+                 "failure_class": json.loads(fc), "reason": reason})
+print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
+}
 
 echo "TAP version 13"
-echo "1..68"
+echo "1..75"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -105,6 +134,13 @@ check "b-fires"              "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\"
 check "b-no-resume-count"    "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":130,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[],\"failure_class\":null,\"reason\":\"idle\"}]" "[]" "{}")"
 check "c-fires"              "$(mkboard "[]" "[{\"identifier\":\"M-9\",\"status\":\"blocked\",\"last_activity_at\":\"2020-01-01T00:00:00Z\"}]" "{}")"
 check "d-fires"              "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"},{\"card\":\"M-2\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"},{\"card\":\"M-3\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"}]" "[]" "{}")"
+check "d-ignores-live-wakeup" "$(mkreasons 'live-wakeup:null:M-175,live-wakeup:null:M-574,live-wakeup:null:M-576,live-wakeup:null:M-613,live-wakeup:null:M-639')"
+check "d-ignores-run-live"    "$(mkreasons 'run-live:null:M-1,run-live:null:M-2,run-live:null:M-3')"
+check "d-ignores-fresh"       "$(mkreasons 'fresh:null:M-1,fresh:null:M-2,fresh:null:M-3')"
+check "d-ignores-cooldown-routing" "$(mkreasons 'cooldown-routing:null:M-1,cooldown-routing:null:M-2,cooldown-routing:null:M-3')"
+check "d-fires-problem-reason" "$(mkreasons 'dead-wakeup:null:M-1,dead-wakeup:null:M-2,dead-wakeup:null:M-3')"
+check "d-failure-class-outranks-healthy-reason" "$(mkreasons 'live-wakeup:"unknown":M-1,live-wakeup:"unknown":M-2,live-wakeup:"unknown":M-3')"
+check "d-mixed-healthy-majority" "$(mkreasons 'live-wakeup:null:M-1,live-wakeup:null:M-2,live-wakeup:null:M-3,live-wakeup:null:M-4,live-wakeup:null:M-5,idle:null:M-6,idle:null:M-7')"
 check "hash-stable"          "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":130,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[],\"failure_class\":null,\"reason\":\"idle\"}]" "[]" "{\"M-1\":{\"count\":1}}")"
 check "hash-ignores-age"     "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":130,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[],\"failure_class\":null,\"reason\":\"idle-after-resume\"}]" "[]" "{\"M-1\":{\"count\":1}}")"
 

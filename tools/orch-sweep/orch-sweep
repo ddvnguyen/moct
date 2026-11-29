@@ -32,7 +32,9 @@ Triggers (deterministic, no LLM judgment):
   (b) card idle >2 h with a resume already tried
       (`orch_baseline.resume.<card>.count>=1`);
   (c) card `blocked` >4 h;
-  (d) >=3 cards share one `failure_class`/`reason` code.
+  (d) >=3 cards share one problem code: any `failure_class`, or a `reason` of
+      dead-wakeup | partial-stop | wakeup-stale | idle. Healthy/routing reasons
+      (run-live, fresh, live-wakeup, cooldown-routing) do not count (M-649).
 Items are {card, trigger, age_min, pr} — small enough to keep M-86 metadata
 (`stuck_list` + ledger + baseline) under the 4 KB cap.
 
@@ -73,7 +75,11 @@ STUCK_KEY = "stuck_list"  # M-268: committee trigger state on M-86
 VERDICT_WAIT_MIN = 30  # M-268 (a): green PR, no verdict on SHA, waiting this long
 STUCK_IDLE_MIN = 120  # M-268 (b): card idle this long after a resume was tried
 BLOCKED_STUCK_MIN = 240  # M-268 (c): card blocked this long
-SHARED_CODE_MIN = 3  # M-268 (d): this many cards sharing one failure_class/reason
+SHARED_CODE_MIN = 3  # M-268 (d): this many cards sharing one problem code
+# M-649: only reasons that mean a card needs action count for rule (d); the
+# healthy/routing codes must not arm the committee. Allowlist (not a denylist)
+# so a newly added reason code does not silently start waking the committee.
+STUCK_PROBLEM_REASONS = frozenset({"dead-wakeup", "partial-stop", "wakeup-stale", "idle"})
 INCOMPLETE_TURNS_KEY = "incomplete_turns"
 INCOMPLETE_TURNS_MAX_ISSUES = 40
 INCOMPLETE_WORKING_STATUSES = {"in_progress", "planing_2"}
@@ -1512,10 +1518,16 @@ def build_stuck_list(board, issues, t, resume_map):
         if idle is not None and idle > BLOCKED_STUCK_MIN:
             add(i.get("identifier"), "blocked", idle)
 
-    # (d) >=3 cards share one failure_class/reason code.
+    # (d) >=3 cards share one problem code (M-649). Any failure_class counts;
+    # a reason counts only when it means the card needs action. Healthy codes
+    # (run-live, fresh, live-wakeup, cooldown-routing) are not problems: a
+    # cooldown-routing card is being routed around a cooling account, not
+    # asking a committee to act, and its quota signal is already carried by
+    # failure_class when one exists.
     codes = {}
     for b in board:
-        code = b.get("failure_class") or b.get("reason")
+        reason = b.get("reason")
+        code = b.get("failure_class") or (reason if reason in STUCK_PROBLEM_REASONS else None)
         if code:
             codes.setdefault(code, []).append(b)
     for code, members in codes.items():
