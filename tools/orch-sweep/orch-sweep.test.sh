@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..80"
+echo "1..91"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -1246,6 +1246,209 @@ check_rp "rp-not-yet-run"
 check_rp "rp-pre-assigned"
 check_rp "rp-runs-unreadable"
 check_rp "rp-write-failure-keeps-arm"
+
+# M-670: Jev stall-resume shadow. Fully offline: a stub http_fn replaces the
+# network, a temp dir inside this workspace holds the env file, JSONL and
+# state, and no key ever reaches stdout, a log or a test assertion message.
+check_jev() { # check_jev <name>
+  local name="$1"
+  if python3 - "$name" <<'EOF'; then
+import contextlib, copy, importlib.machinery, importlib.util, io, json, os, shutil, sys, tempfile
+from datetime import datetime, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+name = sys.argv[1]
+tmp = tempfile.mkdtemp(prefix=".jev-", dir=".")
+KEY = "SECRET-KEY-DO-NOT-LOG-12345"
+env_file = os.path.join(tmp, ".env")
+with open(env_file, "w") as fh:
+    fh.write("MULTICA_JEV_SHADOW=on\nJEV_API_BASE=https://example.invalid/v1\n")
+    fh.write("JEV_MODEL=jev-1.13-free\nJEV_API_KEY=" + KEY + "\n")
+    fh.write("# JEV_API_KEY=comment-decoy\n")
+logdir = os.path.join(tmp, "log")
+opts = {"enabled": True, "dir": logdir, "env_file": env_file,
+        "cap": 20, "call_timeout": 0.1, "pass_timeout": 5}
+fixed = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+calls = []
+
+def reply(score):
+    def fn(payload):
+        calls.append(payload)
+        body = json.dumps({"model": "jev-1.13-free", "usage": {},
+                           "answers": {"needs_resume": {"type": "noul", "noul": score,
+                                                        "confidence": 0.9}}}).encode()
+        return 200, {}, body, None
+    return fn
+yes, no = reply(0.9), reply(0.1)
+
+def failing(payload):
+    calls.append(payload)
+    return 500, {}, ("boom " + KEY).encode(), None
+
+def limited(payload):
+    calls.append(payload)
+    return 429, {"Retry-After": "3600"}, b"rate", None
+
+def timingout(payload):
+    calls.append(payload)
+    return None, {}, b"", "timeout"
+
+def card(cid, action, reason, **extra):
+    row = {"card": cid, "action": action, "reason": reason, "active_run": False,
+           "status": "in_progress", "activity_minutes": 130, "wakeup_pending": False,
+           "prs": [], "failure_class": None}
+    row.update(extra)
+    return row
+
+board = [card("M-1", "resumable", "idle"),
+         card("M-2", "wakeup-pending", "live-wakeup", wakeup_pending=True),
+         card("M-3", "cooldown-routing", "cooldown-routing",
+              failure_class="provider_quota_limit"),
+         card("M-4", "run-live", "run-live", active_run=True)]
+
+def rows():
+    out = []
+    for path in sorted(os.listdir(logdir)) if os.path.isdir(logdir) else []:
+        if not path.endswith(".jsonl"):
+            continue
+        with open(os.path.join(logdir, path)) as fh:
+            out += [json.loads(line) for line in fh if line.strip()]
+    return out
+
+def files_text():  # only the shadow artifacts, never the env file itself
+    text = ""
+    for root, _, names in os.walk(logdir):
+        for fn in names:
+            with open(os.path.join(root, fn), errors="replace") as fh:
+                text += fh.read()
+    return text
+
+ok, detail = True, ""
+try:
+    if name == "jev-disabled-no-call":
+        s.jev_shadow(board, {}, dict(opts, enabled=False), http_fn=yes, clock=lambda: fixed)
+        ok = calls == []
+        detail = "calls=%d" % len(calls)
+    elif name == "jev-yes-no":
+        seq = iter([yes, no, yes])
+        s.jev_shadow(board, {}, opts, http_fn=lambda p: next(seq)(p), clock=lambda: fixed)
+        answers = sorted(str(r.get("answer")) for r in rows())
+        ok = answers == ["not_resume", "resume", "resume"] and len(calls) == 3
+        detail = json.dumps(answers)
+    elif name == "jev-agreement-expected":
+        seq = iter([yes, no, no])
+        s.jev_shadow(board, {}, opts, http_fn=lambda p: next(seq)(p), clock=lambda: fixed)
+        got = {r["card"]: r["agreed"] for r in rows()}
+        ok = got == {"M-1": True, "M-2": True, "M-3": True}
+        detail = json.dumps(got)
+    elif name == "jev-output-identical":
+        def stubbed():
+            s.fetch_issues = lambda: {"issues": [{"id": "i1", "identifier": "M-1",
+                                                  "status": "in_progress", "assignee_type": "agent",
+                                                  "assignee_id": "a1", "last_activity_at": "2026-11-30T09:00:00Z"}],
+                                      "has_more": False}
+            s.card_runs = lambda i: []
+            s.card_wakeups = lambda i: []
+            s.fetch_queues = lambda t: {}
+            s.read_seats = lambda: None
+            s.baseline_resume = lambda: {}
+            s.collect_incomplete_turns = lambda issues, issue_errors=None: {"state": None, "actions": []}
+            s.role_pilot_config = lambda p: ({"pct": 0, "engineer_role_id": "e", "lead_role_id": "l"}, None)
+            s.now = lambda: fixed
+        stubbed()
+        off = s.sweep({"rows": []}, {}, all_prs=[], apply_cooldown=False, max_cards=0)
+        stubbed()
+        on = s.sweep({"rows": []}, {}, all_prs=[], apply_cooldown=False, max_cards=0,
+                     jev_opts=opts, jev_http_fn=failing)
+        ok = off == on and len(calls) == 1
+        detail = "off==on=%s calls=%d" % (off == on, len(calls))
+    elif name == "jev-cap":
+        s.jev_shadow(board, {}, dict(opts, cap=1), http_fn=yes, clock=lambda: fixed)
+        st = s.jev_load_state(logdir)
+        ok = len(calls) == 1 and st["calls"] == 1 and len(rows()) == 1
+        detail = "calls=%d state_calls=%d" % (len(calls), st["calls"])
+    elif name == "jev-429-pause":
+        s.jev_shadow(board, {}, opts, http_fn=limited, clock=lambda: fixed)
+        first = len(calls)
+        s.jev_shadow(board, {}, opts, http_fn=yes, clock=lambda: fixed)
+        st = s.jev_load_state(logdir)
+        ok = first == 1 and len(calls) == 1 and st["pause_until"] > fixed.timestamp()
+        detail = "calls=%d pause_until=%.0f" % (len(calls), st["pause_until"])
+    elif name == "jev-episode-dedupe":
+        s.jev_shadow(board, {}, opts, http_fn=yes, clock=lambda: fixed)
+        first = len(calls)
+        s.jev_shadow(board, {}, opts, http_fn=yes, clock=lambda: fixed)
+        second = len(calls)
+        changed = [dict(board[0], action="fresh"), dict(board[2], action="resumable")]
+        s.jev_shadow(changed, {}, opts, http_fn=yes, clock=lambda: fixed)
+        ok = (first, second, len(calls)) == (3, 3, 4)
+        detail = "first=%d second=%d changed=%d" % (first, second, len(calls))
+    elif name == "jev-key-not-logged":
+        s.jev_shadow(board[:1], {}, opts, http_fn=failing, clock=lambda: fixed)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            summary = s.jev_shadow(board[:1], {}, opts, http_fn=failing, clock=lambda: fixed)
+        ok = KEY not in files_text() and KEY not in buf.getvalue() and KEY not in json.dumps(summary)
+        detail = "key_in_artifacts=%s" % (KEY in files_text())
+    elif name == "jev-state-sanitized":
+        s.jev_shadow(board, {"M-1": "agent", "M-2": "member", "M-3": "agent"}, opts,
+                     http_fn=yes, clock=lambda: fixed)
+        allowed = {"state", "model", "questions"}
+        fields = {"status", "assignee_type", "idle_minutes", "has_live_run",
+                  "wakeup_pending", "open_pr", "failure_class"}
+        ok = (all(set(p) <= allowed for p in calls) and
+              all(set(p["state"]["issue"]) <= fields for p in calls) and
+              all(p["model"] == "jev-1.13-free" for p in calls) and
+              all(p["questions"]["needs_resume"]["type"] == "noul" for p in calls) and
+              calls[1]["state"]["issue"]["assignee_type"] == "member")
+        detail = json.dumps(calls[0])
+    elif name == "jev-timeout":
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s.jev_shadow(board[:1], {}, opts, http_fn=timingout, clock=lambda: fixed)
+        r = rows()[0]
+        ok = r["error_kind"] == "timeout" and buf.getvalue() == ""
+        detail = json.dumps(r)
+    elif name == "jev-report":
+        os.makedirs(logdir, exist_ok=True)
+        with open(os.path.join(logdir, "2026-11-30.jsonl"), "w") as fh:
+            for row in [{"time": "t", "card": "M-1", "action": "resumable", "answer": "resume", "agreed": True, "latency_ms": 10, "model": "jev-1.13-free"},
+                        {"time": "t", "card": "M-2", "action": "wakeup-pending", "answer": "resume", "agreed": False, "latency_ms": 20, "model": "jev-1.13-free"},
+                        {"time": "t", "card": "M-3", "action": "resumable", "error_kind": "http", "answer": None, "agreed": None, "latency_ms": 5, "model": None}]:
+                fh.write(json.dumps(row) + "\n")
+        rep = s.jev_report(logdir, days=1, now_fn=lambda: fixed)
+        a = rep["actions"]
+        ok = (rep["rows"] == 3 and a["resumable"]["agreement_pct"] == 100.0
+              and a["resumable"]["errors"] == 1
+              and a["wakeup-pending"]["agreement_pct"] == 0.0)
+        detail = json.dumps(rep)
+    else:
+        ok, detail = False, "unknown case " + name
+except Exception as exc:  # a test failure must be visible with its cause
+    ok, detail = False, "raised " + repr(exc)[:300]
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+print(("PASS " if ok else "FAIL ") + name + " :: " + detail)
+sys.exit(0 if ok else 1)
+EOF
+    npass=$((npass+1)); echo "ok - $name"
+  else
+    nfail=$((nfail+1)); echo "not ok - $name"
+  fi
+}
+
+check_jev "jev-disabled-no-call"
+check_jev "jev-yes-no"
+check_jev "jev-agreement-expected"
+check_jev "jev-output-identical"
+check_jev "jev-cap"
+check_jev "jev-429-pause"
+check_jev "jev-episode-dedupe"
+check_jev "jev-key-not-logged"
+check_jev "jev-state-sanitized"
+check_jev "jev-timeout"
+check_jev "jev-report"
 
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]

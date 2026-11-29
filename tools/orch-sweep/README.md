@@ -292,7 +292,48 @@ continued silence to the Orchestrator. No completion-reject hook was found in
 those paths. Other runtime/provider completion hooks were not exhaustively
 searched and remain unverified.
 
- ## Deploy
+ ## Jev stall-resume shadow (M-670, opt-in, log only)
+
+The server's `stall_resume_reclaim` hook observes a claim-path redelivery of a
+dispatched task, not the card-level "resume this stalled card" decision. That
+decision is this sweep's `board[].action` / `reason`. The shadow observes it
+without changing the sweep: with the flag on, off, slow or failing, the
+actions, writes, stdout and exit code are identical.
+
+Run the sweep with `--jev-shadow` to enable. It reads only three lines from
+`--jev-env-file` (default `~/.local/share/multica/.env`): `JEV_API_BASE`,
+`JEV_MODEL`, `JEV_API_KEY`. The key is used in the Authorization header only —
+it is never copied, printed or logged. The model stays the free one.
+
+For every board card with no active run whose action is `resumable`,
+`wakeup-pending` or `cooldown-routing`, the shadow POSTs
+`{JEV_API_BASE}/systemone` with `{state, model, questions}` in the same shape
+as `server/internal/jev` in `multica-x`. `state` is structured metadata only
+(status, assignee type, idle minutes, run/wakeup/PR facts, failure class): no
+titles, bodies, comments or error text. One `noul` question asks whether the
+card should be resumed now; `noul >= 0.5` reads as `resume`.
+
+Quota is deliberately shared in spirit with the server shadow: at most one
+call per (card, action) stall episode, a per-hour cap (`--jev-hour-cap`,
+default 20) and a 429 pause honouring `Retry-After` (default 1h, max 24h), all
+persisted in `<dir>/state.json` across ticks. Calls are bounded per call
+(2s) and per pass (30s).
+
+Rows go to UTC day files `<dir>/<YYYY-MM-DD>.jsonl` (default dir
+`/mnt/workspace/orch-shadow`, override with `--jev-shadow-dir`):
+`time`, `card`, `action`, `reason`, `expected`, `answer`, `agreed`,
+`error_kind`, `model`, `latency_ms`. `expected` is `resume` for `resumable`
+and `not_resume` for the other two actions, so agreement covers both classes.
+
+`--jev-report [--jev-report-days N]` prints agreement per action from those
+files. Offline seeded coverage is in `orch-sweep.test.sh` (`jev-*` cases:
+disabled, identical output, yes/no, cap, 429, episode dedupe, key redaction,
+sanitized state, timeout, report).
+
+NOT deployed: the Leader copies the reviewed script to `/mnt/workspace/bin`
+and edits the Orchestrator tick after review.
+
+## Deploy
 
 This repo copy is the source of truth. The tick runs the deployed copy at
 `/mnt/workspace/bin/orch-sweep` — copy it there after review, together with the
