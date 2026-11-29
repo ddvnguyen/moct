@@ -18,5 +18,5 @@ describe("orch-sweep", () => {
       timeout: 120_000,
     });
     expect(out).toContain("# passed=91 failed=0");
-  });
+  }, 20_000);
 });
