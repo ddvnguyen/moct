@@ -173,6 +173,8 @@ LEADER_QUEUE_ARM_KEY = "leader_queue_arm"  # Leader-card metadata: last armed qu
 WAKE_MAX_FIRES_DEFAULT = 3  # repeating event/every/cron rules stop themselves
 LEADER_CARD = "M-269"  # epic the batched Leader queue is delivered on
 PLAN_GATE_MIN = 60     # planing_2 idle this long with no driver -> Leader queue
+COOLDOWN_WAKE_SLACK_MIN = 2  # M-693: fire just after the quota reset, not on it
+COOLDOWN_WAKE_MAX_MIN = 24 * 60  # M-693: longer cooldowns route the card instead of waiting
 WAKE_KIND_FLAGS = ("after", "at", "until-pr", "until-issue", "until-children-done",
                    "until-status", "every", "cron")
 CAUSE_INSTRUCTION = {
@@ -186,6 +188,8 @@ CAUSE_INSTRUCTION = {
                "green and approved, otherwise fix.",
     "children": "{card}: its child issues are closed. Continue the parent task.",
     "plan": "{card}: approval path. If the plan is approved, move it to in_progress and start.",
+    "cooldown": "{card}: its assignee's quota cooldown has ended. Resume the task now, then hand "
+                "off, advance it with evidence, or arm an expiring wakeup.",
 }
 
 
@@ -1221,6 +1225,19 @@ def ledger_row_agents(ledger):
     return m
 
 
+def cooldown_reset_min(row, t):
+    """M-693: minutes until the row's cooldown ends (+ slack), or None.
+
+    Cooling in `row_state` means `cooldown_until` is in the future, so a cooling
+    card's reset is known here; a missing/garbage timestamp returns None and the
+    caller routes the card instead of guessing a time.
+    """
+    u = parse_ts((row or {}).get("cooldown_until"))
+    if not u:
+        return None
+    return max(1, int((u - t).total_seconds() / 60) + 1 + COOLDOWN_WAKE_SLACK_MIN)
+
+
 def row_state(row, t):
     """ok | cooling | expired(cooldown needs clearing) | unknown — based on cooldown_until vs now"""
     if row.get("cooldown_until"):
@@ -2248,6 +2265,20 @@ def invariant_satisfier(fact):
     return None
 
 
+def cooldown_driver(fact):
+    """M-693: driver for a card whose assignee's account is quota-cooling.
+
+    A 1-minute wake only buys a failed run and a quota comment, so the single
+    driver is either a one-shot `at` wake at the known reset time or, when that
+    reset is unknown or further out than a day, routing the card away from the
+    dead account (the same rule the blocked `agent` branch uses).
+    """
+    reset = fact.get("account_reset_min")
+    if isinstance(reset, int) and 0 < reset <= COOLDOWN_WAKE_MAX_MIN:
+        return {"action": "wake", "cause": "cooldown", "flags": ["--after", f"{reset}m"]}
+    return {"action": "reassign", "to": "next-eligible"}
+
+
 def propose_driver(fact):
     """The one driver an undriven card gets, by status."""
     if "runs" in (fact.get("errors") or []):
@@ -2261,11 +2292,16 @@ def propose_driver(fact):
         return {"action": "wake", "cause": "plan",
                 "flags": ["--until-status", "in_progress", "--expires-in", DEP_WAIT_EXPIRES]}
     if st == "todo":
-        return {"action": "wake", "cause": "start", "flags": ["--after", "1m"]}
-    if st == "agent_review_deploy":
+        drv = {"action": "wake", "cause": "start", "flags": ["--after", "1m"]}
+    elif st == "agent_review_deploy":
         drv = {"action": "wake", "cause": "deploy", "flags": ["--after", "1m"]}
     else:
         drv = {"action": "wake", "cause": "resume", "flags": ["--after", "1m"]}
+    # M-693: never wake a quota-cooling assignee in a minute. The `ask`
+    # (wait_for_decision) and `--until-status` (planing_2) drivers above start
+    # no run on a timer, so they are left as they are.
+    if fact.get("account_state") == "cooling":
+        drv = cooldown_driver(fact)
     # D3 item 4: Leader-owned cards are resumed, not skipped; the wake targets
     # the Leader because `--agent-id` is the assignee.
     if fact.get("assignee_id") in LEAD_POOL:
@@ -2307,6 +2343,11 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
     f["block_on"] = md.get("block_on")
     row = agent_row.get(issue.get("assignee_id"), {})
     f["account_state"] = row_state(row, t) if row else None
+    f["account_until"] = row.get("cooldown_until") if row else None
+    # M-693: a cooling assignee must not be woken in a minute; the driver fires
+    # at the known reset instead (or routes the card when the wait is too long).
+    f["account_reset_min"] = (cooldown_reset_min(row, t)
+                              if f["account_state"] == "cooling" else None)
 
     runs = card_runs(iid)
     if isinstance(runs, dict) and "__error__" in runs:
@@ -2370,6 +2411,12 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         f = by_card.get(v["card"]) or {}
         if v["proposed"].get("action") == "ask" and v.get("status") == "wait_for_decision":
             q["decisions"].append({"card": v["card"], "idle_min": v.get("idle_min")})
+        # M-693: a violator routed away from a quota-dead account is Leader work
+        # too. Blocked cards queue their reassign above; without this the
+        # invariant's `reassign` would be tagged leader-queue and never reach it.
+        if v["proposed"].get("action") == "reassign":
+            q["reassign"].append({"card": v["card"], "reason": "cooling-no-reset",
+                                  "from": v.get("assignee_id")})
         if v.get("status") == "planing_2" and (f.get("idle_min") or 0) > PLAN_GATE_MIN:
             # A run parked on the Owner's plan verdict is an open Owner wait, so
             # this card is not routable and must not appear in the Leader queue.
