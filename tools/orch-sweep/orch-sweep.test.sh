@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..112"
+echo "1..114"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -132,7 +132,8 @@ check "a-excludes-red-checks" "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\
 check "a-excludes-verdict"   "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[{\"repo\":\"r\",\"n\":1,\"state\":\"OPEN\",\"head\":\"abc\",\"verdict_on_head\":\"APPROVED\",\"checks\":{\"total\":2,\"failing\":[]},\"updated_at\":\"2020-01-01T00:00:00Z\"}],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "b-fires"              "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":130,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[],\"failure_class\":null,\"reason\":\"idle\"}]" "[]" "{\"M-1\":{\"count\":1}}")"
 check "b-no-resume-count"    "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":130,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[],\"failure_class\":null,\"reason\":\"idle\"}]" "[]" "{}")"
-check "c-fires"              "$(mkboard "[]" "[{\"identifier\":\"M-9\",\"status\":\"blocked\",\"last_activity_at\":\"2020-01-01T00:00:00Z\"}]" "{}")"
+RECENT=$(date -u -d '5 hours ago' +%Y-%m-%dT%H:%M:%SZ)  # M-704: older than 72h is parked
+check "c-fires"              "$(mkboard "[]" "[{\"identifier\":\"M-9\",\"status\":\"blocked\",\"last_activity_at\":\"$RECENT\"}]" "{}")"
 check "d-fires"              "$(mkboard "[{\"card\":\"M-1\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"},{\"card\":\"M-2\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"},{\"card\":\"M-3\",\"activity_minutes\":5,\"active_run\":true,\"wakeup_pending\":true,\"prs\":[],\"failure_class\":\"unknown\",\"reason\":\"x\"}]" "[]" "{}")"
 check "d-ignores-live-wakeup" "$(mkreasons 'live-wakeup:null:M-175,live-wakeup:null:M-574,live-wakeup:null:M-576,live-wakeup:null:M-613,live-wakeup:null:M-639')"
 check "d-ignores-run-live"    "$(mkreasons 'run-live:null:M-1,run-live:null:M-2,run-live:null:M-3')"
@@ -2065,6 +2066,174 @@ check_difficulty "difficulty-fetch-flags"
 check_difficulty "difficulty-fetch-derive-skip"
 check_difficulty "difficulty-ledger-unwritable"
 check_difficulty "difficulty-mid-apply-durable"
+
+# M-704: nothing auto-wakes a card idle >=72h. A recorded-fixture run of the
+# whole sweep against a fake CLI: dry run, then --apply.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+from datetime import timedelta
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.now()
+
+
+def ago(hours):
+    return (T - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def card(n, status, active_h, project="p-live", **kw):
+    return {"id": "i%d" % n, "identifier": "M-%d" % n, "status": status, "assignee_id": "a",
+            "project_id": project, "created_at": ago(900), "last_activity_at": ago(active_h),
+            "title": "M-%d card" % n, "description": "", "metadata": {}, **kw}
+
+
+def wake(wid, kind="at", **kw):
+    return {"id": wid, "agent_id": "a", "kind": kind, "enabled": True, "disabled_at": None,
+            "event_types": [], "condition": None, "filter_actor_type": None, "on_timeout": None,
+            "created_at": ago(1), "next_fire_at": ago(-5), "fire_count": 0, **kw}
+
+
+def member_wake(wid, **kw):
+    return wake(wid, "event", event_types=["comment.created"], filter_actor_type="member", **kw)
+
+
+def note(body, task="r-other", hours=2):
+    return {"type": "comment", "actor_type": "agent", "comment_type": "comment",
+            "content": body, "source_task_id": task, "created_at": ago(hours)}
+
+
+def act(action, actor="agent", hours=2, **details):
+    return {"type": "activity", "actor_type": actor, "action": action,
+            "details": details, "created_at": ago(hours)}
+
+
+cards = [
+    card(1, "in_progress", 200),                  # stale, timer wake
+    card(2, "in_progress", 2),                    # fresh: status change
+    card(3, "blocked", 200),                      # stale, member-comment wake kept
+    card(4, "planing_2", 2),                      # re-check notes only -> stale
+    card(5, "todo", 2),                           # comment of a wake-started run -> stale
+    card(6, "in_review", 200),                    # stale in_review
+    card(7, "done", 1),                           # terminal
+    card(8, "backlog", 1, project="p-dead"),      # cancelled project
+    card(9, "wait_for_decision", 2),              # member comment -> fresh
+    card(10, "agent_review_deploy", 200),         # old card, PR merged 3 h ago -> fresh
+    card(11, "in_progress", 200),                 # old card, run started by a human -> fresh
+    card(12, "in_progress", 2),                   # unreadable timeline -> untouched
+    card(13, "blocked", 200),                     # stale blocked with live timer
+    card(14, "todo", 200),                        # stale todo
+    card(269, "in_progress", 200),                # stale Leader card
+]
+timelines = {
+    "i2": [act("status_changed")],
+    "i4": [note("Re-check 12:00: no change, still waiting."),
+           note("[#orchestrator] 20:00 BLUF: board unchanged"), act("wakeup_created")],
+    "i5": [act("wakeup_triggered", "system", 3, task_id="r-wake"),
+           note("Looked at the PR again; arming another timer.", task="r-wake"),
+           act("task_completed"), act("assignee_changed")],
+    "i9": [note("please continue", task=None) | {"actor_type": "member"}],
+}
+wakes = {"i1": [wake("w1")], "i2": [wake("w2")], "i3": [member_wake("w3"), member_wake("w3b", on_timeout="wake")],
+         "i4": [wake("w4", "cron")], "i5": [wake("w5", "every")], "i6": [wake("w6")],
+         "i7": [wake("w7"), member_wake("w7m")], "i8": [wake("w8")], "i9": [wake("w9")],
+         "i10": [wake("w10")], "i11": [wake("w11")], "i12": [wake("w12")], "i13": [wake("w13")]}
+writes = []
+
+
+def fake_sh(args, timeout=90):
+    a = list(args)
+    def ok(v):
+        return 0, json.dumps(v), ""
+    if a[0] == "gh":
+        if "merged" in a and "ddvnguyen/moct" in a:
+            return ok([{"number": 1, "title": "M-10: fix", "mergedAt": ago(3)}])
+        return ok([])
+    if a[1:3] == ["issue", "list"]:
+        st = a[a.index("--status") + 1] if "--status" in a else None
+        return ok({"issues": [c for c in cards if st in (None, c["status"])], "has_more": False})
+    if a[1:3] == ["project", "list"]:
+        return ok([{"id": "p-live", "status": "in_progress"}, {"id": "p-dead", "status": "cancelled"}])
+    if a[1:3] == ["issue", "timeline"]:
+        return (1, "", "boom") if a[3] == "i12" else ok(timelines.get(a[3], []))
+    if a[1:4] == ["issue", "wakeup", "list"]:
+        return ok(wakes.get(a[4], []))
+    if a[1:4] == ["issue", "wakeup", "disable"]:
+        writes.append(("disable", a[5]))
+        for w in wakes[a[4]]:
+            if w["id"] == a[5]:
+                w["enabled"] = False
+        return ok({})
+    if a[1:4] == ["issue", "wakeup", "create"]:
+        writes.append(("create", a[4]))
+        return ok({})
+    if a[1:3] == ["issue", "runs"]:
+        return ok([{"id": "r-human", "status": "running", "created_at": ago(1)}] if a[3] == "i11" else [])
+    if a[1:3] == ["question", "list"]:
+        return ok({"questions": []})
+    if a[1:4] == ["issue", "metadata", "get"]:
+        return 1, "", "key not found"
+    if a[1:3] == ["issue", "metadata"]:
+        return ok({})
+    return ok({})
+
+
+s.sh = fake_sh
+assert s.entry_is_activity(note("Shipped the parser; no schema changes."), set())
+for text in ("No change.", "No card/PR status changes.", "Re-checked: still blocked."):
+    assert not s.entry_is_activity(note(text), set()), text
+STALE = {"M-1", "M-3", "M-4", "M-5", "M-6", "M-8", "M-13", "M-14", "M-269"}
+
+
+def run(apply):
+    return s.sweep({}, {}, [], apply_cooldown=False, max_cards=None, v2_apply=apply)
+
+
+dry = run(False)
+rep = dry["stale_wakeups"]
+want = {"w1", "w3b", "w4", "w5", "w6", "w7", "w8", "w13"}
+assert {r["wakeup_id"] for r in rep["would_disable"]} == want, rep
+assert {r["wakeup_id"] for r in rep["kept_member_event"]} == {"w3", "w7m"}, rep
+assert [e["card"] for e in rep["errors"]] == ["M-12"], rep["errors"]
+assert not [w for w in writes if w[0] == "disable"], writes
+
+# Item 7: no parked card in any of the five outputs, with the wakeups still live.
+v2 = dry["v2"]
+queue_cards = {c for k, v in v2["leader_queue"].items() if isinstance(v, list)
+               for row in v for c in ([row.get("card")] if "card" in row else row.get("cards", []))}
+outputs = {
+    "blocked/leader_queue": queue_cards | {b["card"] for b in v2["blocked"]},
+    "stuck": {i["card"] for i in dry["stuck"]["items"]},
+    "gate_waiting": {r["card"] for r in dry["gate_waiting"]},
+    "todo_reroutes": {r["card"] for r in dry["todo_reroutes"]},
+    "queues": {c["card"] for q in dry["queues"].values() for c in q.get("cards", [])},
+}
+for name, got in outputs.items():
+    assert not (got & STALE), (name, got & STALE)
+# Item 8: a live wakeup exempts nothing.
+assert {b["card"]: b["action"] for b in dry["board"]}["M-1"] == "stale-parked", dry["board"]
+assert STALE - {"M-6", "M-8"} <= set(v2["stale_parked"]), v2["stale_parked"]
+assert not {v["card"] for v in v2["violators"]} & STALE, v2["violators"]
+
+applied = run(True)
+assert {r["wakeup_id"] for r in applied["stale_wakeups"]["disabled"]} == want, applied["stale_wakeups"]
+assert {w[1] for w in writes if w[0] == "disable"} == want, writes
+# Item 3: no wake armed on a parked card, the Leader card included.
+armed = {w[1] for w in writes if w[0] == "create"}
+assert not armed & {c["id"] for c in cards if c["identifier"] in STALE}, armed
+assert run(True)["stale_wakeups"]["disabled"] == []
+
+s.ACTIVITY = s.ActivityIndex(T, cards, cancelled_projects={"p-dead"})
+s.ACTIVITY.prefetch()
+assert s.arm_wake("M-1", "i1", "resume", ["--kind", "at"], True, 6, T)["refused"] == "stale-card"
+assert s.arm_wake("M-12", "i12", "resume", ["--kind", "at"], True, 6, T)["refused"] == "activity-unreadable"
+s.ACTIVITY = None
+print("PASS M-704 stale wakes: dry run, apply, member rule kept, five outputs clean, no arm on parked cards")
+EOF
+  npass=$((npass+1)); echo "ok - m704-stale-wakes"
+else
+  nfail=$((nfail+1)); echo "not ok - m704-stale-wakes"
+fi
 
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]

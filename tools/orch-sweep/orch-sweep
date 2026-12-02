@@ -10,8 +10,12 @@ budget (tick contract: at most 6 tool calls plus one per action).
 Read-only by default. `--apply-cooldown` writes confirmed quota cooldowns to
 M-86 metadata key `quota_ledger`; `--apply-incomplete-turns` writes the
 incomplete-turn dedupe ledger; `--apply` arms the M-392 v2 wakes and their
-per-card `wake_budget`. No flag touches card status, assignments, comments or
-PRs — acting on detector actions stays the Orchestrator's job.
+per-card `wake_budget`, and (M-704) disables enabled wakeups on cards idle >=72h
+by real activity (see ActivityIndex), done/cancelled cards and cancelled
+projects, keeping only member-filtered event rules; `stale_wakeups` in the JSON
+lists them (`would_disable` in a dry run). No flag touches card status,
+assignments, comments or PRs — acting on detector actions stays the
+Orchestrator's job.
 
 M-392 v2 (`v2` in the full output):
   --invariant        D2: every non-terminal card has a run, a live wakeup or
@@ -65,6 +69,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 
@@ -72,6 +77,7 @@ M86_ID = "01a172f2-440d-70ea-b1fd-b470b382a7bb"  # M-86 Delivery management
 LEDGER_KEY = "quota_ledger"
 TICK_AGENT = "0e86b49e-1c6a-4a86-93a6-b602b9a86eae"  # Orchestrator (pi runtime)
 IDLE_THRESHOLD_MIN = 60
+STALE_PARKED_MIN = 72 * 60  # M-686/M-704: cards idle >=72h are parked: no wake, not listed
 STALE_WAKEUP_HOURS = 24  # M-284 r1+r2: condition wakeup older than this, card idle longer than this
 PARTIAL_STOP_MIN = 60  # M-284 r3: open PR + idle longer than this + no live run
 STUCK_KEY = "stuck_list"  # M-268: committee trigger state on M-86
@@ -1061,7 +1067,7 @@ def fetch_prs():
     prs = []
     for repo in GITHUB_REPOS:
         d = sh_json(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json",
-                     "number,title,state,headRefOid,reviewDecision,statusCheckRollup,baseRefName,updatedAt"], timeout=60)
+                     "number,title,state,headRefOid,reviewDecision,statusCheckRollup,baseRefName,updatedAt,createdAt"], timeout=60)
         rows = d if isinstance(d, list) else []
         if not rows and isinstance(d, dict) and "__error__" in d:
             prs.append({"repo": repo, "error": d["__error__"][:120]})
@@ -1076,7 +1082,8 @@ def fetch_prs():
                         "state": r.get("state"), "base": r.get("baseRefName"),
                         "head": (r.get("headRefOid") or "")[:8],
                         "review_decision": r.get("reviewDecision") or None,
-                        "checks": checks or "none", "updated_at": r.get("updatedAt")})
+                        "checks": checks or "none", "updated_at": r.get("updatedAt"),
+                         "created_at": r.get("createdAt")})
     return prs
 
 
@@ -1089,6 +1096,279 @@ def prs_for_card(key, all_prs):
     `M-60/M-61: ...` working without cross-matching longer keys."""
     pattern = re.compile(r"(?<!\d)" + re.escape(key) + r"(?!\d)")
     return [p for p in all_prs if p.get("n") and pattern.search(p.get("title") or "")]
+
+
+# ------------------------------------------- M-704: real activity, stale wakes
+# Owner, 2026-12-02: nothing may auto-wake a card with no activity for 3 days.
+# "Activity" = a human action, a status change, a PR change or real work.
+# `last_activity_at` is not enough (agent re-check notes refresh it), so a card
+# that looks fresh is re-read through `issue timeline`. These count:
+#   - anything by a member actor, and the system note that the Owner answered;
+#   - `created` and `status_changed`;
+#   - an agent comment, unless its run was started by a wakeup (the timeline's
+#     wakeup_triggered / wakeup_timed_out task ids) or its opening reads as a
+#     re-check / "no change" / tick report;
+#   - a linked PR (M-key in the title) opened, merged or given a new head commit;
+#   - on a non-terminal card, a live run not started by a wakeup.
+# Everything else (wakeup_*, task_*, assignee/title/description edits by agents,
+# system and progress comments) is not activity.
+NOT_ACTIVITY_NOTE_RE = re.compile(
+    r"\bno (?:(?:new|state|status|board|card|pr|material|further)[ /]){0,3}changes?\b"
+    r"|\bnothing (?:has |new )?changed\b"
+    r"|\b(?:board|status|state|head) (?:is )?unchanged\b|\bre-?check(?:ed|ing|s)?\b"
+    r"|\bstill (?:waiting|blocked|pending|parked)\b|\bwake(?:up)?[- ]only\b"
+    r"|^\W*(?:orchestrator|wake(?:up)?)\b", re.I)
+NOTE_HEAD_CHARS = 240
+OWNER_ANSWER_PREFIX = "The Owner answered this question card"
+TERMINAL_STATUSES = ("done", "cancelled")
+ACTIVITY_WORKERS = 8
+ACTIVITY = None  # ActivityIndex of the running tick
+
+
+def wake_task_ids(timeline):
+    """Run ids that a wakeup started."""
+    ids = set()
+    for e in timeline or []:
+        if e.get("action") in ("wakeup_triggered", "wakeup_timed_out"):
+            tid = (e.get("details") or {}).get("task_id")
+            if tid:
+                ids.add(tid)
+    return ids
+
+
+def entry_is_activity(e, wake_tasks):
+    actor = e.get("actor_type")
+    if actor == "member":
+        return True
+    if e.get("type") == "comment":
+        body = e.get("content") or ""
+        if actor != "agent":
+            return body.startswith(OWNER_ANSWER_PREFIX)
+        if (e.get("comment_type") or "comment") != "comment":
+            return False
+        if e.get("source_task_id") in wake_tasks:
+            return False
+        return not NOT_ACTIVITY_NOTE_RE.search(body[:NOTE_HEAD_CHARS])
+    return e.get("action") in ("created", "status_changed")
+
+
+def card_timeline(card_id, since):
+    """Timeline entries since `since`, or None when unreadable."""
+    d = sh_json(["multica", "issue", "timeline", card_id, "--output", "json",
+                 "--since", since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")])
+    return d if isinstance(d, list) else None
+
+
+def fetch_all_issues():
+    """Every issue of every status -> (rows, error)."""
+    rows, offset = [], 0
+    while True:
+        d = sh_json(["multica", "issue", "list", "--output", "json", "--limit", "100",
+                     "--offset", str(offset), "--fields",
+                     "identifier,id,status,project_id,created_at,last_activity_at"])
+        if not isinstance(d, dict) or "__error__" in d:
+            return rows, (d.get("__error__") if isinstance(d, dict) else "bad issue list")
+        page = d.get("issues") or []
+        rows += page
+        if not d.get("has_more") or not page:
+            return rows, None
+        offset += len(page)
+
+
+def fetch_cancelled_projects():
+    d = sh_json(["multica", "project", "list", "--output", "json"])
+    if isinstance(d, dict) and "__error__" in d:
+        return set(), d["__error__"]
+    rows = d if isinstance(d, list) else d.get("projects", [])
+    return {p.get("id") for p in rows if p.get("status") == "cancelled"}, None
+
+
+def fetch_merged_prs():
+    """Recently merged PRs: a merge is a PR change even with no status move."""
+    prs = []
+    for repo in GITHUB_REPOS:
+        d = sh_json(["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "30",
+                     "--json", "number,title,mergedAt"], timeout=60)
+        for r in d if isinstance(d, list) else []:
+            prs.append({"repo": repo, "n": r.get("number"), "title": r.get("title"),
+                        "state": "MERGED", "merged_at": r.get("mergedAt")})
+    return prs
+
+
+def head_commit_time(repo, sha):
+    d = sh_json(["gh", "api", f"repos/{repo}/commits/{sha}"], timeout=30)
+    if not isinstance(d, dict):
+        return None
+    return (((d.get("commit") or {}).get("committer")) or {}).get("date")
+
+
+class ActivityIndex:
+    """Per-tick verdicts: is a card idle >=72h by REAL activity?
+    `stale` is True, False, or None when the card's timeline cannot be read."""
+
+    def __init__(self, t, issues=(), prs=(), cancelled_projects=(), errors=()):
+        self.cutoff = t - timedelta(minutes=STALE_PARKED_MIN)
+        self.issues = {i.get("id"): i for i in issues if i.get("id")}
+        self.prs = list(prs)
+        self.cancelled = set(cancelled_projects)
+        self.errors = list(errors)
+        self.timelines, self.wake_tasks = {}, set()
+        self.verdicts, self.heads = {}, {}
+
+    def recent(self, ts):
+        s = parse_ts(ts)
+        return s is not None and s > self.cutoff
+
+    def _store(self, card_id, timeline):
+        self.timelines[card_id] = timeline
+        self.wake_tasks |= wake_task_ids(timeline)
+
+    def timeline(self, card_id):
+        if card_id not in self.timelines:
+            self._store(card_id, card_timeline(card_id, self.cutoff - timedelta(hours=24)))
+        return self.timelines[card_id]
+
+    def prefetch(self):
+        """Read every fresh-looking timeline first, so a run woken on one card
+        is also recognised as wake-started where it commented on another."""
+        ids = [k for k, i in self.issues.items() if self.recent(i.get("last_activity_at"))
+               and i.get("project_id") not in self.cancelled]
+        with ThreadPoolExecutor(ACTIVITY_WORKERS) as ex:
+            since = self.cutoff - timedelta(hours=24)
+            for card_id, tl in zip(ids, ex.map(lambda k: card_timeline(k, since), ids)):
+                self._store(card_id, tl)
+
+    def pr_changed(self, key):
+        for p in prs_for_card(key, self.prs) if key else []:
+            if self.recent(p.get("created_at")) or self.recent(p.get("merged_at")):
+                return True
+            if (p.get("state") or "").upper() == "OPEN" and p.get("head"):
+                ref = (p.get("repo"), p.get("head"))
+                if ref not in self.heads:
+                    self.heads[ref] = head_commit_time(*ref)
+                if self.recent(self.heads[ref]):
+                    return True
+        return False
+
+    def working_run(self, card_id):
+        runs = card_runs(card_id)
+        for r in runs if isinstance(runs, list) else []:
+            if (r.get("status") in ACTIVE_RUN_STATUSES and self.recent(r.get("created_at"))):
+                self.timeline(card_id)
+                if r.get("id") not in self.wake_tasks:
+                    return True
+        return False
+
+    def judge(self, issue):
+        card_id = issue.get("id")
+        if card_id not in self.verdicts:
+            self.verdicts[card_id] = self._judge({**issue, **self.issues.get(card_id, {})})
+        return self.verdicts[card_id]
+
+    def _judge(self, i):
+        def out(stale, why):
+            return {"stale": stale, "why": why}
+        if i.get("project_id") in self.cancelled:
+            return out(True, "cancelled-project")
+        if self.recent(i.get("created_at")):
+            return out(False, "new")
+        unread = False
+        if not i.get("last_activity_at") or self.recent(i.get("last_activity_at")):
+            tl = self.timeline(i.get("id"))
+            if tl is None:
+                unread = True
+            elif any(entry_is_activity(e, self.wake_tasks) and self.recent(e.get("created_at"))
+                     for e in tl):
+                return out(False, "activity")
+        if self.pr_changed(i.get("identifier")):
+            return out(False, "pr-change")
+        if unread:
+            return out(None, "timeline-unreadable")
+        if i.get("status") not in TERMINAL_STATUSES + ("in_review",) and self.working_run(i.get("id")):
+            return out(False, "run-active")
+        return out(True, "idle-3d")
+
+
+def card_stale(issue, t=None):
+    """Is the card parked by the 3-day rule? For lists the sweep surfaces. With
+    no verdict (pure calls, unreadable timeline) it falls back to the age of
+    `last_activity_at` at `t`."""
+    if ACTIVITY is not None and issue.get("id"):
+        v = ACTIVITY.judge(issue)["stale"]
+        if v is not None:
+            return v
+    last = parse_ts(issue.get("last_activity_at"))
+    return last is not None and (t or now()) - last >= timedelta(minutes=STALE_PARKED_MIN)
+
+
+def wake_refusal(card_id):
+    """Why the sweep must not arm a wake on this card, or None. Fails closed on
+    an unreadable timeline or board."""
+    if ACTIVITY is None:
+        return None
+    issue = ACTIVITY.issues.get(card_id)
+    if issue is None:
+        return "activity-unreadable" if ACTIVITY.errors else None
+    v = ACTIVITY.judge(issue)["stale"]
+    return None if v is False else "stale-card" if v else "activity-unreadable"
+
+
+def member_only_wake(w):
+    """The one kind a parked card keeps: an event rule that only a human fires."""
+    return bool(w.get("kind") == "event" and w.get("event_types") and not w.get("condition")
+                and w.get("filter_actor_type") == "member" and w.get("on_timeout") != "wake")
+
+
+def stale_wake_pass(index, apply):
+    """Disable (only with --apply) every enabled wakeup on a card idle >=72h, a
+    done/cancelled card or a card in a cancelled project."""
+    key = "disabled" if apply else "would_disable"
+    report = {"applied": bool(apply), "threshold_hours": STALE_PARKED_MIN // 60,
+              "cards_scanned": len(index.issues), key: [], "kept_member_event": [],
+              "errors": [{"reason": e} for e in index.errors]}
+    index.prefetch()
+    ids = list(index.issues)
+    with ThreadPoolExecutor(ACTIVITY_WORKERS) as ex:
+        lists = list(ex.map(
+            lambda k: sh_json(["multica", "issue", "wakeup", "list", k, "--output", "json"]), ids))
+    for card_id, d in zip(ids, lists):
+        issue = index.issues[card_id]
+        card = issue.get("identifier")
+        if isinstance(d, dict) and "__error__" in d:
+            report["errors"].append({"card": card, "reason": "wakeup list: " + d["__error__"][:120]})
+            continue
+        rows = d if isinstance(d, list) else d.get("wakeups", [])
+        enabled = [w for w in rows if w.get("enabled") and not w.get("disabled_at")]
+        if not enabled:
+            continue
+        if issue.get("status") in TERMINAL_STATUSES:
+            why = issue.get("status") + "-card"
+        else:
+            v = index.judge(issue)
+            if v["stale"] is None:
+                report["errors"].append({"card": card, "reason": v["why"]})
+            if not v["stale"]:
+                continue
+            why = v["why"]
+        for w in enabled:
+            row = {"card": card, "status": issue.get("status"), "wakeup_id": w.get("id"),
+                   "kind": (w.get("condition") or {}).get("type")
+                           or "+".join(w.get("event_types") or []) or w.get("kind"),
+                   "reason": why, "last_activity_at": issue.get("last_activity_at"),
+                   "next_fire_at": w.get("next_fire_at"), "expires_at": w.get("expires_at")}
+            if member_only_wake(w):
+                report["kept_member_event"].append(row)
+                continue
+            if apply:
+                rc, _, err = sh(["multica", "issue", "wakeup", "disable", card_id, w.get("id"),
+                                 "--output", "json"])
+                if rc != 0:
+                    report["errors"].append({**row, "reason": "disable failed: " + err.strip()[:150]})
+                    continue
+            report[key].append(row)
+    for k in (key, "kept_member_event"):
+        report[k].sort(key=lambda r: (r["card"] or "", r["wakeup_id"] or ""))
+    return report
 
 
 def fetch_status_page(status, limit=100, offset=0):
@@ -1116,6 +1396,8 @@ def fetch_queues(t):
             if not more or not page:
                 break
             offset += len(page)
+        total = len(rows)
+        rows = [r for r in rows if not card_stale(r, t)]
         old = []
         for r in rows:
             idle = idle_minutes(r.get("last_activity_at"))
@@ -1123,7 +1405,8 @@ def fetch_queues(t):
                 old.append({"card": r.get("identifier"), "assignee_id": r.get("assignee_id"),
                             "idle_hours": round(idle / 60.0, 1)})
         old.sort(key=lambda x: x["idle_hours"], reverse=True)
-        q = {"total": len(rows), "older_24h": len(old), "cards": old}
+        q = {"total": len(rows), "older_24h": len(old), "cards": old,
+             "stale_parked": total - len(rows)}
         if st == "agent_review_deploy" and old:
             mid = sorted(c["idle_hours"] for c in old)[len(old) // 2]
             q["median_idle_days"] = round(mid / 24.0, 1)
@@ -1135,9 +1418,12 @@ def fetch_queues(t):
         if not more or not page:
             break
         offset += len(page)
+    total = len(rows)
+    rows = [r for r in rows if not card_stale(r, t)]
     old_n = sum(1 for r in rows
                 if (idle_minutes(r.get("last_activity_at")) or 0) > STALE_WAKEUP_HOURS * 60)
-    queues["in_review"] = {"total": len(rows), "older_24h": old_n}
+    queues["in_review"] = {"total": len(rows), "older_24h": old_n,
+                           "stale_parked": total - len(rows)}
     return queues
 
 
@@ -1260,7 +1546,7 @@ def seed_ledger(applied):
         applied["error"] = err.strip()[:200]
 
 
-def gate_waiting_rows(planing, runs_for):
+def gate_waiting_rows(planing, runs_for, t=None):
     """Plan-gate rows; a card parked on an Owner ask/plan verdict is marked
     non-routable so the Orchestrator leaves its assignee and status alone.
 
@@ -1270,6 +1556,8 @@ def gate_waiting_rows(planing, runs_for):
     """
     rows = []
     for i in planing or []:
+        if t is not None and card_stale(i, t):  # M-704
+            continue
         runs = runs_for(i["id"]) if callable(runs_for) else []
         waits = parked_owner_waits(runs if isinstance(runs, list) else [])
         row = {"card": i.get("identifier"), "assignee_id": i.get("assignee_id"),
@@ -1291,7 +1579,15 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
           difficulty_apply=False, difficulty_cap=DIFFICULTY_WRITES_DEFAULT,
           difficulty_ledger=None, difficulty_script=None, difficulty_source=None,
           jev_opts=None, jev_http_fn=None):
+    global ACTIVITY
     t_start = now()
+    # M-704: judge every card first and (under --apply) drop stale wakeups, so
+    # the rest of the pass never sees them as drivers.
+    all_rows, all_err = fetch_all_issues()
+    cancelled, project_err = fetch_cancelled_projects()
+    ACTIVITY = ActivityIndex(t_start, all_rows, list(all_prs) + fetch_merged_prs(), cancelled,
+                             [e for e in (all_err, project_err) if e])
+    stale_report = stale_wake_pass(ACTIVITY, v2_apply)
     issues_d = fetch_issues()
     if isinstance(issues_d, list):
         issues = issues_d
@@ -1387,7 +1683,11 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         strong_live = [w for w in live_w
                        if (w.get("condition") or w.get("kind") in ("at", "every", "cron"))]
         stale_wait = stale_wakeups(live_w, t_start)
-        if entry["active_run"]:
+        # M-686/M-704: a card idle >=72h is stale-parked, whatever is armed on it.
+        entry["stale"] = card_stale(i, t_start) and not entry["active_run"]
+        if entry["stale"]:
+            entry["action"], entry["reason"] = "stale-parked", "stale-parked-3d"
+        elif entry["active_run"]:
             entry["action"], entry["reason"] = "run-live", "run-live"
         elif wpending and not live_w:
             entry["action"], entry["reason"] = "resumable", "dead-wakeup"
@@ -1459,13 +1759,14 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             return acct
         return None
     todo_reroutes = []
-    for i in todos:
+    fresh_todos = [i for i in todos if not card_stale(i, t_start)]
+    for i in fresh_todos:
         row = agent_row.get(i.get("assignee_id"), {})
         if row and row_state(row, t_start) == "cooling":
             todo_reroutes.append({"card": i.get("identifier"), "owner_account": row["account"],
                                   "next_account": first_ok_account(exclude=row["account"])})
 
-    gate_waiting = gate_waiting_rows(planing, card_runs)
+    gate_waiting = gate_waiting_rows(planing, card_runs, t_start)
 
     # WIP counts engineer-owned in_progress cards only; the Leader tracks its own
     # cards outside WIP-1 (tick refinement 2026-10-31).
@@ -1525,7 +1826,8 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         "loop_seconds": round((now() - t_start).total_seconds(), 1),
     }
     stuck = build_stuck_list(board, issues, t_start, baseline_resume())
-    incomplete_turns = collect_incomplete_turns(issues, issue_errors=issue_errors)
+    incomplete_turns = collect_incomplete_turns([i for i in issues if not card_stale(i, t_start)],
+                                                issue_errors=issue_errors)
     if apply_incomplete_turns and incomplete_turns.get("state") is not None:
         saved, save_error = save_incomplete_turns_state(incomplete_turns["state"])
         incomplete_turns["state_saved"] = saved
@@ -1537,7 +1839,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     v2 = None
     if v2_enabled:
         v2 = sweep_v2(issues, t_start, names, all_prs, v2_apply, wake_limit, v2_cards,
-                      agent_row, todos, wip)
+                      agent_row, fresh_todos, wip)
     # M-676: under --apply only, fill difficulty fields on untouched cards
     # before the role-pilot / routing step reads them. Fail open: a broken
     # tier-difficulty install only adds an error report, never routing or a
@@ -1586,13 +1888,15 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
                        jev_opts, http_fn=jev_http_fn, facts=jev_facts)
         except Exception:  # noqa: BLE001 - observation must never fail a tick
             pass
-    return {"board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
+    queues = fetch_queues(t_start)
+    ACTIVITY = None
+    return {"stale_wakeups": stale_report, "board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
             "cooldown_writes": cooldown_writes, "counts": counts, "stuck": stuck,
             "v2": v2,
             "difficulty": difficulty,
             "role_pilot": role_pilot,
             "incomplete_turns": incomplete_turns,
-            "queues": fetch_queues(t_start),
+            "queues": queues,
             "wip_breaches": wip_breaches, "seats": seats,
             "eligible": {"engineers": pool_eligibility(ENGINEERS_ORDER, "engineer"),
                          "reviewers": pool_eligibility(REVIEWERS_ORDER, "reviewer")}}
@@ -1923,6 +2227,8 @@ def build_stuck_list(board, issues, t, resume_map):
                       "age_min": round(age_min, 1) if age_min is not None else None,
                       "pr": pr})
 
+    board = [b for b in board if not b.get("stale")]  # M-704
+
     # (a) green PR, no verdict on SHA, waiting >30 min, card undriven.
     for b in board:
         if b.get("active_run") or b.get("wakeup_pending"):
@@ -1950,7 +2256,7 @@ def build_stuck_list(board, issues, t, resume_map):
 
     # (c) blocked >4 h (blocked cards are in issues but not on the board).
     for i in issues or []:
-        if i.get("status") != "blocked":
+        if i.get("status") != "blocked" or card_stale(i, t):
             continue
         idle = idle_minutes(i.get("last_activity_at"))
         if idle is not None and idle > BLOCKED_STUCK_MIN:
@@ -2048,6 +2354,10 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None):
     `wakeup create` and the per-card budget write. Dry run writes nothing.
     `agent_id` is the card's assignee: without it the platform would wake the
     tick's own agent instead of the card owner."""
+    refusal = wake_refusal(card_id)
+    if refusal:  # M-704: never arm a wake on a parked card
+        return {"card": card, "cause": cause, "wakeup_kind": wake_kind_of(flags),
+                "armed": False, "refused": refusal}
     budget, b_err = read_wake_budget(card_id)
     used = budget_used(budget, t)
     act = {"card": card, "cause": cause, "wakeup_kind": wake_kind_of(flags),
@@ -2309,10 +2619,24 @@ def propose_driver(fact):
     return drv
 
 
+def fact_stale(f):
+    """M-704: the tick's activity verdict; without one (pure calls), the M-686
+    age rule on the collected facts."""
+    if f.get("stale") is not None:
+        return f["stale"]
+    return ((f.get("idle_min") or 0) >= STALE_PARKED_MIN
+            and not f.get("active_run") and not f.get("open_asks"))
+
+
 def build_invariant(facts, scope_total=None):
     """Pure D2 check over collected facts -> violators with a driver each."""
     violators, satisfied = [], {}
     for f in facts:
+        # M-686/M-704: cards idle >=72h are stale-parked — never auto-resumed, not
+        # a violator. A live wakeup does not exempt them.
+        if fact_stale(f):
+            satisfied[f["card"]] = "stale-parked"
+            continue
         s = invariant_satisfier(f)
         if s:
             satisfied[f["card"]] = s
@@ -2380,6 +2704,9 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
         if tcache[ref]:
             f["ref_status"][ref] = tcache[ref]
     f["open_pr"] = next((p for p in f["prs"] if (p.get("state") or "").upper() == "OPEN"), None)
+    # M-704: the activity verdict; without an index, the M-686 age rule at `t`.
+    f["stale"] = card_stale(issue, t) and (
+        ACTIVITY is not None or not (f["active_run"] or f["open_asks"]))
     if f["status"] == "blocked":
         if key not in chcache:
             chcache[key] = children_statuses(key)
@@ -2518,6 +2845,10 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
         ping["reason"] = "leader-card-unreadable"
         return ping
     ping["card"] = LEADER_CARD
+    refusal = wake_refusal(card_id)
+    if refusal:  # M-704: the Leader card is no exception to the 3-day rule
+        ping["reason"] = "leader-" + refusal
+        return ping
     mine = [w for w in card_wakeups(card_id) if w.get("agent_id") == lead]
     pending = [w for w in mine if w.get("enabled") and not w.get("disabled_at")
                and not (w.get("condition") or {}) and not w.get("event_types")]
@@ -2571,19 +2902,22 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     """D2 + D3 + D4 in one pass, bounded by card_cap (oldest idle first)."""
     tcache, chcache = {}, {}
     scope = [i for i in issues if i.get("status") in V2_STATUSES]
-    scope.sort(key=lambda i: i.get("last_activity_at") or "")
+    # M-704: parked cards sort last so they never use up the cap.
+    scope.sort(key=lambda i: (card_stale(i, t), i.get("last_activity_at") or ""))
     if card_cap:
-        # A cap must never hide the D3 acceptance set: keep every blocked card,
-        # then the oldest idle of the rest.
-        blocked_rows = [i for i in scope if i.get("status") == "blocked"]
-        rest = [i for i in scope if i.get("status") != "blocked"]
+        # A cap must never hide the D3 acceptance set: keep every live blocked
+        # card, then the oldest idle of the rest.
+        blocked_rows = [i for i in scope
+                        if i.get("status") == "blocked" and not card_stale(i, t)]
+        rest = [i for i in scope if i not in blocked_rows]
         selected = blocked_rows + rest[:max(0, card_cap - len(blocked_rows))]
         selected.sort(key=lambda i: i.get("last_activity_at") or "")
     else:
         selected = scope
     facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row) for i in selected]
     inv = build_invariant(facts, scope_total=len(scope))
-    blocked = [classify_blocked(f) for f in facts if f["status"] == "blocked"]
+    live_facts = [f for f in facts if not fact_stale(f)]  # M-704
+    blocked = [classify_blocked(f) for f in live_facts if f["status"] == "blocked"]
     blocked_by_card = {b["card"]: b for b in blocked}
 
     actions, escalations, covered = [], [], {}
@@ -2599,10 +2933,10 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
             actions.append(a)
             if a.get("refused"):
                 escalations.append({"card": v["card"], "cause": a.get("cause"),
-                                    "reason": "budget-exhausted",
+                                    "reason": a["refused"],
                                     "logged": bool(a.get("escalation_logged")),
                                     "budget_before": a.get("budget_before")})
-                covered[v["card"]] = "escalation:budget-exhausted"
+                covered[v["card"]] = "escalation:" + a["refused"]
             elif a.get("armed") or a.get("dry_run"):
                 covered[v["card"]] = "wakeup:" + str(a.get("wakeup_kind"))
             else:
@@ -2619,7 +2953,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     idle = [a for a in ENGINEERS_ORDER
             if wip.get(a, 0) == 0 and (names.get(a) or {}).get("status") != "archived"
             and row_state(agent_row.get(a) or {}, t) != "cooling"]
-    queue = leader_queue_for(facts, blocked, inv, idle, len(todos), agent_row, names)
+    queue = leader_queue_for(live_facts, blocked, inv, idle, len(todos), agent_row, names)
     ping = ping_leader(queue, issues, t, apply, agent_row, names)
     kinds = {k: sum(1 for b in blocked if b["kind"] == k) for k in BLOCK_KINDS + ("unverified",)}
     # Coverage must be real. A refused budget, a failed create, an unreadable
@@ -2636,6 +2970,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     post_violators = [v["card"] for v in inv["violators"] if not covered_for(v["card"])]
     v2_out = {"checked": inv["checked"], "scope": inv["scope"], "cap": card_cap or None,
               "satisfied_by": inv["satisfied_by"], "violators": inv["violators"],
+              "stale_parked": sorted(f["card"] for f in facts if fact_stale(f)),
               "violators_after": post_violators, "covered": covered,
               "actions": actions, "escalations": escalations,
               "blocked": blocked, "blocked_kinds": kinds,

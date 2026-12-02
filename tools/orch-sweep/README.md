@@ -45,6 +45,32 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
 - `tick-prompt-delta.md` — the Orchestrator prompt text to apply with the
   deploy; without it the tick still carries the hash gate and v2 is inert.
 
+## Stale wakes: the 3-day rule (M-704, Owner 2026-12-02)
+
+Nothing auto-wakes a card with no activity for 72 h.
+
+- `--apply` disables enabled wakeups on non-terminal and `in_review` cards idle
+  >=72 h, on `done`/`cancelled` cards and in cancelled projects. The one kind
+  kept: an event rule filtered on a member actor with `on_timeout` other than
+  `wake`. `stale_wakeups` lists them (`would_disable` in a dry run). To restore
+  one, read it with `multica issue wakeup get` and re-save it with `update`.
+- The sweep arms no wake on a parked card, the Leader card `M-269` included, and
+  lists none in `v2.blocked`, `v2.leader_queue`, `stuck`, `gate_waiting`,
+  `todo_reroutes` or `queues`. A live wakeup or a planned timer exempts nothing.
+- **Activity** is: anything by a member (and the system note that the Owner
+  answered a question card); `created` / `status_changed`; an agent comment
+  whose run was not started by a wakeup and whose first 240 characters do not
+  read as a re-check, "no change" or tick report; a PR with the M-key in its
+  title opened, merged or given a new head commit; a live non-wake run on a
+  non-terminal card. Source: `issue timeline --since`, `issue runs`, `gh`.
+  Consequence: work done inside a timer run counts only through a status or PR
+  change.
+- An unreadable timeline is reported in `stale_wakeups.errors`: nothing is
+  disabled or armed on that card.
+- Not enforceable from here: a timer that fires between two ticks, or on a card
+  that crossed 72 h since the last tick. That needs a server-side check in
+  multica-x when a wakeup fires.
+
 ## Invariant, blocked kinds, event wakes (M-392, D2/D3/D4)
 
 **D2 invariant.** Every non-terminal card must have an active run, a live
