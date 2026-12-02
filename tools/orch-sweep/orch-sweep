@@ -1009,7 +1009,45 @@ def children_statuses(card_key):
     return out
 
 
-def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
+def target_has_live_driver(ident, t, dcache):
+    """M-707: a blocked target is only dead when it has no live driver of its
+    own: an active run, a time wakeup with a future next_fire_at, or an open
+    ask. An other_issue wait (including one that points back at us) does not
+    count, which is what breaks wait cycles."""
+    if dcache is None:
+        dcache = {}
+    if ident in dcache:
+        return dcache[ident]
+    res = False
+    try:
+        runs = card_runs(ident)
+        if isinstance(runs, dict) and "__error__" in runs:
+            runs = []
+        runs = runs or []
+        if any((r.get("status") or "").lower() in ACTIVE_RUN_STATUSES
+               for r in runs if isinstance(r, dict)):
+            res = True
+        if not res:
+            for w in (card_wakeups(ident) or []):
+                if not (w.get("enabled") and not w.get("disabled_at")):
+                    continue
+                if w.get("kind") in TIME_WAKEUP_KINDS and wakeup_fires_in_future(w, t):
+                    res = True
+                    break
+        if not res:
+            n, qerr = read_open_questions(ident)
+            if qerr is None and (n or 0) > 0:
+                res = True
+        if not res and isinstance(runs, list):
+            if parked_owner_waits(runs):
+                res = True
+    except Exception:
+        res = False
+    dcache[ident] = res
+    return res
+
+
+def classify_wakeup(w, card_key, idle_min, t, tcache, chcache, dcache=None):
     """M-284 r1: live or dead + dead reason. Dead wakeups never fire, so a
     card whose only wakeups are dead has no driver (reason dead-wakeup)."""
     cond = w.get("condition") or {}
@@ -1034,7 +1072,9 @@ def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
             ts = tcache[ident]
             if ts is None:
                 return False, "target-missing"
-            if wait == "in_review" and ts in ("blocked", "done", "cancelled"):
+            if wait == "in_review" and ts in ("done", "cancelled"):
+                return False, "target-irrelevant"
+            if wait == "in_review" and ts == "blocked" and not target_has_live_driver(ident, t, dcache):
                 return False, "target-irrelevant"
             if wait == "done" and ts == "cancelled":
                 return False, "target-irrelevant"
@@ -1046,13 +1086,13 @@ def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
     return True, None
 
 
-def wakeup_liveness(wakeups, card_key, idle_min, t, tcache, chcache):
+def wakeup_liveness(wakeups, card_key, idle_min, t, tcache, chcache, dcache=None):
     """-> (live_list, [(id6, kind, live, dead_reason)]) for enabled wakeups."""
     live, detail = [], []
     for w in wakeups:
         if not (w.get("enabled") and not w.get("disabled_at")):
             continue
-        is_live, why = classify_wakeup(w, card_key, idle_min, t, tcache, chcache)
+        is_live, why = classify_wakeup(w, card_key, idle_min, t, tcache, chcache, dcache)
         if is_live:
             live.append(w)
         kind = ((w.get("condition") or {}).get("type") or "+".join(w.get("event_types") or [])
@@ -1619,7 +1659,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     # the sweep's stdout is byte-identical with the flag on or off.
     jev_facts = {}
     sig_detections = {}
-    tcache, chcache = {}, {}  # M-284 r1: target-issue statuses, children statuses
+    tcache, chcache, dcache = {}, {}, {}  # M-284 r1: target-issue statuses, children statuses, target drivers
     for i in selected:
         key = i.get("identifier")
         runs = card_runs(i["id"])
@@ -1637,7 +1677,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         fc = fcs
         wakeups = card_wakeups(i["id"])
         idle = idle_minutes(i.get("last_activity_at"))
-        live_w, wdetail = wakeup_liveness(wakeups, key, idle, t_start, tcache, chcache)
+        live_w, wdetail = wakeup_liveness(wakeups, key, idle, t_start, tcache, chcache, dcache)
         wpending = [w for w in wakeups if w.get("enabled") and not w.get("disabled_at")]
         jev_facts[key] = {
             "wakeup_fired": any((w.get("fire_count") or 0) > 0 for w in wpending),
@@ -2652,7 +2692,7 @@ def build_invariant(facts, scope_total=None):
             "satisfied_by": by, "violators": violators}
 
 
-def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
+def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row, dcache=None):
     """Per-card facts for D2/D3: run, live wakeups, open asks, refs, PRs."""
     key, iid = issue.get("identifier"), issue.get("id")
     f = {"card": key, "id": iid, "status": issue.get("status"),
@@ -2680,7 +2720,7 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
         f["active_run"] = any((r.get("status") or "").lower() in ACTIVE_RUN_STATUSES
                               for r in (runs or []) if isinstance(r, dict))
     wakeups = card_wakeups(iid)
-    live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache)
+    live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache, dcache)
     f["live_wakeups"] = len(live)
     if not f["active_run"] and not live:
         n, qerr = read_open_questions(iid)
@@ -2900,7 +2940,7 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
 
 def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos, wip):
     """D2 + D3 + D4 in one pass, bounded by card_cap (oldest idle first)."""
-    tcache, chcache = {}, {}
+    tcache, chcache, dcache = {}, {}, {}
     scope = [i for i in issues if i.get("status") in V2_STATUSES]
     # M-704: parked cards sort last so they never use up the cap.
     scope.sort(key=lambda i: (card_stale(i, t), i.get("last_activity_at") or ""))
@@ -2914,7 +2954,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
         selected.sort(key=lambda i: i.get("last_activity_at") or "")
     else:
         selected = scope
-    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row) for i in selected]
+    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row, dcache) for i in selected]
     inv = build_invariant(facts, scope_total=len(scope))
     live_facts = [f for f in facts if not fact_stale(f)]  # M-704
     blocked = [classify_blocked(f) for f in live_facts if f["status"] == "blocked"]
