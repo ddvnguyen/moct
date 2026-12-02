@@ -794,21 +794,20 @@ refloat_deps() {
 }
 
 # The profile's manifest and lockfile must agree after the rewrite: a changed
-# spec makes pnpm resolve the dependency again (the importers: section keeps
-# the spec it was asked for, and pnpm compares it with package.json - the same
-# mechanism the manifest strip above relies on), so the floated names' lockfile
-# entries are dropped and the profile is installed once more against the
-# ranges. Unlike the manifest's file: tarballs, the floated packages need no
+# spec makes pnpm re-check the dependency. The already-resolved version stays
+# pinned because it still satisfies the new range, so the lockfile entries are
+# not dropped here (dropping them would re-resolve to the latest release).
+# Unlike the manifest's file: tarballs, the floated packages need no
 # node_modules removal: the spec change alone makes pnpm re-link them.
 log "re-floating every exact DSH-plugin specifier the market re-pinned"
 REFLOATED="$(refloat_deps)" || die "could not re-float the profile dependencies"
 if [ "$REFLOATED" != "[]" ] && [ -n "$REFLOATED" ]; then
-  if [ -f "$PROFILE_DIR/pnpm-lock.yaml" ]; then
-    log "dropping the lockfile entries of the re-floated packages"
-    strip_lock_entries "$PROFILE_DIR/pnpm-lock.yaml" "$REFLOATED" || die "could not strip the re-floated lockfile entries"
-  fi
+  # Keep the already-resolved versions: re-resolving the ranges here would
+  # silently upgrade every floated plugin (the lockfile already pins a
+  # version inside the new range). Only the spec in package.json changes.
   log "re-installing the profile against the ranges"
-  ( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ) || die "pnpm install failed in $PROFILE_DIR after the re-float"
+  ( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) \
+    || die "pnpm install failed in $PROFILE_DIR after the re-float"
 fi
 
 # A deploy that leaves an exact pin behind must fail loudly, naming the plugin:
