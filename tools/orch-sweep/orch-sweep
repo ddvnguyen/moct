@@ -181,6 +181,16 @@ LEADER_CARD = "M-269"  # epic the batched Leader queue is delivered on
 PLAN_GATE_MIN = 60     # planing_2 idle this long with no driver -> Leader queue
 COOLDOWN_WAKE_SLACK_MIN = 2  # M-693: fire just after the quota reset, not on it
 COOLDOWN_WAKE_MAX_MIN = 24 * 60  # M-693: longer cooldowns route the card instead of waiting
+# --- M-705: delegated wait contract, model_not_found guard, --gate ----------
+SWEEP_CONFIG_DEFAULT = "/mnt/workspace/bin/orch-sweep.json"
+DEFAULT_WAIT_TIMEOUT_MIN = 60
+ARCHITECT_ROLE_ID = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"
+CLAUDE_ARCHITECT_ID = "bd7b7aae-88e9-4260-a7b5-301993757e59"
+WAIT_ESCALATE_KEY = "wait_escalated"
+MODEL_ERROR_LEDGER_KEY = "model_error_escalated"
+WAIT_GH_RUN_RE = re.compile(r"^gh-run:([^:\s]+/[^:\s]+):(\d+)$")
+WAIT_HEALTH_RE = re.compile(r"^health:(https?://[^\s#]+)(?:#(\S+))?$")
+GATE_ALLOWED_ACTIONS = ("wake", "reassign", "escalate", "noop")
 WAKE_KIND_FLAGS = ("after", "at", "until-pr", "until-issue", "until-children-done",
                    "until-status", "every", "cron")
 CAUSE_INSTRUCTION = {
@@ -196,6 +206,8 @@ CAUSE_INSTRUCTION = {
     "plan": "{card}: approval path. If the plan is approved, move it to in_progress and start.",
     "cooldown": "{card}: its assignee's quota cooldown has ended. Resume the task now, then hand "
                 "off, advance it with evidence, or arm an expiring wakeup.",
+    "wait-met": "{card}: your delegated wait condition is now met. Continue the task now, then "
+                "hand off, advance with evidence, or set the next wait.",
 }
 
 
@@ -246,6 +258,12 @@ def until_iso(minutes=None, until=None):
 # ------------------------------------------------------- failure classifier
 RESET_RE = re.compile(r"weekly limit|session limit", re.I)
 RESET_TIME_RE = re.compile(r"resets?\s+(\d{1,2}(?::\d{2})?)\s*(am|pm)", re.I)
+MODEL_NOT_FOUND_RE = re.compile(
+    r"model[_\s-]*not[_\s-]*found|unknown\s+model|model\b.{0,40}\bdeprecated"
+    r"|deprecated\b.{0,40}\bmodel|model\b.{0,40}\b(?:not found|does not exist|retired|unavailable)"
+    r"|not_found_error.{0,80}model",
+    re.I,
+)
 
 
 def classify_failure(err):
@@ -293,6 +311,8 @@ def classify_failure(err):
         return "provider_rate_limit", "pi-beam-free", 30, until_iso(minutes=30)
 
     # NEVER-cooldown classes
+    if MODEL_NOT_FOUND_RE.search(e):
+        return "model_not_found", None, None, None
     if "429" in e:
         return "provider_rate_limit", None, None, None
     if re.search(r"\b401\b|Unauthorized|Incorrect API key", e):
@@ -1578,7 +1598,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
           role_pilot_route_fn=None, role_pilot_route_now=None,
           difficulty_apply=False, difficulty_cap=DIFFICULTY_WRITES_DEFAULT,
           difficulty_ledger=None, difficulty_script=None, difficulty_source=None,
-          jev_opts=None, jev_http_fn=None):
+          jev_opts=None, jev_http_fn=None,
+          sweep_config_path=None, wait_timeout_override=None,
+          wait_gh_fn=None, wait_http_fn=None, escalation_route_fn=None):
     global ACTIVITY
     t_start = now()
     # M-704: judge every card first and (under --apply) drop stale wakeups, so
@@ -1689,6 +1711,8 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             entry["action"], entry["reason"] = "stale-parked", "stale-parked-3d"
         elif entry["active_run"]:
             entry["action"], entry["reason"] = "run-live", "run-live"
+        elif fc == "model_not_found":
+            entry["action"], entry["reason"] = "model-error", "model_not_found"
         elif wpending and not live_w:
             entry["action"], entry["reason"] = "resumable", "dead-wakeup"
         elif open_pr and idle is not None and idle > PARTIAL_STOP_MIN and not strong_live:
@@ -1838,8 +1862,14 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
                 {"reason": "ledger_write_failed", "detail": save_error})
     v2 = None
     if v2_enabled:
+        scfg = load_sweep_config(sweep_config_path)
+        wtimeout = (wait_timeout_override if isinstance(wait_timeout_override, int) and wait_timeout_override > 0
+                    else scfg["default_wait_timeout_min"])
         v2 = sweep_v2(issues, t_start, names, all_prs, v2_apply, wake_limit, v2_cards,
-                      agent_row, fresh_todos, wip)
+                      agent_row, fresh_todos, wip,
+                      wait_timeout_min=wtimeout, wait_gh_fn=wait_gh_fn,
+                      wait_http_fn=wait_http_fn,
+                      escalation_route_fn=escalation_route_fn)
     # M-676: under --apply only, fill difficulty fields on untouched cards
     # before the role-pilot / routing step reads them. Fail open: a broken
     # tier-difficulty install only adds an error report, never routing or a
@@ -2616,14 +2646,240 @@ def classify_blocked(fact):
     return out
 
 
+# ------------------------------------------ M-705: wait contract & --gate
+def load_sweep_config(path=None):
+    """Read optional orch-sweep.json config next to orch-sweep; fall back to defaults."""
+    cfg = {
+        "default_wait_timeout_min": DEFAULT_WAIT_TIMEOUT_MIN,
+        "escalation_target": ARCHITECT_ROLE_ID,
+        "escalation_fallback": CLAUDE_ARCHITECT_ID,
+    }
+    p = path or os.environ.get("ORCH_SWEEP_CONFIG") or SWEEP_CONFIG_DEFAULT
+    try:
+        if p and os.path.exists(p):
+            with open(p, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                wt = raw.get("default_wait_timeout_min")
+                if isinstance(wt, int) and wt > 0:
+                    cfg["default_wait_timeout_min"] = wt
+                for k in ("escalation_target", "escalation_fallback"):
+                    if isinstance(raw.get(k), str) and raw[k].strip():
+                        cfg[k] = raw[k].strip()
+    except Exception:  # noqa: BLE001 - config read must never break a tick
+        pass
+    return cfg
+
+
+def _parse_int_pos(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(str(val).strip())
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_wait_escalated(val):
+    if not val:
+        return None
+    if isinstance(val, dict):
+        return val.get("sig")
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("{"):
+            try:
+                d = json.loads(s)
+                if isinstance(d, dict):
+                    return d.get("sig")
+            except json.JSONDecodeError:
+                pass
+        return s or None
+    return None
+
+
+def parse_wait_metadata(md, issue, default_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN):
+    """Parse M-705 card metadata `wait` (+ `wait_timeout_min`, `wait_since`, `wait_target`)."""
+    md = md if isinstance(md, dict) else {}
+    raw = md.get("wait")
+    if raw in (None, ""):
+        return None
+    spec, since, target, timeout_override = None, None, None, None
+    if isinstance(raw, dict):
+        spec = (raw.get("spec") or raw.get("condition") or raw.get("value") or "").strip()
+        since = raw.get("since")
+        target = raw.get("target")
+        timeout_override = _parse_int_pos(raw.get("timeout_min"))
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{"):
+            try:
+                d = json.loads(s)
+                if isinstance(d, dict):
+                    spec = (d.get("spec") or d.get("condition") or d.get("value") or "").strip()
+                    since = d.get("since")
+                    target = d.get("target")
+                    timeout_override = _parse_int_pos(d.get("timeout_min"))
+            except json.JSONDecodeError:
+                spec = s
+        else:
+            spec = s
+    if not spec:
+        return None
+    timeout_min = (_parse_int_pos(md.get("wait_timeout_min"))
+                   or timeout_override or default_timeout_min)
+    since = (since or md.get("wait_since")
+             or issue.get("updated_at") or issue.get("last_activity_at"))
+    target = target or md.get("wait_target") or issue.get("assignee_id")
+    sig = hashlib.sha256(f"{spec}|{since or ''}".encode("utf-8")).hexdigest()[:12]
+    return {
+        "spec": spec,
+        "since": since,
+        "target": target,
+        "timeout_min": timeout_min,
+        "sig": sig,
+        "escalated_sig": _parse_wait_escalated(md.get(WAIT_ESCALATE_KEY)),
+    }
+
+
+def check_wait_condition(wait_info, gh_fn=None, http_fn=None):
+    """Deterministically evaluate a delegated `wait` spec (gh-run, health, or free-text)."""
+    spec = (wait_info or {}).get("spec") or ""
+    m = WAIT_GH_RUN_RE.match(spec)
+    if m:
+        repo, run_id = m.group(1), m.group(2)
+        if gh_fn is not None:
+            data = gh_fn(repo, run_id)
+        else:
+            data = sh_json(["gh", "run", "view", run_id, "--repo", repo,
+                            "--json", "status,conclusion"], timeout=20)
+        if isinstance(data, dict) and "__error__" in data:
+            return {"met": False, "kind": "gh-run", "error": str(data["__error__"])[:160]}
+        status = (data.get("status") or "").lower() if isinstance(data, dict) else ""
+        concl = (data.get("conclusion") or "").lower() if isinstance(data, dict) else ""
+        if status == "completed":
+            return {"met": True, "kind": "gh-run", "detail": f"gh-run completed ({concl or 'done'})"}
+        return {"met": False, "kind": "gh-run", "detail": f"gh-run {status or 'pending'}"}
+    m = WAIT_HEALTH_RE.match(spec)
+    if m:
+        url, sha = m.group(1), m.group(2)
+        try:
+            if http_fn is not None:
+                code, body, hdrs = http_fn(url)
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": "orch-sweep/m705"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    code = getattr(resp, "status", 200)
+                    body = resp.read(65536).decode("utf-8", errors="replace")
+                    hdrs = dict(resp.headers.items())
+            if 200 <= int(code) < 300:
+                if not sha:
+                    return {"met": True, "kind": "health", "detail": f"health {code}"}
+                hay = (body or "") + "\n" + " ".join(str(v) for v in (hdrs or {}).values())
+                if sha in hay:
+                    return {"met": True, "kind": "health", "detail": f"health {code} matched {sha[:12]}"}
+                return {"met": False, "kind": "health", "detail": f"health {code} sha mismatch"}
+            return {"met": False, "kind": "health", "detail": f"health status {code}"}
+        except Exception as exc:  # noqa: BLE001
+            return {"met": False, "kind": "health", "error": str(exc)[:160]}
+    return {"met": False, "kind": "free-text", "detail": "timeout-only"}
+
+
+def evaluate_card_wait(fact, t, default_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN,
+                       gh_fn=None, http_fn=None):
+    """M-705: check metadata `wait` (met / waiting / overdue) or overdue condition wakeup."""
+    if fact_stale(fact) or fact.get("active_run") or fact.get("open_asks"):
+        return None
+    if fact.get("status") == "wait_for_decision":
+        return None
+    wi = fact.get("wait_info")
+    if wi:
+        res = check_wait_condition(wi, gh_fn=gh_fn, http_fn=http_fn)
+        since_ts = parse_ts(wi.get("since"))
+        elapsed = (round((t - since_ts).total_seconds() / 60.0, 1)
+                   if since_ts and since_ts.tzinfo else None)
+        timeout_min = wi.get("timeout_min") or default_timeout_min
+        if res.get("met"):
+            return {"state": "met", "source": "metadata-wait", "kind": res.get("kind"),
+                    "spec": wi["spec"], "detail": res.get("detail") or "condition met",
+                    "target": wi.get("target"), "sig": wi["sig"]}
+        if elapsed is not None and elapsed >= timeout_min:
+            return {"state": "overdue", "source": "metadata-wait", "kind": res.get("kind"),
+                    "spec": wi["spec"], "elapsed_min": elapsed, "timeout_min": timeout_min,
+                    "sig": wi["sig"],
+                    "already_escalated": wi.get("escalated_sig") == wi["sig"],
+                    "error": res.get("error")}
+        return {"state": "waiting", "source": "metadata-wait", "kind": res.get("kind"),
+                "spec": wi["spec"], "elapsed_min": elapsed, "timeout_min": timeout_min,
+                "sig": wi["sig"], "error": res.get("error")}
+
+    # Native --until-* condition wakeups unfired past wait_timeout_min are overdue too.
+    timeout_min = fact.get("wait_timeout_min") or default_timeout_min
+    esc_sig = fact.get("wait_escalated_sig")
+    for w in fact.get("live_condition_wakeups") or []:
+        if (w.get("fire_count") or 0) > 0:
+            continue
+        ct = parse_ts(w.get("created_at"))
+        if not ct or not ct.tzinfo:
+            continue
+        age_min = (t - ct).total_seconds() / 60.0
+        if age_min >= timeout_min:
+            wid = str(w.get("id") or "")
+            sig = f"cond:{wid}"
+            return {"state": "overdue", "source": "condition-wakeup", "wakeup_id": wid,
+                    "elapsed_min": round(age_min, 1), "timeout_min": timeout_min,
+                    "sig": sig, "already_escalated": esc_sig == sig}
+    return None
+
+
+def clear_wait_metadata(card_id):
+    rc, _, err = sh(["multica", "issue", "metadata", "delete", card_id, "--key", "wait"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
+def write_wait_escalated(card_id, sig, t):
+    payload = json.dumps({"sig": sig, "at": t.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                         separators=(",", ":"), ensure_ascii=False)
+    rc, _, err = sh(["multica", "issue", "metadata", "set", card_id, "--key", WAIT_ESCALATE_KEY,
+                     "--value", payload, "--type", "string"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
+def read_model_error_ledger():
+    d = sh_json(["multica", "issue", "metadata", "get", M86_ID, "--key", MODEL_ERROR_LEDGER_KEY])
+    if isinstance(d, dict) and "__error__" in d:
+        return {}
+    val = d.get("value") if isinstance(d, dict) else d
+    if val in (None, ""):
+        return {}
+    try:
+        obj = json.loads(val) if isinstance(val, str) else val
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def write_model_error_ledger(state):
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    if len(payload) >= 4096:
+        return False, "model_error_escalated exceeds 4KB"
+    rc, _, err = sh(["multica", "issue", "metadata", "set", M86_ID, "--key", MODEL_ERROR_LEDGER_KEY,
+                     "--value", payload, "--type", "string"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
 def invariant_satisfier(fact):
-    """run > wakeup > ask, in that order; None means the card is undriven."""
+    """run > wakeup > ask > wait, in that order; None means the card is undriven."""
     if fact.get("active_run"):
         return "run"
     if fact.get("live_wakeups"):
         return "wakeup"
     if fact.get("open_asks"):
         return "ask"
+    we = fact.get("wait_eval") or {}
+    if fact.get("wait_info") and we.get("state") in ("waiting", "overdue"):
+        return "wait"
     return None
 
 
@@ -2645,6 +2901,11 @@ def propose_driver(fact):
     """The one driver an undriven card gets, by status."""
     if "runs" in (fact.get("errors") or []):
         return {"action": "inspect", "why": "runs-unreadable"}
+    # M-705: never retry a retired/missing model on a 1-minute timer; escalate once.
+    if fact.get("last_failure_class") == "model_not_found":
+        return {"action": "escalate-model", "reason": "model_not_found",
+                "agent_id": fact.get("assignee_id"),
+                "model": fact.get("last_failure_model")}
     st = fact.get("status")
     if st == "blocked":
         return {"action": "blocked-kind"}
@@ -2706,13 +2967,15 @@ def build_invariant(facts, scope_total=None):
                           "errors": f.get("errors") or [],
                           "proposed": propose_driver(f)})
     violators.sort(key=lambda v: (v.get("status") or "", -(v.get("idle_min") or 0)))
-    by = {k: sum(1 for v in satisfied.values() if v == k) for k in ("run", "wakeup", "ask")}
+    by = {k: sum(1 for v in satisfied.values() if v == k) for k in ("run", "wakeup", "ask", "wait")}
     return {"checked": len(facts), "scope": scope_total if scope_total is not None else len(facts),
             "satisfied_by": by, "violators": violators}
 
 
-def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
-    """Per-card facts for D2/D3: run, live wakeups, open asks, refs, PRs."""
+def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
+                     wait_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN,
+                     wait_gh_fn=None, wait_http_fn=None, names=None):
+    """Per-card facts for D2/D3: run, live wakeups, open asks, waits, refs, PRs."""
     key, iid = issue.get("identifier"), issue.get("id")
     f = {"card": key, "id": iid, "status": issue.get("status"),
          "assignee_id": issue.get("assignee_id"),
@@ -2720,10 +2983,17 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
          "active_run": False, "live_wakeups": 0, "open_asks": 0, "errors": [],
          "prs": prs_for_card(key, all_prs), "refs": [], "ref_status": {},
          "open_pr": None, "children_progressible": False,
-         "owner_wait_kinds": [], "owner_wait_refs": []}
+         "owner_wait_kinds": [], "owner_wait_refs": [],
+         "last_failure_class": None, "last_failure_model": None,
+         "wait_info": None, "wait_eval": None,
+         "wait_timeout_min": None, "wait_escalated_sig": None,
+         "live_condition_wakeups": []}
     md = issue.get("metadata") if isinstance(issue.get("metadata"), dict) else {}
     f["block_kind"] = md.get("block_kind")
     f["block_on"] = md.get("block_on")
+    f["wait_timeout_min"] = _parse_int_pos(md.get("wait_timeout_min"))
+    f["wait_escalated_sig"] = _parse_wait_escalated(md.get(WAIT_ESCALATE_KEY))
+    f["wait_info"] = parse_wait_metadata(md, issue, default_timeout_min=wait_timeout_min)
     row = agent_row.get(issue.get("assignee_id"), {})
     f["account_state"] = row_state(row, t) if row else None
     f["account_until"] = row.get("cooldown_until") if row else None
@@ -2736,11 +3006,21 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
     if isinstance(runs, dict) and "__error__" in runs:
         f["errors"].append("runs")
     else:
+        runs_list = runs if isinstance(runs, list) else []
         f["active_run"] = any((r.get("status") or "").lower() in ACTIVE_RUN_STATUSES
-                              for r in (runs or []) if isinstance(r, dict))
+                              for r in runs_list if isinstance(r, dict))
+        newest = runs_list[0] if runs_list and isinstance(runs_list[0], dict) else None
+        if newest and (newest.get("status") or "").lower() == "failed":
+            fc, _, _, _ = classify_failure(newest.get("error"))
+            f["last_failure_class"] = fc
+            f["last_failure_model"] = (
+                newest.get("model_override")
+                or ((names or {}).get(issue.get("assignee_id")) or {}).get("model")
+            )
     wakeups = card_wakeups(iid)
     live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache)
     f["live_wakeups"] = len(live)
+    f["live_condition_wakeups"] = [w for w in live if w.get("condition")]
     if not f["active_run"] and not live:
         n, qerr = read_open_questions(iid)
         if qerr:
@@ -2766,6 +3046,10 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
     # M-704: the activity verdict; without an index, the M-686 age rule at `t`.
     f["stale"] = card_stale(issue, t) and (
         ACTIVITY is not None or not (f["active_run"] or f["open_asks"]))
+    # M-705: evaluate delegated `wait` metadata or overdue native condition wakeups.
+    f["wait_eval"] = evaluate_card_wait(
+        f, t, default_timeout_min=wait_timeout_min,
+        gh_fn=wait_gh_fn, http_fn=wait_http_fn)
     if f["status"] == "blocked":
         if key not in chcache:
             chcache[key] = children_statuses(key)
@@ -2776,11 +3060,12 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row):
     return f
 
 
-def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row, names):
+def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row, names,
+                     model_error_ledger=None):
     """Everything the Leader must judge, batched: asks, decisions, plans,
-    reassignments, verdicts, and one cut_next per idle engineer."""
+    reassignments, verdicts, overdue waits, model errors, and cut_next."""
     q = {"owner_asks": [], "decisions": [], "plans": [], "reassign": [],
-         "verdicts": [], "cut_next": []}
+         "verdicts": [], "cut_next": [], "overdue_waits": [], "model_errors": []}
     clusters = {}
     for b in blocked:
         if b["kind"] == "owner":
@@ -2793,6 +3078,8 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         q["owner_asks"].append({"cluster": cluster, "cards": sorted(cards),
                                 "ask": "one ask per cluster, never one per card"})
     by_card = {f["card"]: f for f in facts}
+    seen_model_err = set()
+    me_ledger = model_error_ledger if isinstance(model_error_ledger, dict) else {}
     for v in inv["violators"]:
         f = by_card.get(v["card"]) or {}
         if v["proposed"].get("action") == "ask" and v.get("status") == "wait_for_decision":
@@ -2803,6 +3090,18 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         if v["proposed"].get("action") == "reassign":
             q["reassign"].append({"card": v["card"], "reason": "cooling-no-reset",
                                   "from": v.get("assignee_id")})
+        # M-705: retired/missing model errors escalate once per (agent, model).
+        if v["proposed"].get("action") == "escalate-model":
+            aid = str(v["proposed"].get("agent_id") or "")
+            mdl = str(v["proposed"].get("model") or "unknown")
+            prev = me_ledger.get(aid) or {}
+            if prev.get("model") != mdl and (aid, mdl) not in seen_model_err:
+                seen_model_err.add((aid, mdl))
+                q["model_errors"].append({
+                    "card": v["card"], "agent_id": aid,
+                    "agent_name": (names.get(aid) or {}).get("name"),
+                    "model": mdl, "reason": "model_not_found",
+                })
         if v.get("status") == "planing_2" and (f.get("idle_min") or 0) > PLAN_GATE_MIN:
             # A run parked on the Owner's plan verdict is an open Owner wait, so
             # this card is not routable and must not appear in the Leader queue.
@@ -2819,6 +3118,16 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
                                   "pr": f"{p.get('repo')}#{p.get('n')}@{p.get('head')}",
                                   "updated_at": p.get("updated_at")})
             break
+    # M-705: overdue waits (metadata wait or unfired condition wakeup past timeout), once per wait.
+    for f in facts:
+        we = f.get("wait_eval") or {}
+        if we.get("state") == "overdue" and not we.get("already_escalated"):
+            q["overdue_waits"].append({
+                "card": f["card"], "id": f.get("id"),
+                "source": we.get("source"), "spec": we.get("spec") or we.get("wakeup_id"),
+                "elapsed_min": we.get("elapsed_min"), "timeout_min": we.get("timeout_min"),
+                "sig": we.get("sig"),
+            })
     if todo_count == 0 and idle_engineers:
         # One item, not one per engineer: the Leader cuts one card and routes it.
         q["cut_next"].append({"agents": list(idle_engineers),
@@ -2828,7 +3137,8 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
     return q
 
 
-QUEUE_KINDS = ("owner_asks", "decisions", "plans", "reassign", "verdicts", "cut_next")
+QUEUE_KINDS = ("owner_asks", "decisions", "plans", "reassign", "verdicts",
+               "cut_next", "overdue_waits", "model_errors")
 
 
 def leader_queue_identity(queue):
@@ -2852,6 +3162,10 @@ def leader_queue_identity(queue):
                 keys.append(str(item.get("pr") or ""))  # includes the PR head
             elif kind == "cut_next":
                 keys.append("idle")
+            elif kind == "overdue_waits":
+                keys.append(f"{item.get('card') or ''}:{item.get('sig') or ''}")
+            elif kind == "model_errors":
+                keys.append(f"{item.get('agent_id') or ''}:{item.get('model') or ''}")
             else:
                 keys.append(str(item.get("card") or ""))
         parts.append(kind + "[" + ";".join(sorted(keys)) + "]")
@@ -2881,7 +3195,24 @@ def write_leader_arm(card_id, state):
     return rc == 0, (err.strip()[:150] if rc != 0 else None)
 
 
-def ping_leader(queue, issues, t, apply, agent_row, names):
+def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None):
+    """M-705 D3: prefer Architect Role for overdue waits / model errors when its
+    tier route is ready; otherwise fall back to LEAD_POOL (Claude Architect)."""
+    if queue.get("overdue_waits") or queue.get("model_errors"):
+        try:
+            rfn = escalation_route_fn or role_route
+            route = rfn(ARCHITECT_ROLE_ID)
+            if isinstance(route, dict) and "__error__" not in route:
+                ready, _ = role_route_ready(route, t)
+                if ready:
+                    return ARCHITECT_ROLE_ID
+        except Exception:  # noqa: BLE001
+            pass
+    return next((a for a in LEAD_POOL if row_state(agent_row.get(a) or {}, t) != "cooling"), None)
+
+
+def ping_leader(queue, issues, t, apply, agent_row, names,
+                escalation_route_fn=None, model_error_ledger=None):
     """One batched Leader wake. Replaces the stuck-hash gate and the global
     4/day cap: arm when the queue is non-empty, no Leader wakeup is pending,
     and the last one was at least LEADER_PING_MIN ago. An unchanged queue is
@@ -2890,12 +3221,13 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
     if not queue.get("items"):
         ping["reason"] = "queue-empty"
         return ping
-    lead = next((a for a in LEAD_POOL if row_state(agent_row.get(a) or {}, t) != "cooling"), None)
+    lead = pick_escalation_agent(queue, t, agent_row, escalation_route_fn=escalation_route_fn)
     if not lead:
         ping["reason"] = "no-live-leader"
         return ping
     ping["agent"] = lead
-    ping["agent_name"] = (names.get(lead) or {}).get("name")
+    ping["agent_name"] = (names.get(lead) or {}).get("name") or (
+        "Architect Role" if lead == ARCHITECT_ROLE_ID else None)
     card_id = next((i.get("id") for i in issues if i.get("identifier") == LEADER_CARD), None)
     if not card_id:
         d = sh_json(["multica", "issue", "get", LEADER_CARD, "--output", "json"])
@@ -2954,11 +3286,25 @@ def ping_leader(queue, issues, t, apply, agent_row, names):
     ping["arm_state_written"] = ok
     if werr:
         ping["arm_state_write_error"] = werr
+    # M-705: mark escalated waits and model errors once-per-wait / once-per-(agent,model).
+    for ow in queue.get("overdue_waits") or []:
+        if ow.get("id") and ow.get("sig"):
+            write_wait_escalated(ow["id"], ow["sig"], t)
+    if queue.get("model_errors"):
+        me_state = dict(model_error_ledger or {})
+        for me in queue["model_errors"]:
+            aid = str(me.get("agent_id") or "")
+            if aid:
+                me_state[aid] = {"model": str(me.get("model") or "unknown"),
+                                 "at": t.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        write_model_error_ledger(me_state)
     return ping
 
 
-def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos, wip):
-    """D2 + D3 + D4 in one pass, bounded by card_cap (oldest idle first)."""
+def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos, wip,
+             wait_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN, wait_gh_fn=None,
+             wait_http_fn=None, escalation_route_fn=None):
+    """D2 + D3 + D4 + M-705 waits in one pass, bounded by card_cap (oldest idle first)."""
     tcache, chcache = {}, {}
     scope = [i for i in issues if i.get("status") in V2_STATUSES]
     # M-704: parked cards sort last so they never use up the cap.
@@ -2973,14 +3319,57 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
         selected.sort(key=lambda i: i.get("last_activity_at") or "")
     else:
         selected = scope
-    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row) for i in selected]
+    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row,
+                              wait_timeout_min=wait_timeout_min,
+                              wait_gh_fn=wait_gh_fn, wait_http_fn=wait_http_fn,
+                              names=names) for i in selected]
     inv = build_invariant(facts, scope_total=len(scope))
     live_facts = [f for f in facts if not fact_stale(f)]  # M-704
     blocked = [classify_blocked(f) for f in live_facts if f["status"] == "blocked"]
     blocked_by_card = {b["card"]: b for b in blocked}
 
+    # M-705: wake cards whose delegated `wait` condition is now met (respecting
+    # quota-cooling, stale refusal, and per-card wake budget) and clear `wait`.
+    wait_actions = []
+    met_wait_cards = set()
+    for f in live_facts:
+        we = f.get("wait_eval") or {}
+        if we.get("state") != "met":
+            continue
+        target_id = we.get("target") or f.get("assignee_id")
+        t_row = agent_row.get(target_id) or {}
+        t_state = row_state(t_row, t) if t_row else None
+        if t_state == "cooling":
+            cd_fact = {"account_reset_min": cooldown_reset_min(t_row, t)}
+            cd = cooldown_driver(cd_fact)
+            if cd.get("action") == "wake":
+                a = arm_wake(f["card"], f.get("id"), "cooldown", cd["flags"],
+                             apply, limit, t, agent_id=target_id)
+                wait_actions.append({"card": f["card"], "spec": we.get("spec"),
+                                     "detail": we.get("detail"), "wake": a,
+                                     "wait_cleared": False})
+                met_wait_cards.add(f["card"])
+            else:
+                wait_actions.append({"card": f["card"], "spec": we.get("spec"),
+                                     "detail": we.get("detail"),
+                                     "action": "reassign-cooling", "wait_cleared": False})
+                met_wait_cards.add(f["card"])
+            continue
+        a = arm_wake(f["card"], f.get("id"), "wait-met", ["--after", "1m"],
+                     apply, limit, t, agent_id=target_id)
+        cleared = False
+        if apply and a.get("armed") and f.get("id"):
+            cleared, _ = clear_wait_metadata(f["id"])
+        wait_actions.append({"card": f["card"], "spec": we.get("spec"),
+                             "detail": we.get("detail"), "wake": a,
+                             "wait_cleared": cleared})
+        met_wait_cards.add(f["card"])
+
     actions, escalations, covered = [], [], {}
     for v in inv["violators"]:
+        if v["card"] in met_wait_cards:
+            covered[v["card"]] = "wakeup:wait-met"
+            continue
         f = next((x for x in facts if x["card"] == v["card"]), {})
         drv = v["proposed"]
         if drv.get("action") == "blocked-kind":
@@ -3003,7 +3392,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
                                     "reason": "wakeup-create-failed",
                                     "error": a.get("error")})
                 covered[v["card"]] = "escalation:create-failed"
-        elif drv.get("action") in ("ask", "reassign", "inspect"):
+        elif drv.get("action") in ("ask", "reassign", "inspect", "escalate-model"):
             covered[v["card"]] = "leader-queue" if drv.get("action") != "inspect" else "inspect"
             if drv.get("action") == "inspect":
                 escalations.append({"card": v["card"], "reason": drv.get("why"),
@@ -3012,8 +3401,13 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     idle = [a for a in ENGINEERS_ORDER
             if wip.get(a, 0) == 0 and (names.get(a) or {}).get("status") != "archived"
             and row_state(agent_row.get(a) or {}, t) != "cooling"]
-    queue = leader_queue_for(live_facts, blocked, inv, idle, len(todos), agent_row, names)
-    ping = ping_leader(queue, issues, t, apply, agent_row, names)
+    has_model_err = any(v["proposed"].get("action") == "escalate-model" for v in inv["violators"])
+    me_ledger = read_model_error_ledger() if has_model_err else {}
+    queue = leader_queue_for(live_facts, blocked, inv, idle, len(todos), agent_row, names,
+                             model_error_ledger=me_ledger)
+    ping = ping_leader(queue, issues, t, apply, agent_row, names,
+                       escalation_route_fn=escalation_route_fn,
+                       model_error_ledger=me_ledger)
     kinds = {k: sum(1 for b in blocked if b["kind"] == k) for k in BLOCK_KINDS + ("unverified",)}
     # Coverage must be real. A refused budget, a failed create, an unreadable
     # card, or a Leader queue that never left the box leaves the card undriven;
@@ -3031,11 +3425,132 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
               "satisfied_by": inv["satisfied_by"], "violators": inv["violators"],
               "stale_parked": sorted(f["card"] for f in facts if fact_stale(f)),
               "violators_after": post_violators, "covered": covered,
-              "actions": actions, "escalations": escalations,
+              "actions": actions, "wait_actions": wait_actions,
+              "overdue_waits": queue.get("overdue_waits") or [],
+              "model_errors": queue.get("model_errors") or [],
+              "escalations": escalations,
               "blocked": blocked, "blocked_kinds": kinds,
               "idle_engineers": idle, "leader_queue": queue, "leader_ping": ping,
-              "wake_limit": limit, "applied": bool(apply)}
+              "wake_limit": limit, "wait_timeout_min": wait_timeout_min,
+              "applied": bool(apply)}
     return v2_out
+
+
+def build_gate_decision(result, baseline=None):
+    """M-705: deterministic read-only gate for the Orchestrator webhook + Jev
+    handover. Emits `{should_wake, reasons, actions: [{card, facts, allowed_actions}]}`
+    with strictly non-prose structured facts (no titles, bodies, or error text)."""
+    v2 = (result or {}).get("v2") or {}
+    reasons = []
+    actions = []
+    seen_cards = set()
+
+    def add_action(card, facts, allowed):
+        if not card or card in seen_cards:
+            return
+        seen_cards.add(card)
+        allowed_clean = [a for a in allowed if a in GATE_ALLOWED_ACTIONS]
+        if "noop" not in allowed_clean:
+            allowed_clean.append("noop")
+        actions.append({"card": card, "facts": facts, "allowed_actions": allowed_clean})
+
+    for wa in v2.get("wait_actions") or []:
+        c = wa.get("card")
+        reasons.append(f"wait_met:{c}")
+        allowed = ["reassign", "noop"] if wa.get("action") == "reassign-cooling" else ["wake", "noop"]
+        add_action(c, {"trigger": "wait_met", "cooling": wa.get("action") == "reassign-cooling"}, allowed)
+
+    for ow in v2.get("overdue_waits") or []:
+        c = ow.get("card")
+        reasons.append(f"overdue_wait:{c}")
+        add_action(c, {
+            "trigger": "overdue_wait",
+            "source": ow.get("source"),
+            "elapsed_min": ow.get("elapsed_min"),
+            "timeout_min": ow.get("timeout_min"),
+        }, ["escalate", "noop"])
+
+    for me in v2.get("model_errors") or []:
+        c = me.get("card")
+        reasons.append(f"model_error:{c}")
+        add_action(c, {
+            "trigger": "model_not_found",
+            "agent_id": me.get("agent_id"),
+            "model": me.get("model"),
+        }, ["escalate", "reassign", "noop"])
+
+    for v in v2.get("violators") or []:
+        c = v.get("card")
+        prop = v.get("proposed") or {}
+        act = prop.get("action")
+        if act == "wake":
+            reasons.append(f"v2_wake:{c}")
+            add_action(c, {
+                "trigger": "v2_violator",
+                "status": v.get("status"),
+                "cause": prop.get("cause"),
+                "idle_min": v.get("idle_min"),
+            }, ["wake", "noop"])
+        elif act == "reassign":
+            reasons.append(f"v2_reassign:{c}")
+            add_action(c, {
+                "trigger": "v2_reassign",
+                "status": v.get("status"),
+                "idle_min": v.get("idle_min"),
+            }, ["reassign", "escalate", "noop"])
+        elif act in ("ask", "inspect", "blocked-kind"):
+            reasons.append(f"v2_{act}:{c}")
+            add_action(c, {
+                "trigger": f"v2_{act}",
+                "status": v.get("status"),
+                "idle_min": v.get("idle_min"),
+            }, ["escalate", "noop"])
+
+    ping = v2.get("leader_ping") or {}
+    if ping.get("reason") in ("would-arm", "armed"):
+        reasons.append(f"leader_ping:{ping.get('items', 0)}")
+
+    for esc in v2.get("escalations") or []:
+        reasons.append(f"escalation:{esc.get('card')}:{esc.get('reason')}")
+
+    stale_rep = (result or {}).get("stale_wakeups") or {}
+    if stale_rep.get("would_disable"):
+        reasons.append(f"stale_wakeups:{len(stale_rep['would_disable'])}")
+
+    inc = (result or {}).get("incomplete_turns") or {}
+    if inc.get("actions"):
+        reasons.append(f"incomplete_turns:{len(inc['actions'])}")
+
+    if (result or {}).get("todo_reroutes"):
+        for r in result["todo_reroutes"]:
+            c = r.get("card")
+            reasons.append(f"todo_reroute:{c}")
+            add_action(c, {"trigger": "todo_reroute", "status": "todo"}, ["reassign", "noop"])
+
+    # Baseline delta check (only when a valid baseline dict was supplied).
+    if isinstance(baseline, dict) and isinstance(baseline.get("cards"), dict):
+        old_cards = baseline["cards"]
+        for b in (result or {}).get("board") or []:
+            if b.get("stale") or not b.get("card"):
+                continue
+            cur = f"{b.get('status') or ''}|{b.get('assignee_id') or ''}"
+            if old_cards.get(b["card"]) != cur:
+                reasons.append(f"baseline_delta:{b['card']}")
+
+    return {
+        "should_wake": bool(reasons),
+        "reasons": reasons,
+        "actions": actions,
+        "counts": {
+            "reasons": len(reasons),
+            "actions": len(actions),
+            "wait_met": len(v2.get("wait_actions") or []),
+            "overdue_waits": len(v2.get("overdue_waits") or []),
+            "model_errors": len(v2.get("model_errors") or []),
+            "v2_violators": len(v2.get("violators") or []),
+            "leader_queue_items": (v2.get("leader_queue") or {}).get("items", 0),
+        },
+    }
 
 
 # --------------------------------------------- M-328 free-questions (Owner)
@@ -3636,14 +4151,21 @@ def main():
     args = sys.argv[1:]
     apply_cooldown = "--apply-cooldown" in args
     stuck_list = "--stuck-list" in args
-    apply_incomplete_turns = "--apply-incomplete-turns" in args and not stuck_list
+    gate_mode = "--gate" in args
+    apply_incomplete_turns = "--apply-incomplete-turns" in args and not stuck_list and not gate_mode
     seed = "--seed" in args
     max_cards = 0
     if "--max-cards" in args:
         max_cards = int(args[args.index("--max-cards") + 1])
     # M-392 v2: `--apply` is the only write mode for the invariant/blocked/wake
-    # pass. `--stuck-list` keeps the M-268 slice and never runs or writes v2.
-    v2_apply = "--apply" in args and not stuck_list
+    # pass. `--stuck-list` and `--gate` are strictly read-only.
+    v2_apply = "--apply" in args and not stuck_list and not gate_mode
+    sweep_config_path = None
+    if "--config" in args:
+        sweep_config_path = args[args.index("--config") + 1]
+    wait_timeout_override = None
+    if "--wait-timeout-min" in args:
+        wait_timeout_override = max(1, int(args[args.index("--wait-timeout-min") + 1]))
     v2_cards = INVARIANT_CARDS_DEFAULT
     if "--max-invariant-cards" in args:
         v2_cards = max(1, int(args[args.index("--max-invariant-cards") + 1]))
@@ -3723,7 +4245,7 @@ def main():
     if seed or led_err:
         seed_ledger(seeded)
         ledger, led_err = read_ledger()
-    result = sweep(ledger, names, all_prs=prs, apply_cooldown=apply_cooldown,
+    result = sweep(ledger, names, all_prs=prs, apply_cooldown=(apply_cooldown and not gate_mode),
                    max_cards=max_cards, apply_incomplete_turns=apply_incomplete_turns,
                    v2_enabled=not stuck_list, v2_apply=v2_apply,
                    v2_cards=v2_cards, wake_limit=wake_limit,
@@ -3731,7 +4253,15 @@ def main():
                    role_pilot_cards=rp_cards,
                    difficulty_apply=v2_apply, difficulty_cap=diff_cap,
                    difficulty_ledger=diff_ledger, difficulty_script=diff_script,
-                   jev_opts=jev_opts)
+                   jev_opts=(None if gate_mode else jev_opts),
+                   sweep_config_path=sweep_config_path,
+                   wait_timeout_override=wait_timeout_override)
+    if gate_mode:
+        gate = build_gate_decision(result, baseline=read_baseline())
+        print(json.dumps({"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "tool": "orch-sweep", "mode": "gate",
+                          **gate}, indent=1, ensure_ascii=False))
+        return 0
     if stuck_list:
         print(json.dumps({"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                           "tool": "orch-sweep", "mode": "stuck-list",

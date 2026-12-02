@@ -445,6 +445,12 @@ never mixed in one bucket. Offline seeded coverage is in `orch-sweep.test.sh`
 key redaction, sanitized state, timeout, report, versioned report, neutral
 payload, request leak, state facts).
 
+## Delegated waits, retired-model guard, and `--gate` (M-705)
+
+- **Delegated `wait` metadata:** Agents waiting on external facts set card metadata `wait` (`gh-run:<owner/repo>:<run_id>`, `health:<url>#<sha>`, or free text) plus optional `wait_timeout_min` (default `60` from `orch-sweep.json`, overridable via `--config` / `--wait-timeout-min`). A live `wait` satisfies D2 (`satisfied_by.wait`). When met, `--apply` arms a `wait-met` wakeup for the assignee (respecting quota cooling and the 3-day rule) and deletes `wait`. When unmet past `wait_timeout_min` (also applied to unfired native `--until-*` condition wakeups), it enters `leader_queue.overdue_waits` and escalates **once per wait** (`wait_escalated` metadata) to `Architect Role` (`ce07ea4f`) when ready, falling back to `Claude Architect` (`bd7b7aae`). Owner waits (`open_asks`, `wait_for_decision`) and stale >=72 h cards are never escalated.
+- **`model_not_found` guard:** `classify_failure` classifies retired/missing model errors as `model_not_found`; `propose_driver` routes them to `leader_queue.model_errors` once per `(agent, model)` (`model_error_escalated` on M-86) instead of arming 1-minute retries.
+- **`--gate` (read-only) & Jev handover:** `orch-sweep --gate` runs read-only and prints `{should_wake, reasons[], actions[{card, facts, allowed_actions}], counts{}}` with strictly non-prose facts and `allowed_actions` drawn from `["wake", "reassign", "escalate", "noop"]`. A 10-minute host systemd timer runs `--gate` and triggers the `Orchestrating` webhook only when `should_wake` is true.
+
 ## Deploy
 
 This repo copy is the source of truth. The tick runs the deployed copy at
