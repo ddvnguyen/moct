@@ -237,6 +237,27 @@ strip_lock_entries() { # $1 = lockfile path; $2 = optional extra package names (
         out.push(line);
         continue;
       }
+      if (section === "importers") {
+        let impKey = null;
+        const impTrimmed = trimmed;
+        if (impTrimmed.startsWith("'"'"'")) {
+          const first = impTrimmed.indexOf("'"'"'");
+          const last = impTrimmed.lastIndexOf("'"'"'");
+          if (last > first && impTrimmed.slice(last + 1).trim() === ":") impKey = impTrimmed.slice(first + 1, last);
+        } else {
+          const colon = impTrimmed.indexOf(":");
+          if (colon > 0 && impTrimmed.slice(colon + 1).trim() === "") impKey = impTrimmed.slice(0, colon).trim();
+        }
+        if (impKey !== null && names.has(impKey)) {
+          const indent = line.length - line.trimStart().length;
+          dropIndent = indent;
+          removed++;
+          console.log("removed the stale lockfile entry " + impKey);
+          continue;
+        }
+        out.push(line);
+        continue;
+      }
       if (section !== "packages" && section !== "snapshots") {
         out.push(line);
         continue;
