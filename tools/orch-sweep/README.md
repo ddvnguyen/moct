@@ -51,7 +51,11 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
 wakeup, or an open ask. `in_review`, `done` and `cancelled` are Owner-held and
 out of scope. `--invariant` prints `{checked, scope, cap, satisfied_by,
 violators[], violators_after[], escalations[]}`; each violator carries the one
-driver it would use (`wake:<cause>`, `ask`, `reassign`, `inspect`). An open
+driver it would use (`wake:<cause>`, `ask`, `reassign`, `inspect`). A
+quota-cooling assignee never gets the 1-minute wake (M-693): with a known
+`cooldown_until` within 24 h the driver is one-shot `wake:cooldown` armed
+`--after <reset>m`, otherwise it is `reassign` to the next eligible agent and
+the card joins `leader_queue.reassign`. An open
 ask satisfies D2: legacy structured questions come from `question list`, and a
 native ask card is read from its still-parked run (`issue runs` shows a
 `blocked`, unfinished run with `question_answer` evidence and the card id).

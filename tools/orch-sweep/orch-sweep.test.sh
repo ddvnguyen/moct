@@ -522,6 +522,108 @@ else
   nfail=$((nfail+1)); echo "not ok - v2-invariant"
 fi
 
+# M-693: a quota-cooling assignee is never woken in a minute. Within 24 h the
+# driver is one-shot `wake:cooldown` at the known reset; with no reset or a
+# wait longer than a day the card is routed, and that route really reaches the
+# Leader queue.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-12-02T03:00:00Z")
+
+def fact(**kw):
+    base = {"card": "M-1", "id": "i1", "status": "in_progress", "assignee_id": "a",
+            "idle_min": 90, "active_run": False, "live_wakeups": 0, "open_asks": 0,
+            "errors": [], "prs": [], "refs": [], "ref_status": {}, "open_pr": None,
+            "children_progressible": False, "block_kind": None, "block_on": None,
+            "account_state": "ok", "account_until": None, "account_reset_min": None}
+    base.update(kw); return base
+
+def drv(**kw):
+    return s.build_invariant([fact(**kw)])["violators"][0]["proposed"]
+
+# 1. Reset arithmetic: whole minutes + slack; sub-minute and past waits floor
+#    to 1; a missing or unparseable timestamp is None (route, never guess).
+assert s.cooldown_reset_min({"cooldown_until": "2026-12-02T03:45:00Z"}, T) == 48
+assert s.cooldown_reset_min({"cooldown_until": "2026-12-02T03:00:10Z"}, T) == 3
+assert s.cooldown_reset_min({"cooldown_until": "2026-12-02T02:00:00Z"}, T) == 1
+assert s.cooldown_reset_min({}, T) is None
+assert s.cooldown_reset_min({"cooldown_until": "garbage"}, T) is None
+assert s.cooldown_reset_min(None, T) is None
+
+# 2. Cooling in_progress / todo / agent_review_deploy: wake at the reset, never
+#    the 1-minute start/resume/deploy wake, and never an expiring rule (an `at`
+#    wake takes no --expires-in).
+for st in ("in_progress", "todo", "agent_review_deploy"):
+    d = drv(status=st, account_state="cooling", account_reset_min=48)
+    assert d["action"] == "wake" and d["cause"] == "cooldown", (st, d)
+    assert d["flags"] == ["--after", "48m"], (st, d)
+    assert "--expires-in" not in d["flags"], (st, d)
+
+# 3. The two waits that run nothing on a timer are untouched: wait_for_decision
+#    is still an ask, planing_2 still waits on the approval flip.
+assert drv(status="wait_for_decision", account_state="cooling",
+           account_reset_min=48)["action"] == "ask"
+plan = drv(status="planing_2", account_state="cooling", account_reset_min=48)
+assert plan["flags"][:2] == ["--until-status", "in_progress"], plan
+
+# 4. No reset, or a wait longer than a day, routes the card instead of parking
+#    it on a dead account.
+for kw in ({"account_reset_min": None}, {"account_reset_min": s.COOLDOWN_WAKE_MAX_MIN + 1}):
+    d = drv(account_state="cooling", **kw)
+    assert d["action"] == "reassign" and d["to"] == "next-eligible", (kw, d)
+
+# 5. A healthy account keeps every existing driver byte-identical.
+d = drv(account_state="ok")
+assert d["cause"] == "resume" and d["flags"] == ["--after", "1m"], d
+assert drv(status="todo", account_state="ok")["cause"] == "start"
+assert drv(status="todo", account_state="cooldown-expired")["cause"] == "start"
+
+# 6. The route is delivered: the invariant's reassign lands in the Leader queue
+#    (today only blocked cards queue a reassign).
+f = fact(card="M-42", status="in_progress", account_state="cooling", account_reset_min=None)
+q = s.leader_queue_for([f], [], s.build_invariant([f]), [], 1, {}, {})
+assert [x["card"] for x in q["reassign"]] == ["M-42"], q["reassign"]
+
+# 7. End to end through collect_v2_facts + the dry pass: a cooling todo card is
+#    armed at the reset through the single arming path, and stays covered.
+issue = {"id": "i693", "identifier": "M-693", "status": "todo", "assignee_id": "eng",
+         "last_activity_at": "2026-12-02T02:00:00Z", "title": "t", "description": "",
+         "metadata": {}}
+agent_row = {"eng": {"account": "go-hy4", "state": "cooling", "tier": "go-hy4",
+                     "cooldown_until": "2026-12-02T03:45:00Z"}}
+s.card_runs = lambda cid: []
+s.card_wakeups = lambda cid: []
+s.read_open_questions = lambda cid: (0, None)
+s.children_statuses = lambda key: None
+s.target_status = lambda ref: None
+
+def fake_sh(args, timeout=90):
+    if args[0:4] == ["multica", "question", "list"]:
+        return 0, json.dumps({"questions": []}), ""
+    if args[0:3] == ["multica", "issue", "get"]:
+        return 0, json.dumps({"id": "epic"}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "get"]:
+        return 1, "", "key not found"
+    raise AssertionError("unexpected call " + repr(args))
+s.sh = fake_sh
+out = s.sweep_v2([issue], T, {}, [], apply=False, limit=6, card_cap=40,
+                 agent_row=agent_row, todos=[], wip={})
+f = s.collect_v2_facts(issue, T, [], {}, {}, agent_row)
+assert f["account_state"] == "cooling" and f["account_reset_min"] == 48, f
+assert [a["cause"] for a in out["actions"]] == ["cooldown"], out["actions"]
+cmd = out["actions"][0].get("command") or ""
+assert "--after 48m" in cmd and "--after 1m" not in cmd, cmd
+assert out["violators_after"] == [], out["violators_after"]
+print("PASS M-693 cooldown driver: reset-time wake, route fallback, waits untouched, healthy unchanged")
+EOF
+  npass=$((npass+1)); echo "ok - m693-cooldown-driver"
+else
+  nfail=$((nfail+1)); echo "not ok - m693-cooldown-driver"
+fi
+
 # M-392 D3: blocked kinds - metadata wins, deterministic fallback otherwise,
 # unverified fails closed, and Owner cards batch by cluster.
 if python3 - <<'EOF'; then
