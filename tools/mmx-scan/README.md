@@ -87,15 +87,19 @@ problem file.
 - `mmx-scan gate --sim DIR --metrics DIR --attempt A-<r>-<n> [--start DAY] [--end DAY] [--write]`
   — the composite gate as a calculation. Each of the three components
   (`owner_corrections_per_card`, `tokens_per_card`, `days_in_review`) is a
-  z-score against the 14 days before adoption, weighted equally. Kept only if
-  the after window has ≥ 10 cards (cap: 14 days), the composite improves beyond
-  its bootstrap noise band, and no component regresses beyond its own band;
-  `rejected` the moment a component is worse beyond its band; otherwise
-  `inconclusive` (revert the edit from the snapshot, record the verdict, do
-  not re-propose without new evidence). Overlapping edits: per-agent composite
-  gains are reported alongside. `--write` stores the verdict file (immutable,
-  once). `Claude Architect adopts when the gate passes; the Owner gets a
-  native `ask` only when an edit changes the meaning of Owner directive text.
+  z-score against the 14 days before adoption, weighted equally. `pending` when
+  the windows cannot judge the edit yet (fewer than 10 after-cards, a before
+  window under 14 days, an after window under 14 days): not a verdict, never
+  written by `--write`, the edit stays live and is judged again on a later
+  round. `rejected` the moment a component is worse beyond its own band (final
+  at any round). `kept` only at ≥ 14 after-days and ≥ 10 cards, when the
+  composite improves beyond its bootstrap noise band and no component regresses
+  beyond its own band; otherwise `inconclusive` (revert the edit from the
+  snapshot, record the verdict, do not re-propose without new evidence).
+  Overlapping edits: per-agent composite gains are reported alongside. `--write`
+  stores a final verdict file (immutable, once); a `pending` result writes
+  nothing and exits 0. `Claude Architect adopts when the gate passes; the Owner
+  gets a native `ask` only when an edit changes the meaning of Owner directive text.
 - `mmx-scan rounds next [--runs N | --last-round-date DAY --round-no K] [--reset]`
   — round 1 after 10 runs, rounds 2 and 3 one day later, round 4+ every 3 days;
   a model/executor change resets the sequence.
@@ -112,7 +116,7 @@ memory (M-605), P3 cards reach `in_review` on the artifact alone (rule
 
 Superseded by the SIM record and `gate` above (M-571 plan rev 16): edits are
 `sim/attempts/A-<round>-<n>.json`, verdicts `A-<round>-<n>.verdict.json`
-(`kept|rejected|inconclusive`). The M-608 `harness-edit` card convention is
+(`kept|rejected|inconclusive`; `pending` is never written). The M-608 `harness-edit` card convention is
 retired. `chart` counts `kept` as adopted and `rejected`/`inconclusive` as
 reverted, by verdict week (`--sim`, default `<metrics>/../../sim`).
 `compare` stays for ad-hoc single-metric or canary analysis; it is not the gate.
