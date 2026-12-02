@@ -1288,22 +1288,30 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             gs.append(None if z is None else -z)
         per_agent_gain[agent] = statistics.fmean(gs) \
             if all(g is not None and math.isfinite(g) for g in gs) else None
-    reasons = []
-    if len(after_days) > max_days:
-        reasons.append(f"after window {len(after_days)} days exceeds the {max_days}-day cap")
+    # `pending` is not a verdict: the windows cannot judge the edit yet, so `--write`
+    # refuses to store it and the edit stays live for a later round (M-692, SIM P-10).
+    short = []
     if after_cards < min_cards:
-        reasons.append(f"after window has {after_cards} cards (< {min_cards})")
+        short.append(f"after window has {after_cards} cards (< {min_cards})")
     for comp in components:
         if comp_rows[comp]["before_days"] < 14:
-            reasons.append(f"{comp}: before window has {comp_rows[comp]['before_days']} days (< 14)")
+            short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} days (< 14)")
     early_regress = [c for c in components
                      if comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
                      and comp_rows[c]["gain"] < -comp_rows[c]["band"]]
-    if reasons or composite is None or comp_band is None:
-        verdict = "inconclusive"
+    reasons = []
+    if short:
+        verdict = "pending"
+        reasons.extend(short)
     elif early_regress:
         verdict = "rejected"
         reasons.append("regressed beyond its band: " + ", ".join(early_regress))
+    elif len(after_days) < max_days:
+        verdict = "pending"
+        reasons.append(f"after window has {len(after_days)} days (< {max_days})")
+    elif composite is None or comp_band is None:
+        verdict = "pending"
+        reasons.append("composite cannot be scored: a component has no usable before window")
     elif composite > comp_band:
         verdict = "kept"
     else:
@@ -1324,7 +1332,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
 
 def gate(a):
     """Score one live attempt: `gate --sim DIR --metrics DIR --attempt A-<r>-<n> [--end DAY]`.
-    Prints the judgement; `--write` also stores the verdict file (immutable, once)."""
+    Prints the judgement; `--write` also stores the verdict file (immutable, once).
+    A `pending` verdict means the windows cannot judge the edit yet: nothing is written."""
     root = sim_root(a)
     adir = os.path.join(root, "attempts")
     tpath = os.path.join(adir, f"{a.attempt}.json")
@@ -1341,7 +1350,10 @@ def gate(a):
     judged = gate_judge(rows, start, a.end)
     out = {"attempt": a.attempt, "component": t.get("component"), "round": t.get("round"),
            "adopted": (t.get("adopted_at", "")[:10]), "start": start, "end": a.end, **judged}
-    if a.write:
+    if a.write and judged["verdict"] == "pending":
+        print(f"mmx-scan gate: verdict pending ({'; '.join(judged['reasons'])}); "
+              "verdict file not written", file=sys.stderr)
+    elif a.write:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         _sim_write_new(vpath, {"schema": SIM_SCHEMA, "attempt_id": a.attempt,
                                "problem_id": t.get("problem_id"),

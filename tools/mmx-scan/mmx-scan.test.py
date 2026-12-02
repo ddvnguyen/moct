@@ -179,45 +179,109 @@ def grow(day, agent, cards, corrected, tok, done, din):
     return r
 
 
-def gate_rows(after_tok):
+def gate_rows(after_tok, after_days=14):
     r2 = random.Random(3)
     out = []
     for d in days(14, "2026-11-01"):
         out += [grow(d, "C", 3, r2.choice([1, 2]), 30000 + r2.randint(0, 4000), 2, 4.0 + r2.random() * 3),
                 grow(d, "K", 3, r2.choice([1, 2]), 30000 + r2.randint(0, 4000), 2, 4.0 + r2.random() * 3)]
-    for d in days(4, "2026-11-15"):
+    for d in days(after_days, "2026-11-15"):
         out += [grow(d, "C", 3, 0, after_tok, 3, 6.0), grow(d, "K", 3, 0, after_tok, 3, 6.0)]
     return out
 
 
 # Clear win on all three components -> kept, with per-agent gains reported.
-j = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-18")
+j = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28")
 ok = j["verdict"] == "kept" and all(v is not None for v in j["per_agent_gain"].values())
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: clear win kept",
       round(j["composite_gain"], 2), round(j["composite_band"], 2), j["verdict"])
 
 # Composite improves but tokens regress beyond their band -> rejected (non-compensatory).
-j = mod.gate_judge(gate_rows(90000), "2026-11-15", "2026-11-18")
+j = mod.gate_judge(gate_rows(90000), "2026-11-15", "2026-11-28")
 ok = j["verdict"] == "rejected" and any("tokens_per_card" in r for r in j["reasons"])
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: one component regresses -> rejected",
       j["verdict"], j["reasons"] if not ok else "")
 
-# Inside the noise at the cap -> inconclusive (edit reverted, verdict recorded).
-j = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-18", min_cards=1000)
-ok = j["verdict"] == "inconclusive"
+# P-10: a regression is still final on a short after window (>= 10 cards, 14-day before).
+j = mod.gate_judge(gate_rows(90000, 4), "2026-11-15", "2026-11-18")
+ok = j["verdict"] == "rejected" and j["after_days"] == 4
 fail += not ok
-print(("ok  " if ok else "FAIL"), "gate: too few cards -> inconclusive", j["verdict"])
-
-# Too few cards in a noisy window -> inconclusive, never kept.
-thin = [grow(d, "C", 1, r2, 30000, 0, 0.0) for d, r2 in zip(days(14, "2026-11-01"), [0, 1] * 7)]
-thin += [grow(d, "C", 1, 0, 30000, 0, 0.0) for d in days(4, "2026-11-15")]
-j = mod.gate_judge(thin, "2026-11-15", "2026-11-18")
-ok = j["verdict"] == "inconclusive"
-fail += not ok
-print(("ok  " if ok else "FAIL"), "gate: noise stays inconclusive", j["verdict"],
+print(("ok  " if ok else "FAIL"), "gate: rejected stays final at 4 after-days", j["verdict"],
       j["reasons"] if not ok else "")
+
+# P-10: too few cards is not a verdict -> pending, never kept/rejected/inconclusive.
+j = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", min_cards=1000)
+ok = j["verdict"] == "pending" and any("cards" in r for r in j["reasons"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: too few cards -> pending", j["verdict"],
+      j["reasons"] if not ok else "")
+
+# P-10: an after window under 14 days is not a verdict -> pending.
+j = mod.gate_judge(gate_rows(22000, 4), "2026-11-15", "2026-11-18")
+ok = j["verdict"] == "pending" and any("after window has 4 days" in r for r in j["reasons"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: after window under 14 days -> pending", j["verdict"],
+      j["reasons"] if not ok else "")
+
+# P-10: a before window under 14 days is not a verdict -> pending.
+j = mod.gate_judge(gate_rows(22000), "2026-11-10", "2026-11-23")
+ok = j["verdict"] == "pending" and any("before window has 9 days" in r for r in j["reasons"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: before window under 14 days -> pending", j["verdict"],
+      j["reasons"] if not ok else "")
+
+
+# Identical before/after pattern -> inside the noise at the cap -> inconclusive.
+def noise_rows():
+    pat = [30000, 34000, 31000, 33000, 29500, 30500, 32500, 31500]
+    out = []
+    for start in ("2026-11-01", "2026-11-15"):
+        for i, d in enumerate(days(14, start)):
+            out += [grow(d, "C", 3, i % 2, pat[i % 8], 2, 4.0 + (i % 3)),
+                    grow(d, "K", 3, i % 2, pat[(i + 3) % 8], 2, 4.0 + ((i + 1) % 3))]
+    return out
+
+
+j = mod.gate_judge(noise_rows(), "2026-11-15", "2026-11-28")
+ok = j["verdict"] == "inconclusive" and j["after_days"] == 14
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: noise at the cap stays inconclusive", j["verdict"],
+      j["reasons"] if not ok else "")
+
+# P-10: `--write` on insufficient data prints pending and stores nothing.
+import io
+from contextlib import redirect_stderr, redirect_stdout
+
+with tempfile.TemporaryDirectory(dir=HERE) as d:
+    simd = os.path.join(d, "sim")
+    os.makedirs(os.path.join(simd, "attempts"))
+    with open(os.path.join(simd, "attempts", "A-1-1.json"), "w") as fh:
+        json.dump({"adopted_at": "2026-11-15T00:00:00Z", "component": "mmx"}, fh)
+    md = os.path.join(d, "metrics")
+    os.makedirs(md)
+    by_day = {}
+    for r in gate_rows(22000, 4):
+        by_day.setdefault(r["date"], []).append(r)
+    for day, rs in by_day.items():
+        with open(os.path.join(md, f"{day}.jsonl"), "w") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rs))
+    class _G:
+        pass
+
+    a = _G()
+    a.sim, a.metrics, a.attempt, a.write = simd, md, "A-1-1", True
+    a.start, a.end, a.decided_by = None, "2026-11-18", "test"
+    buf, errbuf = io.StringIO(), io.StringIO()
+    with redirect_stdout(buf), redirect_stderr(errbuf):
+        mod.gate(a)
+    wrote = os.path.exists(os.path.join(simd, "attempts", "A-1-1.verdict.json"))
+    ok = (not wrote and json.loads(buf.getvalue())["verdict"] == "pending"
+          and "not written" in errbuf.getvalue())
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "gate: --write on pending stores nothing", wrote,
+          errbuf.getvalue().strip())
 
 # Scheduler: 10 runs unlock round 1; then +1 day, +1 day, then every 3 days.
 class _A:
