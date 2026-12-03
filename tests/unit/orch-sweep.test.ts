@@ -17,6 +17,6 @@ describe("orch-sweep", () => {
       encoding: "utf8",
       timeout: 120_000,
     });
-    expect(out).toContain("# passed=114 failed=0");
+    expect(out).toContain("# passed=115 failed=0");
   }, 30_000);
 });
