@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..118"
+echo "1..120"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -2628,6 +2628,86 @@ EOF
   npass=$((npass+1)); echo "ok - m705-gate-schema-and-idle"
 else
   nfail=$((nfail+1)); echo "not ok - m705-gate-schema-and-idle"
+fi
+
+# --- M-705: --gate false-positive guards (baseline prefix, budget-exhausted, archived LEAD_POOL) ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+from datetime import datetime, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+T = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+ready_route = lambda role_id: {
+    "flag_on": True,
+    "tiers": [{"enabled": True, "manual_only": False, "cooldown_until": None,
+               "members": [{"runtime_status": "online", "runtime_last_seen_at": iso(T), "free_slots": 1}]}]
+}
+unready_route = lambda role_id: {"flag_on": False, "tiers": []}
+
+# 1) Compact M-86 orch_baseline prefix format matches live board without false baseline_delta
+idle_compact = {
+    "v2": {
+        "wait_actions": [], "overdue_waits": [], "model_errors": [],
+        "violators": [
+            {"card": "M-699", "status": "agent_review_deploy", "idle_min": 8.0,
+             "proposed": {"action": "wake", "cause": "deploy"}},
+        ],
+        "actions": [
+            {"card": "M-699", "refused": "budget-exhausted", "escalate": False},
+        ],
+        "leader_ping": {"reason": "unchanged-queue"},
+        "escalations": [
+            {"card": "M-699", "cause": "deploy", "reason": "budget-exhausted", "escalate": False},
+        ],
+        "leader_queue": {"items": 1},
+    },
+    "stale_wakeups": {"would_disable": []},
+    "incomplete_turns": {"actions": []},
+    "todo_reroutes": [],
+    "board": [
+        {"card": "M-705", "status": "in_progress", "assignee_id": "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9", "stale": False},
+        {"card": "M-668", "status": "in_review", "assignee_id": "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe", "stale": False},
+    ],
+}
+g0 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "in_progress|ce07|wakeup|PR81-ci-fail",
+    "M-668": "in_review",
+}})
+assert g0["should_wake"] is False and g0["reasons"] == [] and g0["actions"] == [], g0
+
+# First budget-exhausted escalation today (escalate=True) DOES wake once, without v2_wake
+idle_compact["v2"]["escalations"][0]["escalate"] = True
+g1 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "in_progress|ce07|wakeup|PR81-ci-fail",
+    "M-668": "in_review",
+}})
+assert g1["should_wake"] is True and g1["reasons"] == ["escalation:M-699:budget-exhausted"], g1
+
+# Real status or assignee change triggers baseline_delta
+idle_compact["v2"]["escalations"][0]["escalate"] = False
+g2 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "blocked|ce07",
+    "M-668": "in_review",
+}})
+assert g2["should_wake"] is True and g2["reasons"] == ["baseline_delta:M-705"], g2
+
+# 2) Archived LEAD_POOL falls through to active Architect Role, then Lead (INCOMPLETE_LEADER_ID)
+active_roster = {
+    s.ARCHITECT_ROLE_ID: {"name": "Architect Role", "status": "idle"},
+    s.INCOMPLETE_LEADER_ID: {"name": "Lead", "status": "idle"},
+}
+q_owner = {"owner_asks": [{"cluster": "c1", "cards": ["M-694"]}],
+           "overdue_waits": [], "model_errors": [], "items": 1}
+assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=ready_route, names=active_roster) == s.ARCHITECT_ROLE_ID
+assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=unready_route, names=active_roster) == s.INCOMPLETE_LEADER_ID
+print("PASS M-705 --gate guards: baseline prefix, budget-exhausted dedupe, active leader fallback")
+EOF
+  npass=$((npass+1)); echo "ok - m705-gate-false-positive-guards"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-gate-false-positive-guards"
 fi
 
 echo "# passed=$npass failed=$nfail"

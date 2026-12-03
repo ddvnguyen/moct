@@ -3195,20 +3195,48 @@ def write_leader_arm(card_id, state):
     return rc == 0, (err.strip()[:150] if rc != 0 else None)
 
 
-def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None):
+def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None, names=None):
     """M-705 D3: prefer Architect Role for overdue waits / model errors when its
-    tier route is ready; otherwise fall back to LEAD_POOL (Claude Architect)."""
-    if queue.get("overdue_waits") or queue.get("model_errors"):
+    tier route is ready; otherwise fall back to an active non-cooling leader
+    (LEAD_POOL, then Architect Role, then Lead / INCOMPLETE_LEADER_ID)."""
+    has_live_roster = bool(
+        names and any(k in names for k in (*LEAD_POOL, ARCHITECT_ROLE_ID, INCOMPLETE_LEADER_ID))
+    )
+
+    def _is_active(aid):
+        if not has_live_roster:
+            return True
+        return aid in names and (names.get(aid) or {}).get("status") != "archived"
+
+    def _arch_ready():
+        if not _is_active(ARCHITECT_ROLE_ID):
+            return False
         try:
             rfn = escalation_route_fn or role_route
             route = rfn(ARCHITECT_ROLE_ID)
             if isinstance(route, dict) and "__error__" not in route:
                 ready, _ = role_route_ready(route, t)
-                if ready:
-                    return ARCHITECT_ROLE_ID
+                return bool(ready)
         except Exception:  # noqa: BLE001
             pass
-    return next((a for a in LEAD_POOL if row_state(agent_row.get(a) or {}, t) != "cooling"), None)
+        return False
+
+    if (queue.get("overdue_waits") or queue.get("model_errors")) and _arch_ready():
+        return ARCHITECT_ROLE_ID
+    live_lead = next(
+        (a for a in LEAD_POOL
+         if _is_active(a) and row_state(agent_row.get(a) or {}, t) != "cooling"),
+        None,
+    )
+    if live_lead:
+        return live_lead
+    if has_live_roster:
+        if _arch_ready():
+            return ARCHITECT_ROLE_ID
+        if (_is_active(INCOMPLETE_LEADER_ID)
+                and row_state(agent_row.get(INCOMPLETE_LEADER_ID) or {}, t) != "cooling"):
+            return INCOMPLETE_LEADER_ID
+    return None
 
 
 def ping_leader(queue, issues, t, apply, agent_row, names,
@@ -3221,13 +3249,15 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
     if not queue.get("items"):
         ping["reason"] = "queue-empty"
         return ping
-    lead = pick_escalation_agent(queue, t, agent_row, escalation_route_fn=escalation_route_fn)
+    lead = pick_escalation_agent(queue, t, agent_row,
+                                 escalation_route_fn=escalation_route_fn, names=names)
     if not lead:
         ping["reason"] = "no-live-leader"
         return ping
     ping["agent"] = lead
     ping["agent_name"] = (names.get(lead) or {}).get("name") or (
-        "Architect Role" if lead == ARCHITECT_ROLE_ID else None)
+        "Architect Role" if lead == ARCHITECT_ROLE_ID else
+        ("Lead" if lead == INCOMPLETE_LEADER_ID else None))
     card_id = next((i.get("id") for i in issues if i.get("identifier") == LEADER_CARD), None)
     if not card_id:
         d = sh_json(["multica", "issue", "get", LEADER_CARD, "--output", "json"])
@@ -3382,6 +3412,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
             if a.get("refused"):
                 escalations.append({"card": v["card"], "cause": a.get("cause"),
                                     "reason": a["refused"],
+                                    "escalate": bool(a.get("escalate")),
                                     "logged": bool(a.get("escalation_logged")),
                                     "budget_before": a.get("budget_before")})
                 covered[v["card"]] = "escalation:" + a["refused"]
@@ -3436,6 +3467,21 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     return v2_out
 
 
+def _baseline_card_matches(old_val, status, assignee_id):
+    """Compare compact M-86 orch_baseline card strings (e.g. 'in_progress|ce07|wakeup')
+    against live board `(status, assignee_id)` by status + assignee prefix."""
+    if old_val in (None, ""):
+        return False
+    parts = str(old_val).split("|")
+    old_status = parts[0].strip()
+    old_aid = parts[1].strip() if len(parts) > 1 else ""
+    if old_status != (status or ""):
+        return False
+    if old_aid and not (assignee_id or "").startswith(old_aid):
+        return False
+    return True
+
+
 def build_gate_decision(result, baseline=None):
     """M-705: deterministic read-only gate for the Orchestrator webhook + Jev
     handover. Emits `{should_wake, reasons, actions: [{card, facts, allowed_actions}]}`
@@ -3444,6 +3490,10 @@ def build_gate_decision(result, baseline=None):
     reasons = []
     actions = []
     seen_cards = set()
+    refused_wake_cards = {
+        a.get("card") for a in (v2.get("actions") or [])
+        if isinstance(a, dict) and a.get("refused")
+    }
 
     def add_action(card, facts, allowed):
         if not card or card in seen_cards:
@@ -3484,6 +3534,8 @@ def build_gate_decision(result, baseline=None):
         prop = v.get("proposed") or {}
         act = prop.get("action")
         if act == "wake":
+            if c in refused_wake_cards:
+                continue
             reasons.append(f"v2_wake:{c}")
             add_action(c, {
                 "trigger": "v2_violator",
@@ -3511,6 +3563,8 @@ def build_gate_decision(result, baseline=None):
         reasons.append(f"leader_ping:{ping.get('items', 0)}")
 
     for esc in v2.get("escalations") or []:
+        if esc.get("reason") == "budget-exhausted" and esc.get("escalate") is False:
+            continue
         reasons.append(f"escalation:{esc.get('card')}:{esc.get('reason')}")
 
     stale_rep = (result or {}).get("stale_wakeups") or {}
@@ -3533,8 +3587,7 @@ def build_gate_decision(result, baseline=None):
         for b in (result or {}).get("board") or []:
             if b.get("stale") or not b.get("card"):
                 continue
-            cur = f"{b.get('status') or ''}|{b.get('assignee_id') or ''}"
-            if old_cards.get(b["card"]) != cur:
+            if not _baseline_card_matches(old_cards.get(b["card"]), b.get("status"), b.get("assignee_id")):
                 reasons.append(f"baseline_delta:{b['card']}")
 
     return {
