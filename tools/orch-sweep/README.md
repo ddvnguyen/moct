@@ -354,7 +354,12 @@ pass, rotating the issue cursor when the board is larger. It considers only
 completed runs newer than the saved sweep boundary. A run is a no-delta
 candidate only while its issue remains in a working status and assigned to the
 run's agent, and only when its run window has no status/assignee activity,
-agent-authored comment, or created wakeup. Failed/cancelled runs and terminal
+agent-authored comment, or created wakeup. M-720: a run that checked in
+(`multica issue checkin` or `wakeup checkin`, a `wakeup_checkin` activity naming
+the run) also ends cleanly if the card has an unexpired wakeup that passes the
+board's liveness rules at sweep time, or a wakeup fired after the run ended and
+started a run. A live wakeup without a check-in, or a check-in without such a
+wait, still counts as incomplete. Failed/cancelled runs and terminal
 issue states are ignored. Unreadable or ambiguous history yields a `skipped`
 entry and does not advance the boundary.
 
@@ -364,8 +369,8 @@ Orchestrator applies `requeue_same_agent` by posting the action's reminder
 once, then calling `multica issue rerun-task <run-id>` on occurrence 1. The
 CLI's `rerun-task --help` has no reminder/instruction flag, so the comment is
 a separate action. Occurrence 2 posts one reminder and calls
-`multica issue assign <issue-id> --to-id bd7b7aae-88e9-4260-a7b5-301993757e59`.
-It takes no further action at occurrence 3. If Claude Architect is already the
+`multica issue assign <issue-id> --to-id 2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe`
+(Lead). It takes no further action at occurrence 3. If Lead is already the
 agent, the action is `leader_noop`; do not assign it to itself. Use
 `--apply-incomplete-turns` only on a tick that consumes the emitted actions.
 A changed run resets the `(issue, agent)` count. The normal sweep remains

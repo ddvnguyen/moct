@@ -92,7 +92,7 @@ STUCK_PROBLEM_REASONS = frozenset({"dead-wakeup", "partial-stop", "wakeup-stale"
 INCOMPLETE_TURNS_KEY = "incomplete_turns"
 INCOMPLETE_TURNS_MAX_ISSUES = 40
 INCOMPLETE_WORKING_STATUSES = {"in_progress", "planing_2"}
-INCOMPLETE_LEADER_ID = "bd7b7aae-88e9-4260-a7b5-301993757e59"
+INCOMPLETE_LEADER_ID = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"  # Lead (M-720)
 # in_progress child states an agent (or reviewer) can still move forward.
 # Anything else open (in_review waits on the Owner, wait_for_decision on the
 # Owner/Architect, blocked on a fix) never auto-fires children_done.
@@ -2006,11 +2006,52 @@ def run_has_incomplete_turn_delta(run, activities, comments, wakeups):
     return False
 
 
+def run_checked_in(run, activities):
+    """M-720: whether this run ended with `multica issue checkin` (or the
+    wakeup variant). Both leave a `wakeup_checkin` activity naming the run."""
+    return any(event.get("action") == "wakeup_checkin" and
+               (event.get("details") or {}).get("task_id") == run.get("id")
+               for event in activities)
+
+
+def wakeup_fired_after_run(run, activities):
+    """M-720: a wakeup on the card fired after this run ended and started
+    another run, so the wait the run relied on has already done its job."""
+    completed = parse_ts(run.get("completed_at"))
+    for event in activities:
+        if event.get("action") not in ("wakeup_triggered", "wakeup_timed_out"):
+            continue
+        started_run = (event.get("details") or {}).get("task_id")
+        fired = parse_ts(event.get("created_at"))
+        if started_run and started_run != run.get("id") and completed and \
+                fired and fired >= completed:
+            return True
+    return False
+
+
+def card_has_live_wait(issue, wakeups, t, tcache, chcache):
+    """M-720: an unexpired wakeup that passes the board's liveness rules."""
+    unexpired = []
+    for w in wakeups:
+        if w.get("expires_at"):
+            expires = parse_ts(w.get("expires_at"))
+            if expires is None or expires.tzinfo is None or expires <= t:
+                continue
+        unexpired.append(w)
+    idle = idle_minutes(issue.get("last_activity_at") or issue.get("updated_at"))
+    live, _ = wakeup_liveness(unexpired, issue.get("identifier") or issue.get("id"),
+                              idle, t, tcache, chcache)
+    return bool(live)
+
+
 def classify_incomplete_turns(issues, histories, activities, comments, wakeups,
-                              state, t=None, max_issues=INCOMPLETE_TURNS_MAX_ISSUES):
+                              state, t=None, max_issues=INCOMPLETE_TURNS_MAX_ISSUES,
+                              live_waits=None):
     """Pure D6 classifier. Inputs are snapshots keyed by issue id; unreadable
-    snapshots are represented by an error string and fail closed. The returned
-    state is safe to persist only after the caller has handled every action."""
+    snapshots are represented by an error string and fail closed. `live_waits`
+    maps issue id to whether the card has a live wakeup now (M-720); missing
+    means no. The returned state is safe to persist only after the caller has
+    handled every action."""
     t = t or now()
     state = json.loads(json.dumps(state or incomplete_turns_default_state()))
     previous_sweep = parse_ts(state.get("last_sweep_at"))
@@ -2069,7 +2110,13 @@ def classify_incomplete_turns(issues, histories, activities, comments, wakeups,
                 skipped.append({"issue": issue.get("identifier"), "reason": "run_agent_missing"})
                 continue
             key = f"{issue.get('identifier') or iid}:{aid}"
-            if run_has_incomplete_turn_delta(run, issue_events, issue_comments, issue_wakeups):
+            # M-720: a check-in ends the turn only if something still drives
+            # the card: a live wait now, or one that already started a run.
+            quiet_wait = run_checked_in(run, issue_events) and (
+                bool((live_waits or {}).get(iid)) or
+                wakeup_fired_after_run(run, issue_events))
+            if quiet_wait or run_has_incomplete_turn_delta(
+                    run, issue_events, issue_comments, issue_wakeups):
                 counts.pop(key, None)
                 processed_now.append(rid)
                 continue
@@ -2147,6 +2194,7 @@ def collect_incomplete_turns(issues, max_issues=INCOMPLETE_TURNS_MAX_ISSUES, iss
         working = working[split:] + working[:split]
     selected = working[:max(0, max_issues)]
     histories, activities, comments, wakeups = {}, {}, {}, {}
+    live_waits, tcache, chcache = {}, {}, {}
     for issue in selected:
         iid = issue.get("id")
         runs = sh_json(["multica", "issue", "runs", iid, "--output", "json"])
@@ -2184,7 +2232,8 @@ def collect_incomplete_turns(issues, max_issues=INCOMPLETE_TURNS_MAX_ISSUES, iss
             continue
         since = min(starts).isoformat().replace("+00:00", "Z")
         acts = sh_json(["multica", "issue", "timeline", iid, "--action",
-                        "status_changed,assignee_changed", "--activity-only",
+                        "status_changed,assignee_changed,wakeup_checkin,"
+                        "wakeup_triggered,wakeup_timed_out", "--activity-only",
                         "--since", since, "--output", "json"])
         comms = sh_json(["multica", "issue", "comment", "list", iid,
                          "--since", since, "--output", "json"])
@@ -2195,8 +2244,11 @@ def collect_incomplete_turns(issues, max_issues=INCOMPLETE_TURNS_MAX_ISSUES, iss
         if any(not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
                for rows in (activities[iid], comments[iid], wakeups[iid])):
             activities[iid] = {"__error__": "malformed history"}
+        elif any(run_checked_in(r, activities[iid]) for r in new_runs):
+            live_waits[iid] = card_has_live_wait(issue, wakeups[iid], t, tcache, chcache)
     return classify_incomplete_turns(issues, histories, activities, comments,
-                                     wakeups, state, t=t, max_issues=max_issues)
+                                     wakeups, state, t=t, max_issues=max_issues,
+                                     live_waits=live_waits)
 
 
 def baseline_resume():

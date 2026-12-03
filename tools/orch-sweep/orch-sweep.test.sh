@@ -303,6 +303,83 @@ else
   nfail=$((nfail+1)); echo "not ok - incomplete-turn-collector"
 fi
 
+# M-720: a check-in ends the turn only while a wait still drives the card.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+assert s.INCOMPLETE_LEADER_ID == "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"
+agent = "agent-1"
+issue = {"id": "issue-1", "identifier": "M-1", "status": "in_progress",
+         "assignee_id": agent, "last_activity_at": "2026-11-17T00:02:00Z"}
+run = {"id": "run-1", "agent_id": agent, "status": "completed",
+       "started_at": "2026-11-17T00:01:00Z", "completed_at": "2026-11-17T00:02:00Z"}
+def checkin(task="run-1"):
+    return {"action": "wakeup_checkin", "created_at": "2026-11-17T00:01:50Z",
+            "details": {"note": "checked", "task_id": task}}
+def fired(at, action="wakeup_triggered", task="run-9"):
+    return {"action": action, "created_at": at,
+            "details": {"task_id": task} if task else {}}
+def wait(**kw):
+    return dict({"id": "w-1", "enabled": True, "disabled_at": None, "kind": "event",
+                 "created_at": "2026-11-17T00:00:10Z",
+                 "expires_at": "2026-11-18T00:00:00Z"}, **kw)
+requested = []
+def sweep(acts, wakes, target="in_progress"):
+    def cli(args, timeout=90):
+        if args[0:3] == ["multica", "issue", "runs"]:
+            return [run]
+        if args[0:3] == ["multica", "issue", "timeline"]:
+            requested.append(args[args.index("--action") + 1].split(","))
+            return acts
+        if args[0:4] == ["multica", "issue", "comment", "list"]:
+            return []
+        if args[0:4] == ["multica", "issue", "wakeup", "list"]:
+            return wakes
+        if args[0:3] == ["multica", "issue", "get"]:
+            return {"status": target}
+        raise AssertionError("unexpected CLI call: " + repr(args))
+    s.sh_json = cli
+    s.load_incomplete_turns_state = lambda: ({"last_sweep_at": "2026-11-17T00:00:00Z",
+        "processed_run_ids": [], "counts": {"M-1:agent-1": 1}}, None)
+    s.now = lambda: s.parse_ts("2026-11-17T00:03:00Z")
+    return s.collect_incomplete_turns([issue])
+quiet = sweep([checkin()], [wait()])
+assert quiet["actions"] == [] and quiet["state"]["counts"] == {}, quiet
+assert sweep([checkin()], [wait(expires_at=None)])["actions"] == []
+assert {"status_changed", "assignee_changed", "wakeup_checkin", "wakeup_triggered",
+        "wakeup_timed_out"} <= set(requested[0]), requested
+dead_target = wait(condition={"type": "other_issue", "identifier": "M-2", "state": "done"})
+assert sweep([checkin()], [dead_target])["actions"] == []
+for name, acts, wakes, target in (
+        ("no wait", [checkin()], [], "in_progress"),
+        ("expired", [checkin()], [wait(expires_at="2026-11-17T00:02:30Z")], "in_progress"),
+        ("bad expiry", [checkin()], [wait(expires_at="unknown")], "in_progress"),
+        ("disabled", [checkin()], [wait(enabled=False)], "in_progress"),
+        ("errored", [checkin()], [wait(last_error="boom")], "in_progress"),
+        ("dead target", [checkin()], [dead_target], "cancelled"),
+        ("no check-in", [], [wait()], "in_progress"),
+        ("other run's check-in", [checkin("run-0")], [wait()], "in_progress"),
+        ("fired during run", [checkin(), fired("2026-11-17T00:01:30Z")], [], "in_progress"),
+        ("fired without a run", [checkin(), fired("2026-11-17T00:02:30Z", task=None)], [], "in_progress"),
+        ("fired, no check-in", [fired("2026-11-17T00:02:30Z")], [], "in_progress")):
+    got = sweep(acts, wakes, target)["actions"]
+    assert len(got) == 1 and got[0]["action"] == "assign_leader" \
+        and got[0]["target_agent_id"] == s.INCOMPLETE_LEADER_ID, (name, got)
+for action in ("wakeup_triggered", "wakeup_timed_out"):
+    assert sweep([checkin(), fired("2026-11-17T00:02:30Z", action)], [])["actions"] == [], action
+pure = s.classify_incomplete_turns([issue], {"issue-1": [run]}, {"issue-1": [checkin()]},
+    {"issue-1": []}, {"issue-1": []}, s.incomplete_turns_default_state(),
+    t=s.parse_ts("2026-11-17T00:03:00Z"))
+assert pure["actions"][0]["action"] == "requeue_same_agent"
+print("PASS M-720: check-in plus live or fired wait ends the turn; dead, missing or unrelated does not")
+EOF
+  npass=$((npass+1)); echo "ok - incomplete-turn-checkin-wait"
+else
+  nfail=$((nfail+1)); echo "not ok - incomplete-turn-checkin-wait"
+fi
+
 # M-650: `multica issue metadata get ... --output json` returns a raw JSON
 # string (the ledger state itself), not the old `{"value": ...}` wrapper.
 # Seed both shapes through the fake `multica` (s.sh) so the CLI boundary is
