@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..114"
+echo "1..120"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -2321,6 +2321,393 @@ EOF
   npass=$((npass+1)); echo "ok - m704-stale-wakes"
 else
   nfail=$((nfail+1)); echo "not ok - m704-stale-wakes"
+fi
+
+# --- M-705: delegated wait contract (gh-run, health, free-text, D2 wait) ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+from datetime import datetime, timedelta, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+T = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
+s.now = lambda: T
+iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+writes = []
+def fake_sh(args, timeout=90):
+    if args[:3] == ["multica", "issue", "runs"]:
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "list"]:
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "create"]:
+        writes.append(("wake", args[4], args))
+        return 0, json.dumps({"id": "w-new"}), ""
+    if args[:4] == ["multica", "issue", "metadata", "delete"]:
+        writes.append(("meta_del", args[4], args[args.index("--key") + 1]))
+        return 0, "{}", ""
+    if args[:4] == ["multica", "issue", "metadata", "set"]:
+        writes.append(("meta_set", args[4], args[args.index("--key") + 1], args[args.index("--value") + 1]))
+        return 0, "{}", ""
+    if args[:4] == ["multica", "issue", "metadata", "get"]:
+        return 1, "", "not found"
+    if args[:3] == ["multica", "question", "list"]:
+        return 0, "[]", ""
+    return 0, "{}", ""
+
+s.sh = fake_sh
+s.ACTIVITY = None
+
+def gh_fn(repo, run_id):
+    if run_id == "101":
+        return {"status": "completed", "conclusion": "success"}
+    return {"status": "in_progress", "conclusion": None}
+
+def http_fn(url):
+    if "good" in url:
+        return 200, '{"sha":"abc1234"}', {}
+    return 200, '{"sha":"old0000"}', {}
+
+issues = [
+    {"id": "i1", "identifier": "M-1", "status": "in_progress", "assignee_id": "a1",
+     "last_activity_at": iso(T - timedelta(minutes=20)),
+     "metadata": {"wait": "gh-run:ddvnguyen/moct:101", "wait_since": iso(T - timedelta(minutes=15))}},
+    {"id": "i2", "identifier": "M-2", "status": "in_progress", "assignee_id": "a2",
+     "last_activity_at": iso(T - timedelta(minutes=20)),
+     "metadata": {"wait": "health:https://good.test/health#abc1234", "wait_since": iso(T - timedelta(minutes=10))}},
+    {"id": "i3", "identifier": "M-3", "status": "in_progress", "assignee_id": "a3",
+     "last_activity_at": iso(T - timedelta(minutes=20)),
+     "metadata": {"wait": "health:https://stale.test/health#abc1234", "wait_since": iso(T - timedelta(minutes=25))}},
+    {"id": "i4", "identifier": "M-4", "status": "in_progress", "assignee_id": "a4",
+     "last_activity_at": iso(T - timedelta(minutes=20)),
+     "metadata": {"wait": "waiting on external vendor window", "wait_since": iso(T - timedelta(minutes=30))}},
+]
+v2 = s.sweep_v2(issues, T, {"a1": {"name": "Eng1"}}, [], True, 6, 60, {}, [], {},
+                wait_timeout_min=60, wait_gh_fn=gh_fn, wait_http_fn=http_fn)
+
+# Met waits: M-1 and M-2 armed wakeups and cleared `wait` metadata.
+wa = {x["card"]: x for x in v2["wait_actions"]}
+assert set(wa.keys()) == {"M-1", "M-2"}, wa
+assert wa["M-1"]["wait_cleared"] and wa["M-2"]["wait_cleared"], wa
+assert ("meta_del", "i1", "wait") in writes and ("meta_del", "i2", "wait") in writes, writes
+# Waiting cards (M-3 sha mismatch, M-4 free-text under 60m) satisfy D2 via "wait" and are NOT violators.
+assert v2["satisfied_by"]["wait"] == 2, v2["satisfied_by"]
+assert not ({v["card"] for v in v2["violators"]} & {"M-3", "M-4"}), v2["violators"]
+assert v2["overdue_waits"] == [], v2["overdue_waits"]
+print("PASS M-705 wait gh-run/health/free-text + D2 wait satisfaction")
+EOF
+  npass=$((npass+1)); echo "ok - m705-wait-gh-run-and-health"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-wait-gh-run-and-health"
+fi
+
+# --- M-705: overdue waits, per-card timeout, Architect Role target, once-per-wait, exemptions ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json, os
+from datetime import datetime, timedelta, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+T = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
+s.now = lambda: T
+iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+# Config file test
+cfg_path = "./.test-m705-cfg.json"
+with open(cfg_path, "w") as fh:
+    json.dump({"default_wait_timeout_min": 45}, fh)
+try:
+    cfg = s.load_sweep_config(cfg_path)
+    assert cfg["default_wait_timeout_min"] == 45, cfg
+finally:
+    os.remove(cfg_path)
+
+meta_store = {}
+leader_wakes = []
+def fake_sh(args, timeout=90):
+    if args[:3] == ["multica", "issue", "runs"]:
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "list"]:
+        cid = args[4]
+        if cid == "i-cond":
+            return 0, json.dumps([{
+                "id": "w-cond-1", "kind": "event", "enabled": True, "disabled_at": None,
+                "fire_count": 0, "created_at": iso(T - timedelta(minutes=75)),
+                "condition": {"type": "pr", "event": "checks"},
+            }]), ""
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "create"]:
+        leader_wakes.append((args[4], args))
+        return 0, json.dumps({"id": "w-esc"}), ""
+    if args[:4] == ["multica", "issue", "metadata", "set"]:
+        cid, k, v = args[4], args[args.index("--key") + 1], args[args.index("--value") + 1]
+        meta_store[(cid, k)] = v
+        return 0, "{}", ""
+    if args[:4] == ["multica", "issue", "metadata", "get"]:
+        cid, k = args[4], args[args.index("--key") + 1]
+        if (cid, k) in meta_store:
+            return 0, json.dumps({"value": meta_store[(cid, k)]}), ""
+        return 1, "", "not found"
+    if args[:3] == ["multica", "question", "list"]:
+        return 0, "[]", ""
+    return 0, "{}", ""
+
+s.sh = fake_sh
+s.ACTIVITY = None
+
+ready_route = lambda rid: {
+    "flag_on": True,
+    "tiers": [{"enabled": True, "manual_only": False, "cooldown_until": None,
+               "members": [{"runtime_status": "online", "runtime_last_seen_at": iso(T), "free_slots": 1}]}]
+}
+unready_route = lambda rid: {"flag_on": False, "tiers": []}
+
+issues = [
+    {"id": "i-m269", "identifier": "M-269", "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
+     "last_activity_at": iso(T - timedelta(minutes=5)), "metadata": {}},
+    # Overdue via custom wait_timeout_min=15 (elapsed 25m)
+    {"id": "i-over", "identifier": "M-10", "status": "in_progress", "assignee_id": "a1",
+     "last_activity_at": iso(T - timedelta(minutes=25)),
+     "metadata": {"wait": "waiting on external build", "wait_since": iso(T - timedelta(minutes=25)), "wait_timeout_min": "15"}},
+    # Overdue native condition wakeup (75m > 60m)
+    {"id": "i-cond", "identifier": "M-11", "status": "in_progress", "assignee_id": "a2",
+     "last_activity_at": iso(T - timedelta(minutes=75)), "metadata": {}},
+    # Exempt: wait_for_decision (Owner wait)
+    {"id": "i-wfd", "identifier": "M-12", "status": "wait_for_decision", "assignee_id": "a3",
+     "last_activity_at": iso(T - timedelta(minutes=90)),
+     "metadata": {"wait": "owner approval", "wait_since": iso(T - timedelta(minutes=90))}},
+    # Exempt: stale >= 72h
+    {"id": "i-stale", "identifier": "M-13", "status": "in_progress", "assignee_id": "a4",
+     "last_activity_at": iso(T - timedelta(hours=80)),
+     "metadata": {"wait": "ancient wait", "wait_since": iso(T - timedelta(hours=80))}},
+]
+
+v2 = s.sweep_v2(issues, T, {}, [], True, 6, 60, {}, [], {},
+                wait_timeout_min=60, escalation_route_fn=ready_route)
+ow_cards = {x["card"] for x in v2["overdue_waits"]}
+assert ow_cards == {"M-10", "M-11"}, v2["overdue_waits"]
+assert v2["leader_ping"]["arm"] is True, v2["leader_ping"]
+assert v2["leader_ping"]["agent"] == s.ARCHITECT_ROLE_ID, v2["leader_ping"]
+assert ("i-over", "wait_escalated") in meta_store and ("i-cond", "wait_escalated") in meta_store, meta_store
+
+# Second pass with wait_escalated persisted on the cards: must NOT re-escalate the same waits!
+issues[1]["metadata"]["wait_escalated"] = meta_store[("i-over", "wait_escalated")]
+issues[2]["metadata"]["wait_escalated"] = meta_store[("i-cond", "wait_escalated")]
+v2_second = s.sweep_v2(issues, T, {}, [], False, 6, 60, {}, [], {},
+                       wait_timeout_min=60, escalation_route_fn=ready_route)
+assert v2_second["overdue_waits"] == [], v2_second["overdue_waits"]
+
+# Fallback to Claude Architect when Architect Role route is not ready
+q_fb = {"owner_asks": [], "decisions": [], "plans": [], "reassign": [], "verdicts": [],
+        "cut_next": [], "overdue_waits": [{"card": "M-10", "sig": "abc"}], "model_errors": [], "items": 1}
+assert s.pick_escalation_agent(q_fb, T, {}, escalation_route_fn=unready_route) == s.CLAUDE_ARCHITECT_ID
+print("PASS M-705 overdue waits: timeout override, Architect Role + fallback, once-per-wait, exemptions")
+EOF
+  npass=$((npass+1)); echo "ok - m705-wait-overdue-escalation"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-wait-overdue-escalation"
+fi
+
+# --- M-705: model_not_found guard (classify, no 1m retry, single escalation) ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+from datetime import datetime, timedelta, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+T = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
+s.now = lambda: T
+iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+for msg in ("model_not_found: opencode-go/beam-free", "The model beam-free is deprecated", "Unknown model foo/bar"):
+    fc, acct, mins, until = s.classify_failure(msg)
+    assert fc == "model_not_found" and acct is None and mins is None and until is None, (msg, fc)
+
+meta_store = {}
+wakes_armed = []
+def fake_sh(args, timeout=90):
+    if args[:3] == ["multica", "issue", "runs"]:
+        cid = args[3]
+        if cid == "i-merr":
+            return 0, json.dumps([{"id": "r1", "status": "failed",
+                                   "error": "model_not_found: opencode-go/beam-free",
+                                   "model_override": "opencode-go/beam-free",
+                                   "created_at": iso(T - timedelta(minutes=5))}]), ""
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "list"]:
+        return 0, "[]", ""
+    if args[:4] == ["multica", "issue", "wakeup", "create"]:
+        wakes_armed.append((args[4], args))
+        return 0, json.dumps({"id": "w1"}), ""
+    if args[:4] == ["multica", "issue", "metadata", "set"]:
+        cid, k, v = args[4], args[args.index("--key") + 1], args[args.index("--value") + 1]
+        meta_store[(cid, k)] = v
+        return 0, "{}", ""
+    if args[:4] == ["multica", "issue", "metadata", "get"]:
+        cid, k = args[4], args[args.index("--key") + 1]
+        if (cid, k) in meta_store:
+            return 0, json.dumps({"value": meta_store[(cid, k)]}), ""
+        return 1, "", "not found"
+    if args[:3] == ["multica", "question", "list"]:
+        return 0, "[]", ""
+    return 0, "{}", ""
+
+s.sh = fake_sh
+s.ACTIVITY = None
+issues = [
+    {"id": "i-m269", "identifier": "M-269", "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
+     "last_activity_at": iso(T - timedelta(minutes=5)), "metadata": {}},
+    {"id": "i-merr", "identifier": "M-50", "status": "in_progress", "assignee_id": "a-bad",
+     "last_activity_at": iso(T - timedelta(minutes=70)), "metadata": {}},
+]
+v2 = s.sweep_v2(issues, T, {"a-bad": {"name": "BadAgent", "model": "opencode-go/beam-free"}},
+                [], True, 6, 60, {}, [], {}, escalation_route_fn=lambda r: {"flag_on": False, "tiers": []})
+# Must NOT arm a retry wakeup on i-merr; only the Leader escalation on M-269.
+assert not [w for w in wakes_armed if w[0] == "i-merr"], wakes_armed
+assert len(v2["model_errors"]) == 1 and v2["model_errors"][0]["model"] == "opencode-go/beam-free", v2["model_errors"]
+assert (s.M86_ID, s.MODEL_ERROR_LEDGER_KEY) in meta_store, meta_store
+
+# Second pass: same (agent, model) already recorded -> no duplicate model_error escalation!
+v2_again = s.sweep_v2(issues, T, {"a-bad": {"name": "BadAgent", "model": "opencode-go/beam-free"}},
+                      [], False, 6, 60, {}, [], {}, escalation_route_fn=lambda r: {"flag_on": False, "tiers": []})
+assert v2_again["model_errors"] == [], v2_again["model_errors"]
+print("PASS M-705 model_not_found: classified, no 1m retry, single escalation per (agent, model)")
+EOF
+  npass=$((npass+1)); echo "ok - m705-model-not-found"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-model-not-found"
+fi
+
+# --- M-705: --gate idle vs actionable + Jev non-prose schema ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+idle_res = {
+    "v2": {"wait_actions": [], "overdue_waits": [], "model_errors": [],
+           "violators": [], "leader_ping": {"reason": "queue-empty"}, "escalations": [],
+           "leader_queue": {"items": 0}},
+    "stale_wakeups": {"would_disable": []},
+    "incomplete_turns": {"actions": []},
+    "todo_reroutes": [],
+    "board": [{"card": "M-1", "status": "in_progress", "assignee_id": "a1", "stale": False}],
+}
+g_idle = s.build_gate_decision(idle_res, baseline={"cards": {"M-1": "in_progress|a1"}})
+assert g_idle["should_wake"] is False and g_idle["reasons"] == [] and g_idle["actions"] == [], g_idle
+
+busy_res = {
+    "v2": {
+        "wait_actions": [{"card": "M-1", "spec": "gh-run:o/r:1"}],
+        "overdue_waits": [{"card": "M-2", "source": "metadata-wait", "elapsed_min": 75.0, "timeout_min": 60}],
+        "model_errors": [{"card": "M-3", "agent_id": "a3", "model": "beam-free"}],
+        "violators": [{"card": "M-4", "status": "in_progress", "idle_min": 90.0,
+                       "proposed": {"action": "wake", "cause": "resume"}}],
+        "leader_ping": {"reason": "would-arm", "items": 2},
+        "escalations": [],
+        "leader_queue": {"items": 2},
+    },
+    "stale_wakeups": {"would_disable": []},
+    "incomplete_turns": {"actions": []},
+    "todo_reroutes": [],
+    "board": [],
+}
+g_busy = s.build_gate_decision(busy_res, baseline={})
+assert g_busy["should_wake"] is True and len(g_busy["actions"]) == 4, g_busy
+forbidden = {"title", "description", "error", "comment", "body", "failure_reason"}
+for act in g_busy["actions"]:
+    assert set(act.keys()) == {"card", "facts", "allowed_actions"}, act
+    assert set(act["allowed_actions"]) <= set(s.GATE_ALLOWED_ACTIONS), act
+    assert not (set(act["facts"].keys()) & forbidden), act
+print("PASS M-705 --gate: idle skips, actionable wakes, Jev closed schema without prose")
+EOF
+  npass=$((npass+1)); echo "ok - m705-gate-schema-and-idle"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-gate-schema-and-idle"
+fi
+
+# --- M-705: --gate false-positive guards (baseline prefix, budget-exhausted, archived LEAD_POOL) ---
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+from datetime import datetime, timezone
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+T = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+ready_route = lambda role_id: {
+    "flag_on": True,
+    "tiers": [{"enabled": True, "manual_only": False, "cooldown_until": None,
+               "members": [{"runtime_status": "online", "runtime_last_seen_at": iso(T), "free_slots": 1}]}]
+}
+unready_route = lambda role_id: {"flag_on": False, "tiers": []}
+
+# 1) Compact M-86 orch_baseline prefix format matches live board without false baseline_delta
+idle_compact = {
+    "v2": {
+        "wait_actions": [], "overdue_waits": [], "model_errors": [],
+        "violators": [
+            {"card": "M-699", "status": "agent_review_deploy", "idle_min": 8.0,
+             "proposed": {"action": "wake", "cause": "deploy"}},
+        ],
+        "actions": [
+            {"card": "M-699", "refused": "budget-exhausted", "escalate": False},
+        ],
+        "leader_ping": {"reason": "unchanged-queue"},
+        "escalations": [
+            {"card": "M-699", "cause": "deploy", "reason": "budget-exhausted", "escalate": False},
+        ],
+        "leader_queue": {"items": 1},
+    },
+    "stale_wakeups": {"would_disable": []},
+    "incomplete_turns": {"actions": []},
+    "todo_reroutes": [],
+    "board": [
+        {"card": "M-705", "status": "in_progress", "assignee_id": "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9", "stale": False},
+        {"card": "M-668", "status": "in_review", "assignee_id": "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe", "stale": False},
+    ],
+}
+g0 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "in_progress|ce07|wakeup|PR81-ci-fail",
+    "M-668": "in_review",
+}})
+assert g0["should_wake"] is False and g0["reasons"] == [] and g0["actions"] == [], g0
+
+# First budget-exhausted escalation today (escalate=True) DOES wake once, without v2_wake
+idle_compact["v2"]["escalations"][0]["escalate"] = True
+g1 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "in_progress|ce07|wakeup|PR81-ci-fail",
+    "M-668": "in_review",
+}})
+assert g1["should_wake"] is True and g1["reasons"] == ["escalation:M-699:budget-exhausted"], g1
+
+# Real status or assignee change triggers baseline_delta
+idle_compact["v2"]["escalations"][0]["escalate"] = False
+g2 = s.build_gate_decision(idle_compact, baseline={"cards": {
+    "M-705": "blocked|ce07",
+    "M-668": "in_review",
+}})
+assert g2["should_wake"] is True and g2["reasons"] == ["baseline_delta:M-705"], g2
+
+# 2) Archived LEAD_POOL falls through to active Architect Role, then Lead (INCOMPLETE_LEADER_ID)
+active_roster = {
+    s.ARCHITECT_ROLE_ID: {"name": "Architect Role", "status": "idle"},
+    s.INCOMPLETE_LEADER_ID: {"name": "Lead", "status": "idle"},
+}
+q_owner = {"owner_asks": [{"cluster": "c1", "cards": ["M-694"]}],
+           "overdue_waits": [], "model_errors": [], "items": 1}
+assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=ready_route, names=active_roster) == s.ARCHITECT_ROLE_ID
+assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=unready_route, names=active_roster) == s.INCOMPLETE_LEADER_ID
+print("PASS M-705 --gate guards: baseline prefix, budget-exhausted dedupe, active leader fallback")
+EOF
+  npass=$((npass+1)); echo "ok - m705-gate-false-positive-guards"
+else
+  nfail=$((nfail+1)); echo "not ok - m705-gate-false-positive-guards"
 fi
 
 echo "# passed=$npass failed=$nfail"
