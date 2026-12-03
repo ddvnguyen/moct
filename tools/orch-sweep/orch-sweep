@@ -2637,6 +2637,13 @@ def build_invariant(facts, scope_total=None):
         if fact_stale(f):
             satisfied[f["card"]] = "stale-parked"
             continue
+        # M-717: the standing Leader wake target (M-269) is driven by ping_leader's
+        # batched Leader-queue wakes, never by generic D2 cause="resume". Exempt it
+        # from D2 enforcement so it does not burn Architect Role tokens in an empty
+        # resume loop. The 3-day idle rule (M-704) above still applies.
+        if f.get("card") == LEADER_CARD:
+            satisfied[f["card"]] = "standing-leader"
+            continue
         s = invariant_satisfier(f)
         if s:
             satisfied[f["card"]] = s
