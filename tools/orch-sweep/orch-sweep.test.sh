@@ -516,7 +516,18 @@ assert s.build_invariant([fact(status="agent_review_deploy")])["violators"][0]["
 facts = [fact(card=f"M-{n}") for n in range(3)]
 inv = s.build_invariant(facts, scope_total=9)
 assert inv["checked"] == 3 and inv["scope"] == 9, inv
-print("PASS v2 invariant: run/wakeup/ask satisfied, in_review exempt, driver per status, leader-owned, read-fail closed")
+
+# M-717: the standing Leader wake target (M-269) is exempt from generic D2
+# cause="resume" enforcement; ping_leader drives it instead.
+lf = fact(card=s.LEADER_CARD, status="in_progress", assignee_id="ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9",
+          active_run=False, live_wakeups=0, open_asks=0, idle_min=90)
+li = s.build_invariant([lf])
+assert li["violators"] == [], li
+nf = fact(card="M-999", status="in_progress", assignee_id="ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9",
+          active_run=False, live_wakeups=0, open_asks=0, idle_min=90)
+ni = s.build_invariant([nf])
+assert len(ni["violators"]) == 1 and ni["violators"][0]["proposed"]["cause"] == "resume", ni
+print("PASS v2 invariant: run/wakeup/ask satisfied, in_review exempt, driver per status, leader-owned, read-fail closed, M-717 leader exempt")
 EOF
   npass=$((npass+1)); echo "ok - v2-invariant"
 else
