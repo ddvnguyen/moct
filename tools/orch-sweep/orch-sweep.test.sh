@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..120"
+echo "1..123"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -759,10 +759,11 @@ assert c["kind"] == "dependency" and c["driver"]["flags"][:2] == ["--until-pr", 
 assert b(fact(account_state="cooling"))["driver"]["action"] == "reassign"
 assert b(fact())["kind"] == "agent" and b(fact())["driver"]["cause"] == "resume"
 
-# Owner cards sharing one blocker become ONE batched ask per cluster.
-facts = [fact(card="M-31", open_asks=1, block_on="PR#200"),
-         fact(card="M-42", open_asks=1, block_on="PR#200"),
-         fact(card="M-85", open_asks=1, block_on="M-325")]
+# Owner cards (metadata-declared, no open ask yet) sharing one blocker become
+# ONE batched ask per cluster.
+facts = [fact(card="M-31", block_kind="owner", block_on="PR#200"),
+         fact(card="M-42", block_kind="owner", block_on="PR#200"),
+         fact(card="M-85", block_kind="owner", block_on="M-325")]
 blocked = [b(f) for f in facts]
 q = s.leader_queue_for(facts, blocked, {"violators": []}, [], 1, {}, {})
 assert len(q["owner_asks"]) == 2, q["owner_asks"]
@@ -2708,6 +2709,125 @@ EOF
   npass=$((npass+1)); echo "ok - m705-gate-false-positive-guards"
 else
   nfail=$((nfail+1)); echo "not ok - m705-gate-false-positive-guards"
+fi
+
+# M-726: blocked(owner) cards with an open Owner ask are excluded from the
+# Leader queue; those without one are still included.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+def fact(**kw):
+    base = {"card": "M-1", "id": "i1", "status": "blocked", "assignee_id": "a",
+            "idle_min": 300, "active_run": False, "live_wakeups": 0, "open_asks": 0,
+            "errors": [], "prs": [], "refs": [], "ref_status": {}, "open_pr": None,
+            "children_progressible": False, "block_kind": None, "block_on": None,
+            "account_state": "ok"}
+    base.update(kw); return base
+
+b = s.classify_blocked
+# parked native ask (open_asks>0): excluded
+f1 = fact(card="M-10", open_asks=1, block_on="PR#9")
+# no open ask (metadata owner): included
+f2 = fact(card="M-11", block_kind="owner", block_on="PR#9")
+blocked = [b(f1), b(f2)]
+q = s.leader_queue_for([f1, f2], blocked, {"violators": []}, [], 1, {}, {})
+cards = [c for oa in q["owner_asks"] for c in oa["cards"]]
+assert "M-10" not in cards, q
+assert "M-11" in cards, q
+print("PASS M-726 leader_queue skips blocked(owner) with open_asks>0")
+EOF
+  npass=$((npass+1)); echo "ok - m726-leader-queue-skip"
+else
+  nfail=$((nfail+1)); echo "not ok - m726-leader-queue-skip"
+fi
+
+# M-726: ping_leader instruction names real card IDs for owner_asks.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-17T03:00:00Z")
+lead = s.LEAD_POOL[0]
+issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
+q = {"owner_asks": [{"cluster": "PR#200", "cards": ["M-31", "M-42"]}], "decisions": [],
+     "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
+calls, wakeups, arm_state = [], [[]], {"v": None}
+
+
+def fake_sh(args, timeout=90):
+    calls.append(args)
+    if args[0:4] == ["multica", "issue", "wakeup", "create"]:
+        return 0, json.dumps({"id": "lw1"}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "get"]:
+        if arm_state["v"] is None:
+            return 1, "", "key not found"
+        return 0, json.dumps({"value": json.dumps(arm_state["v"])}), ""
+    if args[0:4] == ["multica", "issue", "metadata", "set"]:
+        arm_state["v"] = json.loads(args[args.index("--value") + 1])
+        return 0, "", ""
+    raise AssertionError("unexpected call " + repr(args))
+s.sh = fake_sh
+s.card_wakeups = lambda cid: wakeups[0]
+ping = s.ping_leader(q, issues, T, True, {}, {})
+arm = next(c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"])
+instr = arm[arm.index("--instruction") + 1]
+assert "idle-engineers" not in instr, instr
+assert "M-31" in instr and "M-42" in instr, instr
+print("PASS M-726 ping_leader names real card ids")
+EOF
+  npass=$((npass+1)); echo "ok - m726-ping-leader-format"
+else
+  nfail=$((nfail+1)); echo "not ok - m726-ping-leader-format"
+fi
+
+# M-726: blocked card with a live wakeup + parked question_card run still
+# records open_asks and is excluded from leader_queue owner_asks.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-29T09:00:00Z")
+parked = {"id": "parked", "status": "blocked", "completed_at": None,
+          "trigger_evidence_kind": "question_card",
+          "attribution": {"evidence": {"kind": "question_card", "ref_id": "ask-1"}}}
+
+def sweep_with():
+    s.card_runs = lambda cid: [parked]
+    s.card_wakeups = lambda cid: [{"id": "w", "enabled": True, "disabled_at": None}]
+    s.wakeup_liveness = lambda *a, **k: ([{"id": "w"}], [])
+    s.read_open_questions = lambda cid: (0, None)
+    s.children_statuses = lambda key: None
+    s.target_status = lambda ref: None
+    def fake_sh(args, timeout=90):
+        if args[0:4] == ["multica", "issue", "get"]:
+            return 0, json.dumps({"id": "epic"}), ""
+        if args[0:4] == ["multica", "issue", "metadata", "get"]:
+            return 1, "", "key not found"
+        raise AssertionError("unexpected call " + repr(args))
+    s.sh = fake_sh
+    issue = {"id": "i1", "identifier": "M-1", "status": "blocked",
+             "assignee_id": "a", "last_activity_at": "2026-11-29T09:00:00Z",
+             "title": "M-1", "description": "", "metadata": {"block_kind": None}}
+    f = s.collect_v2_facts(issue, T, [], {}, {}, {})
+    assert f["open_asks"] == 1, f
+    assert f["owner_wait_kinds"] == ["question_card"], f
+    b = s.classify_blocked(f)
+    assert b["kind"] == "owner", b
+    blocked = [b]
+    q = s.leader_queue_for([f], blocked, {"violators": []}, [], 1, {}, {})
+    cards = [c for oa in q["owner_asks"] for c in oa["cards"]]
+    assert "M-1" not in cards, q
+    print("PASS M-726 live-wakeup parked ask recorded and excluded")
+sweep_with()
+EOF
+  npass=$((npass+1)); echo "ok - m726-live-wakeup-parked-ask"
+else
+  nfail=$((nfail+1)); echo "not ok - m726-live-wakeup-parked-ask"
 fi
 
 echo "# passed=$npass failed=$nfail"

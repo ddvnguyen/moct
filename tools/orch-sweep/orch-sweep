@@ -3005,6 +3005,7 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
     runs = card_runs(iid)
     if isinstance(runs, dict) and "__error__" in runs:
         f["errors"].append("runs")
+        runs_list = []
     else:
         runs_list = runs if isinstance(runs, list) else []
         f["active_run"] = any((r.get("status") or "").lower() in ACTIVE_RUN_STATUSES
@@ -3017,6 +3018,8 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
                 newest.get("model_override")
                 or ((names or {}).get(issue.get("assignee_id")) or {}).get("model")
             )
+    # Parked Owner waits come from runs already fetched (no extra subprocess).
+    parked_waits = parked_owner_waits(runs_list)
     wakeups = card_wakeups(iid)
     live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache)
     f["live_wakeups"] = len(live)
@@ -3025,16 +3028,22 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
         n, qerr = read_open_questions(iid)
         if qerr:
             f["errors"].append("questions")
-        else:
-            # Legacy structured questions + runs parked on an Owner ask or plan
-            # verdict. A parked `plan_verdict` is an open Owner wait exactly like
-            # an ask: the card is driven by the Owner's verdict, not routable by
-            # the sweep (M-657).
-            waits = parked_owner_waits(runs if isinstance(runs, list) else [])
-            f["open_asks"] = n + len(waits)
-            if waits:
-                f["owner_wait_kinds"] = sorted({w["kind"] for w in waits})
-                f["owner_wait_refs"] = [str(w["ref"]) for w in waits if w["ref"]]
+            n = 0
+        # Legacy structured questions + runs parked on an Owner ask or plan
+        # verdict. A parked `plan_verdict` is an open Owner wait exactly like
+        # an ask: the card is driven by the Owner's verdict, not routable by
+        # the sweep (M-657). Parked waits are still applied even when
+        # read_open_questions errors (M-726).
+        f["open_asks"] = n + len(parked_waits)
+        if parked_waits:
+            f["owner_wait_kinds"] = sorted({w["kind"] for w in parked_waits})
+            f["owner_wait_refs"] = [str(w["ref"]) for w in parked_waits if w["ref"]]
+    elif f["status"] == "blocked" and parked_waits:
+        # M-726: reflect parked Owner waits even when live wakeups exist, so
+        # open_asks stays accurate for blocked(owner) cards (runs already fetched).
+        f["open_asks"] = (f.get("open_asks") or 0) + len(parked_waits)
+        f["owner_wait_kinds"] = sorted({w["kind"] for w in parked_waits})
+        f["owner_wait_refs"] = [str(w["ref"]) for w in parked_waits if w["ref"]]
     text = (issue.get("title") or "") + "\n" + (issue.get("description") or "")
     f["refs"] = [r for r in sorted(set(CARD_KEY_RE.findall(text))) if r != key][:3]
     for ref in f["refs"][:2]:
@@ -3066,9 +3075,16 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
     reassignments, verdicts, overdue waits, model errors, and cut_next."""
     q = {"owner_asks": [], "decisions": [], "plans": [], "reassign": [],
          "verdicts": [], "cut_next": [], "overdue_waits": [], "model_errors": []}
+    by_card = {f["card"]: f for f in facts}
     clusters = {}
     for b in blocked:
         if b["kind"] == "owner":
+            # M-726: a blocked(owner) card that already has an open Owner ask
+            # (parked native ask / plan verdict) must not re-enter the Leader
+            # queue; the Owner is already being asked. Only owner-blocked cards
+            # with open_asks == 0 need the Leader to ask.
+            if (by_card.get(b["card"], {}).get("open_asks", 0) or 0) > 0:
+                continue
             clusters.setdefault(b["cluster"], []).append(b["card"])
         elif b["kind"] == "agent" and b["driver"].get("action") == "reassign":
             q["reassign"].append({"card": b["card"], "reason": b["kind_source"],
@@ -3077,7 +3093,6 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
     for cluster, cards in sorted(clusters.items()):
         q["owner_asks"].append({"cluster": cluster, "cards": sorted(cards),
                                 "ask": "one ask per cluster, never one per card"})
-    by_card = {f["card"]: f for f in facts}
     seen_model_err = set()
     me_ledger = model_error_ledger if isinstance(model_error_ledger, dict) else {}
     for v in inv["violators"]:
@@ -3296,7 +3311,15 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
     bits = []
     for k in QUEUE_KINDS:
         if queue.get(k):
-            cards = [x.get("card") or x.get("agent") or "idle-engineers" for x in queue[k]]
+            if k == "owner_asks":
+                cards = []
+                for x in queue[k]:
+                    ids = x.get("cards") or []
+                    cards.extend(str(c) for c in ids)
+                if not cards:
+                    cards = [x.get("cluster") or "owner_asks" for x in queue[k]]
+            else:
+                cards = [x.get("card") or x.get("agent") or "idle-engineers" for x in queue[k]]
             bits.append(f"{k} {len(queue[k])} ({', '.join(str(c) for c in cards[:4])})")
     text = f"Leader queue from orch-sweep (1 tick): {queue['items']} items - " + "; ".join(bits)
     flags = ["--agent-id", lead, "--kind", "at", "--after", "1m",
