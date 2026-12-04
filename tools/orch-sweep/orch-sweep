@@ -141,7 +141,6 @@ ENGINEERS_ORDER = [  # ok daily-free rows first, then codex window (burst); unkn
     "b70d1cb9-97c9-41f4-a78e-d6be562b2866",  # Freebuff Engineer   freebuff unknown
 ]
 LEAD_POOL = [  # committee lead seat (Owner amendment 2026-11-07)
-    "bd7b7aae-88e9-4260-a7b5-301993757e59",  # Claude Architect
     "9ecc1dde-1c4b-4f58-a9ef-1fcf59fb8545",  # Lead (Muse Spark)
     "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect
 ]
@@ -152,7 +151,6 @@ ARCHITECT_POOL = [  # committee architect seat (Owner amendment 2026-11-07)
 ]
 SEATS_KEY = "quota_seats"
 REVIEWERS_ORDER = [
-    "bd7b7aae-88e9-4260-a7b5-301993757e59",  # Claude Architect  manager
     "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect    manager
     "88908ce5-231a-450c-a2a1-5212e028a1eb",  # Codex Architect   window
     "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e",  # Architect         fallback >2h only
@@ -185,7 +183,7 @@ COOLDOWN_WAKE_MAX_MIN = 24 * 60  # M-693: longer cooldowns route the card instea
 SWEEP_CONFIG_DEFAULT = "/mnt/workspace/bin/orch-sweep.json"
 DEFAULT_WAIT_TIMEOUT_MIN = 60
 ARCHITECT_ROLE_ID = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"
-CLAUDE_ARCHITECT_ID = "bd7b7aae-88e9-4260-a7b5-301993757e59"
+CLAUDE_ARCHITECT_ID = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"  # Lead (successor to archived Claude Architect, M-721)
 WAIT_ESCALATE_KEY = "wait_escalated"
 MODEL_ERROR_LEDGER_KEY = "model_error_escalated"
 WAIT_GH_RUN_RE = re.compile(r"^gh-run:([^:\s]+/[^:\s]+):(\d+)$")
@@ -1476,8 +1474,7 @@ DEFAULT_LEDGER = {
          "agents": ["81abd36c-d925-4cf1-a701-08a80dee99e6", "23cdae17-72b6-4c7f-a561-8c190808d201"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "weekly cap; burst order Terra then Luna"},
-        {"account": "claude", "tier": "manager", "agents": ["bd7b7aae-88e9-4260-a7b5-301993757e59",
-                                                           "7895c8ca-aed6-461e-9fea-a115b2681872"],
+        {"account": "claude", "tier": "manager", "agents": ["7895c8ca-aed6-461e-9fea-a115b2681872"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "daily cap 20% of weekly; reset times in failure text"},
         {"account": "pi-beam-free", "tier": "tick", "agents": [TICK_AGENT],
