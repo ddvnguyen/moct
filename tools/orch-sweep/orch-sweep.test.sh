@@ -123,7 +123,7 @@ print(json.dumps({"board": rows, "issues": [], "resume": {}}))' "$1"
 }
 
 echo "TAP version 13"
-echo "1..120"
+echo "1..123"
 npass=0; nfail=0
 check "a-fires"              "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":false,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"fresh\"}]" "[]" "{}")"
 check "a-excludes-live-run"  "$(mkboard "[{\"card\":\"M-2\",\"activity_minutes\":10,\"active_run\":true,\"wakeup_pending\":false,\"prs\":[$GREEN_PR],\"failure_class\":null,\"reason\":\"run-live\"}]" "[]" "{}")"
@@ -2782,6 +2782,52 @@ EOF
   npass=$((npass+1)); echo "ok - m726-ping-leader-format"
 else
   nfail=$((nfail+1)); echo "not ok - m726-ping-leader-format"
+fi
+
+# M-726: blocked card with a live wakeup + parked question_card run still
+# records open_asks and is excluded from leader_queue owner_asks.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+T = s.parse_ts("2026-11-29T09:00:00Z")
+parked = {"id": "parked", "status": "blocked", "completed_at": None,
+          "trigger_evidence_kind": "question_card",
+          "attribution": {"evidence": {"kind": "question_card", "ref_id": "ask-1"}}}
+
+def sweep_with():
+    s.card_runs = lambda cid: [parked]
+    s.card_wakeups = lambda cid: [{"id": "w", "enabled": True, "disabled_at": None}]
+    s.wakeup_liveness = lambda *a, **k: ([{"id": "w"}], [])
+    s.read_open_questions = lambda cid: (0, None)
+    s.children_statuses = lambda key: None
+    s.target_status = lambda ref: None
+    def fake_sh(args, timeout=90):
+        if args[0:4] == ["multica", "issue", "get"]:
+            return 0, json.dumps({"id": "epic"}), ""
+        if args[0:4] == ["multica", "issue", "metadata", "get"]:
+            return 1, "", "key not found"
+        raise AssertionError("unexpected call " + repr(args))
+    s.sh = fake_sh
+    issue = {"id": "i1", "identifier": "M-1", "status": "blocked",
+             "assignee_id": "a", "last_activity_at": "2026-11-29T09:00:00Z",
+             "title": "M-1", "description": "", "metadata": {"block_kind": None}}
+    f = s.collect_v2_facts(issue, T, [], {}, {}, {})
+    assert f["open_asks"] == 1, f
+    assert f["owner_wait_kinds"] == ["question_card"], f
+    b = s.classify_blocked(f)
+    assert b["kind"] == "owner", b
+    blocked = [b]
+    q = s.leader_queue_for([f], blocked, {"violators": []}, [], 1, {}, {})
+    cards = [c for oa in q["owner_asks"] for c in oa["cards"]]
+    assert "M-1" not in cards, q
+    print("PASS M-726 live-wakeup parked ask recorded and excluded")
+sweep_with()
+EOF
+  npass=$((npass+1)); echo "ok - m726-live-wakeup-parked-ask"
+else
+  nfail=$((nfail+1)); echo "not ok - m726-live-wakeup-parked-ask"
 fi
 
 echo "# passed=$npass failed=$nfail"

@@ -3028,15 +3028,16 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
         n, qerr = read_open_questions(iid)
         if qerr:
             f["errors"].append("questions")
-        else:
-            # Legacy structured questions + runs parked on an Owner ask or plan
-            # verdict. A parked `plan_verdict` is an open Owner wait exactly like
-            # an ask: the card is driven by the Owner's verdict, not routable by
-            # the sweep (M-657).
-            f["open_asks"] = n + len(parked_waits)
-            if parked_waits:
-                f["owner_wait_kinds"] = sorted({w["kind"] for w in parked_waits})
-                f["owner_wait_refs"] = [str(w["ref"]) for w in parked_waits if w["ref"]]
+            n = 0
+        # Legacy structured questions + runs parked on an Owner ask or plan
+        # verdict. A parked `plan_verdict` is an open Owner wait exactly like
+        # an ask: the card is driven by the Owner's verdict, not routable by
+        # the sweep (M-657). Parked waits are still applied even when
+        # read_open_questions errors (M-726).
+        f["open_asks"] = n + len(parked_waits)
+        if parked_waits:
+            f["owner_wait_kinds"] = sorted({w["kind"] for w in parked_waits})
+            f["owner_wait_refs"] = [str(w["ref"]) for w in parked_waits if w["ref"]]
     elif f["status"] == "blocked" and parked_waits:
         # M-726: reflect parked Owner waits even when live wakeups exist, so
         # open_asks stays accurate for blocked(owner) cards (runs already fetched).
