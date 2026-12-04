@@ -2500,10 +2500,10 @@ v2_second = s.sweep_v2(issues, T, {}, [], False, 6, 60, {}, [], {},
                        wait_timeout_min=60, escalation_route_fn=ready_route)
 assert v2_second["overdue_waits"] == [], v2_second["overdue_waits"]
 
-# Fallback to Claude Architect when Architect Role route is not ready
+# Fallback to first live lead in LEAD_POOL when Architect Role route is not ready (M-721: archived Claude Architect removed)
 q_fb = {"owner_asks": [], "decisions": [], "plans": [], "reassign": [], "verdicts": [],
         "cut_next": [], "overdue_waits": [{"card": "M-10", "sig": "abc"}], "model_errors": [], "items": 1}
-assert s.pick_escalation_agent(q_fb, T, {}, escalation_route_fn=unready_route) == s.CLAUDE_ARCHITECT_ID
+assert s.pick_escalation_agent(q_fb, T, {}, escalation_route_fn=unready_route) == s.LEAD_POOL[0]
 print("PASS M-705 overdue waits: timeout override, Architect Role + fallback, once-per-wait, exemptions")
 EOF
   npass=$((npass+1)); echo "ok - m705-wait-overdue-escalation"
