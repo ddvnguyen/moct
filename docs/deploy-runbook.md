@@ -161,6 +161,70 @@ Both DSH lanes run with `DSH_HOME=<lane-root>/data/home` and
 `MOCT_TEAM_URL=http://127.0.0.1:8210` — the lanes talk to MOCT-X, which holds
 the data of record.
 
+## Restoring a lane's lifecycle
+
+The two DSH units live in this repository — `deploy/systemd/dsh-x.service` and
+`deploy/systemd/dsh-z.service` — as the **source of record**. The lane's
+lifecycle belongs to them: the unit owns the port, the trusted-host list
+(including the tunnel peer `10.88.0.1`), the `MOCT_TEAM_*` environment and the
+restart. No repo script may take the port or start a host by hand.
+
+```bash
+install -m 0644 deploy/systemd/dsh-x.service ~/.config/systemd/user/
+install -m 0644 deploy/systemd/dsh-z.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now dsh-x dsh-z
+systemctl --user is-active dsh-x dsh-z && ss -ltnp | grep -E '3181|3180'
+```
+
+The install command **overwrites** the host's copy, so the repository copy wins
+on every restore; drift between the two is repaired by running it again.
+
+### What those files restore — and what they do not
+
+The unit is the lane's **lifecycle**. The lane's **content** comes from three
+further steps, each with its own owner:
+
+1. **The release deploy** — the release tree, the `current` switch, the unit
+   restart and the smoke — is the **fork's** `scripts/deploy/dsh-deploy.sh`
+   (`ddvnguyen/deepseek-harness`). The lane workflow checks the fork out as
+   `deploy-scripts/` (its reviewed `integration` branch) and runs
+   `bash deploy-scripts/scripts/deploy/dsh-deploy.sh`. It refuses to run without
+   the unit, and it requires the unit to carry `--host 0.0.0.0`.
+2. **The customizations install** — the lane profile's packages and the codex-ui
+   sidebar patch — is **this repository's own**
+   `scripts/deploy/dsh-customizations-deploy.sh`. It touches the profile, not
+   the unit.
+3. **The sidebar bootstrap** — `deploy-dsh-x-sidebar.sh` in
+   `ddvnguyen/moct-dsh-team-room` — is the only path that installs the
+   lane-local applier copy (`<lane-root>/scripts/codex-ui-sidebar-patch/`), the
+   `apply-codex-ui-sidebar-patch.sh` wrapper and the profile's `postinstall`
+   hook. Run it once, by hand, from a checkout of that repository **before** the
+   customizations install: without that wrapper the next `pnpm install` either
+   fails or leaves codex-ui unpatched, i.e. the lane comes up with no Teams tab.
+
+Two facts a rebuilt host has to respect. The units hard-code `/home/ddv` and
+`/mnt/workspace/clouds/<lane>`, so a host with a different layout edits those
+lines by hand — there is no template step, and the lane tree is a host fact.
+And the credentials-bearing `EnvironmentFile=-<lane-root>/data/moct.env` is host
+state, deliberately **not** kept in this repository.
+
+### Surviving a reboot
+
+Both units are `enabled`, the user session lingers
+(`loginctl show-user <user> -p Linger` → `Linger=yes`) and the
+`default.target.wants` symlinks carry them into the user session at boot. That
+is not an argument — it has been measured: when the host rebooted on
+2026-10-21 at 13:45 (+07) both units were active again at `13:45:47`, with
+`NRestarts=0`, and owned their ports.
+
+### One lane fact that is not yet per lane
+
+The applier wrapper and the profile's `postinstall` hook currently point at
+**lane x's** paths — lane z's profile runs lane x's wrapper — and lane z has no
+copy of the three files in its own tree. A restored lane z needs its own copy;
+the bootstrap script does not create one today.
+
 ## The rotation rule
 
 Lane x and lane z rotate between `integration` (alpha) and `stable`
@@ -331,6 +395,28 @@ The path, in order:
    `exit`, so an ERR-only rollback would miss every failure after the install
    step. The rollback happens before the script returns.
 
+   The rollback then **asserts what it restored** instead of trusting the
+   install: every patched target must be back in `node_modules` (a target that
+   was only a transitive dependency is not put back by pnpm), every manifest
+   package the snapshot's `package.json` depended on must be back, and
+   `dshmarket` must be the exact version that `package.json` pins (a range pin
+   cannot be compared and is skipped with a warning). A failed
+   assertion prints `FATAL: rollback left <target> missing from the profile`
+   or `FATAL: rollback restored dshmarket <got>, package.json pins <want>` and
+   leaves the deploy red.
+
+   `rollback done: the profile is back at the state of <backup dir>` is
+   printed **only** when those assertions hold, so its absence in a failed run
+   is itself a signal: the profile was not proven restored and must be repaired
+   by hand. Its presence means the restored package set was checked, not
+   assumed.
+
+   One failure never reaches the rollback: a manifest that still carries the
+   legacy single `patch` object stops the deploy before the profile is touched
+   with `manifest uses the legacy single 'patch' key — migrate it to
+   'patches[]'`. Fix the manifest to use `patches[]`; nothing was installed, so
+   there is nothing to roll back.
+
 The deploy's **stdout** is its data channel (the manifest and the packed
 packages are read back from it) and its **log** goes to stderr. Both streams
 show up in the CI log.
@@ -340,6 +426,17 @@ show up in the CI log.
 The patch appliers take the package directory as their argument and also
 accept `--check`, which reports and writes nothing, and `--verify`, which
 asserts that the installed package carries its patch.
+
+The `.orig` files the appliers keep next to the patched files only exist when
+an applier actually patched something. Against a floating `dshmarket` that
+resolves to 1.66.46 or newer, the trusted-host applier stands down with
+"dshmarket <version> already carries the trusted-authority fix", writes no
+`.orig` file and needs none. The runbook step that restores from `.orig`
+applies only to a package the applier actually patched.
+
+The rollback's `dshmarket` check reads the expected version from the restored
+`pnpm-lock.yaml`, not from the manifest spec, so it still fires when the
+manifest carries a range.
 
 ## Rollback
 
