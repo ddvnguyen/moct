@@ -23,6 +23,8 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   `someone should`, `to-do for` nobody). The full result also includes the
   M-393 `incomplete_turns` report; `--apply-incomplete-turns` persists its
   run-ID ledger.
+- `orch-sweep-gate` — the 10-minute host gate wrapper (M-705 Phase 3). Runs `orch-sweep --gate` read-only and POSTs to the `Orchestrating` webhook only when `should_wake` is true, with a 60-minute floor between posts (`ORCH_GATE_MIN_INTERVAL_MIN`, reason churn bypasses the same-reasons dedupe), a 30-minute same-reasons dedupe, and `provider_429_cooldown` / `autopilot_running` guards. `orch-sweep-gate.test.sh` stubs the sweep/curl CLIs and asserts the floor plus idle-tick state handling.
+- `orch-sweep-gate.{service,timer}` — user systemd units (10-minute timer); `orch-sweep-gate.mode.env.example` — gate config template (defaults `log_only`; the host `mode.env` overrides).
 - `orch-sweep.test.sh` — seeded verification for the stuck-list mode
   (M-268 acceptance: fires once on a seeded case, silent on the same hash),
   the M-328 matcher/exemption cases (trailing `?`, Owner-decision phrases,
@@ -459,7 +461,7 @@ prompt text from `tick-prompt-delta.md`:
 
 ```sh
 cp tools/orch-sweep/orch-sweep /mnt/workspace/bin/orch-sweep
-cp tools/tier-pick-audit/tier-difficulty /mnt/workspace/bin/tier-difficulty
+cp tools/orch-sweep/orch-sweep-gate /mnt/workspace/bin/orch-sweep-gate
 ```
 
 Both files must be installed **side by side** — the sweep imports the script
