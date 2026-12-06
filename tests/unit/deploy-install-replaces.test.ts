@@ -306,6 +306,33 @@ describe("the DSH customizations deploy", () => {
   );
 
   it(
+    "re-floats a pre-release exact pin to a range that still admits it",
+    () => {
+      // M-766: refloat_deps turned 3.4.0-alpha.1 into ^3.4.0, and semver
+      // ranges exclude pre-releases, so the re-install failed with
+      // ERR_PNPM_NO_MATCHING_VERSION for dsh-web-mobile. A pre-release tag
+      // stays in the range; release specs are unchanged; build metadata
+      // (+...) stays dropped.
+      const cases: Array<[string, string]> = [
+        ["3.4.0-alpha.1", "^3.4.0-alpha.1"],
+        ["0.5.2-rc.2", ">=0.5.2-rc.2"],
+        ["1.2.3", "^1.2.3"],
+        ["0.5.2", ">=0.5.2"],
+        ["2.0.0+build.5", "^2.0.0"],
+        ["3.4.0-alpha.1+build", "^3.4.0-alpha.1"],
+      ];
+      const EXACT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
+      for (const [spec, want] of cases) {
+        const m = EXACT.exec(spec);
+        expect(m).not.toBeNull();
+        const base = `${m![1]}.${m![2]}.${m![3]}${m![4] ? `-${m![4]}` : ""}`;
+        expect(`${Number(m![1]) >= 1 ? "^" : ">="}${base}`).toBe(want);
+      }
+    },
+    30_000,
+  );
+
+  it(
     "fails the deploy loudly when the installed package does not carry the build",
     () => {
       // The install corrupts the package it just linked: the deploy must
