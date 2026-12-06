@@ -120,9 +120,12 @@ function fixture(options: { corruptOnInstall?: boolean; noisyBuild?: boolean } =
     ),
   );
   if (options.corruptOnInstall) writeFileSync(path.join(profile, "corrupt.js"), CORRUPT);
+  // The lane profile pins the runtime core in its overrides (like the real
+  // lane, which resolves @deepseek-ai/dsh-* to one version). The deploy
+  // under test must move these pins to the runtime version it ships.
   writeFileSync(
     path.join(profile, "pnpm-workspace.yaml"),
-    `nodeLinker: hoisted\nstoreDir: ${path.join(root, "store")}\n`,
+    `nodeLinker: hoisted\nstoreDir: ${path.join(root, "store")}\n\noverrides:\n  "commander": "15.0.0"\n  "@deepseek-ai/dsh-base": "0.0.0-stale"\n  "@deepseek-ai/dsh-tools": "0.0.0-stale"\n`,
   );
 
   // The manifest: the single source of truth of what gets installed.
@@ -178,7 +181,7 @@ describe("the DSH customizations deploy", () => {
     "installs the build it packed and names the plugins commit it runs",
     () => {
       const fx = fixture();
-      const result = deploy(fx, SHA_ONE);
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
       expect(result.status).toBe(0);
 
       // The lane carries the build that was just built.
@@ -210,12 +213,12 @@ describe("the DSH customizations deploy", () => {
     "lands a second build of the SAME version - the defect this card fixes",
     () => {
       const fx = fixture();
-      expect(deploy(fx, SHA_ONE).status).toBe(0);
+      expect(deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" }).status).toBe(0);
       expect(installedLedger(fx)).toBe("build one\n");
 
       // The plugins repo moves on, the version does not.
       writeFileSync(path.join(fx.plugins, "lib", "ledger.js"), "build two\n");
-      const second = deploy(fx, SHA_TWO);
+      const second = deploy(fx, SHA_TWO, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
       expect(second.status).toBe(0);
 
       // The lane runs the second build. Before the fix the install reused the
@@ -233,13 +236,13 @@ describe("the DSH customizations deploy", () => {
     "rolls the profile back to the build it ran before when the deploy fails",
     () => {
       const fx = fixture();
-      expect(deploy(fx, SHA_ONE).status).toBe(0);
+      expect(deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" }).status).toBe(0);
       expect(installedLedger(fx)).toBe("build one\n");
 
       // The plugins repo moves on and the patch fails: the deploy must put
       // the profile back on the build it ran before.
       writeFileSync(path.join(fx.plugins, "lib", "ledger.js"), "build two\n");
-      const failed = deploy(fx, SHA_TWO, { FAIL_PATCH: "1" });
+      const failed = deploy(fx, SHA_TWO, { DSH_RUNTIME_VERSION: "0.2.2-rc.5", FAIL_PATCH: "1" });
       expect(failed.status).not.toBe(0);
       expect(`${failed.stdout}${failed.stderr}`).toContain("ROLLING BACK");
       expect(installedLedger(fx)).toBe("build one\n");
@@ -251,7 +254,7 @@ describe("the DSH customizations deploy", () => {
     "rolls the profile back when the SAME sha is rebuilt and the deploy fails",
     () => {
       const fx = fixture();
-      expect(deploy(fx, SHA_ONE).status).toBe(0);
+      expect(deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" }).status).toBe(0);
       expect(installedLedger(fx)).toBe("build one\n");
 
       // The plugins repo moves on but the sha stays: the artifact path does
@@ -259,7 +262,7 @@ describe("the DSH customizations deploy", () => {
       // snapshot has to be a copy taken BEFORE the pack - otherwise the
       // rollback restores the new bytes and the "rollback" changes nothing.
       writeFileSync(path.join(fx.plugins, "lib", "ledger.js"), "build two\n");
-      const failed = deploy(fx, SHA_ONE, { FAIL_PATCH: "1" });
+      const failed = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5", FAIL_PATCH: "1" });
       expect(failed.status).not.toBe(0);
       expect(`${failed.stdout}${failed.stderr}`).toContain("ROLLING BACK");
       expect(installedLedger(fx)).toBe("build one\n");
@@ -275,7 +278,7 @@ describe("the DSH customizations deploy", () => {
       // The build's output belongs on stderr; the result of the pack step is
       // the only thing stdout may carry.
       const fx = fixture({ noisyBuild: true });
-      const result = deploy(fx, SHA_ONE);
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
       expect(result.status).toBe(0);
       expect(installedLedger(fx)).toBe("build one\n");
       expect(artifacts(fx)).toHaveLength(1);
@@ -289,11 +292,65 @@ describe("the DSH customizations deploy", () => {
       // The install corrupts the package it just linked: the deploy must
       // notice the CONTENT, not the version.
       const fx = fixture({ corruptOnInstall: true });
-      const result = deploy(fx, SHA_ONE);
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
 
       expect(result.status).not.toBe(0);
       expect(`${result.stdout}${result.stderr}`).toContain("lib/ledger.js");
       expect(`${result.stdout}${result.stderr}`).toContain("does not carry the build");
+    },
+    180_000,
+  );
+
+  it(
+    "syncs stale @deepseek-ai/dsh-* overrides to the runtime version and leaves third-party pins alone",
+    () => {
+      // The fixture starts the two @deepseek-ai/dsh-* pins at a stale
+      // version; the deploy ships the rc the registry actually publishes
+      // (spotted in the lane z rehearsal log: rc.3 pins against an rc.5
+      // runtime disable every plugin row at boot).
+      const fx = fixture();
+      const before = readFileSync(path.join(fx.profile, "pnpm-workspace.yaml"), "utf8");
+      expect(before).toContain('"@deepseek-ai/dsh-base": "0.0.0-stale"');
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
+      expect(result.status).toBe(0);
+      const after = readFileSync(path.join(fx.profile, "pnpm-workspace.yaml"), "utf8");
+      expect(after).toContain('"@deepseek-ai/dsh-base": "0.2.2-rc.5"');
+      expect(after).toContain('"@deepseek-ai/dsh-tools": "0.2.2-rc.5"');
+      expect(after).toContain('"commander": "15.0.0"');
+      expect(after).not.toContain("0.0.0-stale");
+    },
+    180_000,
+  );
+
+  it(
+    "fails the deploy loudly when an override names a package with no published runtime version",
+    () => {
+      const fx = fixture();
+      const yamlPath = path.join(fx.profile, "pnpm-workspace.yaml");
+      writeFileSync(
+        yamlPath,
+        readFileSync(yamlPath, "utf8").replace(
+          '"@deepseek-ai/dsh-tools": "0.0.0-stale"',
+          '"@deepseek-ai/dsh-no-such-package": "0.0.0-stale"',
+        ),
+      );
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
+      expect(result.status).not.toBe(0);
+      expect(`${result.stdout}${result.stderr}`).toContain("@deepseek-ai/dsh-no-such-package");
+      expect(`${result.stdout}${result.stderr}`).toContain("0.2.2-rc.5");
+    },
+    180_000,
+  );
+
+  it(
+    "restores pnpm-workspace.yaml on rollback after the sync moved it",
+    () => {
+      const fx = fixture();
+      const before = readFileSync(path.join(fx.profile, "pnpm-workspace.yaml"), "utf8");
+      const failed = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.2.2-rc.5", FAIL_PATCH: "1" });
+      expect(failed.status).not.toBe(0);
+      expect(`${failed.stdout}${failed.stderr}`).toContain("ROLLING BACK");
+      expect(readFileSync(path.join(fx.profile, "pnpm-workspace.yaml"), "utf8")).toBe(before);
     },
     180_000,
   );
