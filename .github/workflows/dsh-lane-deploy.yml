@@ -117,16 +117,19 @@ jobs:
             TOKEN=""
           fi
           # The branch each released/integration ref maps to comes from
-          # deploy/train-repos.json, the train's single source of truth.
-          BRANCHES="$(node -e '
+          # deploy/train-repos.json, the train's single source of truth —
+          # both the branch and the repo.
+          READ_TRAIN="$(node -e '
             const fs = require("node:fs");
             const m = JSON.parse(fs.readFileSync("deploy/train-repos.json", "utf8"));
             const logical = process.argv[1];
             const branch = (e) => logical === "stable" ? e.stable : e.integration;
-            process.stdout.write([branch(m.repos.dsh), branch(m.repos.plugins)].join(" "));
+            process.stdout.write([branch(m.repos.dsh), m.repos.plugins.repo, branch(m.repos.plugins)].join(" "));
           ' "$REF")"
-          FORK_BRANCH="${BRANCHES%% *}"
-          PLUGINS_BRANCH="${BRANCHES##* }"
+          FORK_BRANCH="${READ_TRAIN%% *}"
+          REST="${READ_TRAIN#* }"
+          PLUGINS_REPO="${REST%% *}"
+          PLUGINS_BRANCH="${REST##* }"
           resolve_sha() { # $1 = repo, $2 = branch, $3 = tag ("" for a branch)
             local repo="$1" branch="$2" tag="$3" out=""
             if [ -n "$tag" ]; then
@@ -143,11 +146,12 @@ jobs:
             printf '%s' "$out"
           }
           FORK_SHA="$(resolve_sha ddvnguyen/deepseek-harness "$FORK_BRANCH" "$TOKEN")"
-          PLUGINS_SHA="$(resolve_sha ddvnguyen/moct-dsh-team-room "$PLUGINS_BRANCH" "$TOKEN")"
+          PLUGINS_SHA="$(resolve_sha "$PLUGINS_REPO" "$PLUGINS_BRANCH" "$TOKEN")"
           echo "ref=$REF"
           echo "fork branch=$FORK_BRANCH sha=$FORK_SHA"
-          echo "plugins branch=$PLUGINS_BRANCH sha=$PLUGINS_SHA"
+          echo "plugins repo=$PLUGINS_REPO branch=$PLUGINS_BRANCH sha=$PLUGINS_SHA"
           echo "fork_sha=$FORK_SHA" >> "$GITHUB_OUTPUT"
+          echo "plugins_repo=$PLUGINS_REPO" >> "$GITHUB_OUTPUT"
           echo "plugins_sha=$PLUGINS_SHA" >> "$GITHUB_OUTPUT"
           echo "plugins_branch=$PLUGINS_BRANCH" >> "$GITHUB_OUTPUT"
 
@@ -178,7 +182,7 @@ jobs:
       - name: Checkout the plugins repo at the plugins sha
         uses: actions/checkout@v4
         with:
-          repository: ddvnguyen/moct-dsh-team-room
+          repository: ${{ steps.resolve.outputs.plugins_repo }}
           ref: ${{ steps.resolve.outputs.plugins_sha }}
           path: plugins
           persist-credentials: false
