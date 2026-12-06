@@ -90,6 +90,40 @@ printf '%s' "$PLUGINS_SHA" | grep -Eq '^[0-9a-f]{7,40}$' \
   || die "PLUGINS_SHA is not a commit sha: '$PLUGINS_SHA'"
 PLUGINS_SHORT_SHA="$(printf '%s' "$PLUGINS_SHA" | cut -c1-7)"
 
+# The runtime version the profile's @deepseek-ai/dsh-* overrides must match:
+# the profile pins the core packages in its pnpm-workspace.yaml overrides,
+# and a stale pin (e.g. rc.3 against an rc.5 runtime) shadows the runtime
+# with incompatible copies that disable every plugin row at boot. Read it
+# from the runtime being deployed, never hard-coded.
+#
+# DSH_RUNTIME_VERSION  the exact version the deploy ships (default: read
+#                   from the runtime checkout's root package.json).
+# DSH_RUNTIME_ROOT     the runtime checkout the deploy ships (default: the
+#                   harness sibling under DSH_HARNESS_DIR, which in the lane
+#                   workflow IS the product checkout at the deployed sha).
+resolve_runtime_version() { # $1 = explicit version or empty
+  if [ -n "${1:-}" ]; then
+    printf '%s' "$1"
+    return 0
+  fi
+  local root="" v=""
+  # NOTE: the script's own REPO_ROOT is the TRAIN owner (this repo), whose
+  # package.json version is unrelated to the DSH runtime - it must never be
+  # a candidate here. The runtime is the harness checkout the deploy ships:
+  # DSH_RUNTIME_ROOT when the workflow names it, else the harness sibling
+  # the plugins repo compiles against (which in the lane workflow IS the
+  # product checkout at the deployed sha).
+  for root in "${DSH_RUNTIME_ROOT:-}" "$PLUGINS_ROOT/../${DSH_HARNESS_DIR:-deepseek-harness}"; do
+    [ -n "$root" ] && [ -f "$root/package.json" ] || continue
+    v="$(node -p "require('$root/package.json').version" 2>/dev/null || true)"
+    if [ -n "$v" ]; then
+      printf '%s' "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
 DSH_ROOT="${DSH_ROOT:-/mnt/workspace/clouds/dsh-$LANE}"
 PROFILE_DIR="${PROFILE_DIR:-$DSH_ROOT/data/home/profiles/web}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$DSH_ROOT/artifacts}"
@@ -183,6 +217,23 @@ while IFS=$'\t' read -r target applier below; do
   [ -n "${target:-}" ] || continue
   log "  $target <- $applier (only below ${below:--})"
 done <<< "$PATCH_APPLIERS"
+# The runtime version the profile's overrides must match (exact, never a
+# range): the DSH_RUNTIME_VERSION env wins, otherwise the version of the
+# runtime checkout being deployed (DSH_RUNTIME_ROOT first, the harness
+# sibling second). DRY_RUN resolves it too, but only to PRINT the plan:
+# require_path is soft in a rehearsal and the checkout may be absent, so an
+# unresolvable version is reported instead of dying.
+if [ -n "${DSH_RUNTIME_VERSION:-}" ]; then
+  RUNTIME_VERSION="$DSH_RUNTIME_VERSION"
+elif ! RUNTIME_VERSION="$(resolve_runtime_version "")"; then
+  if [ "$DRY_RUN" = "1" ]; then
+    RUNTIME_VERSION=""
+    warn "the runtime version is unknown (no DSH_RUNTIME_ROOT checkout and no harness sibling) - the rehearsal cannot say which version the overrides would sync to"
+  else
+    die "the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
+  fi
+fi
+[ -z "${RUNTIME_VERSION:-}" ] || log "runtime version: $RUNTIME_VERSION"
 
 # --- build and pack (definitions) -------------------------------------------
 # The plugins repo is a pnpm workspace whose root build script compiles the
@@ -422,7 +473,10 @@ if [ "$DRY_RUN" = "1" ]; then
     log "would build and pack $name from $PLUGINS_ROOT/$dir into $ARTIFACTS_DIR as <name>-<version>-$PLUGINS_SHORT_SHA.tgz"
   done <<< "$PKG_LINES"
   log "would write the build info (plugins $PLUGINS_SHORT_SHA) into every artifact"
-  log "would snapshot $PROFILE_DIR/package.json and pnpm-lock.yaml into $DSH_ROOT/data/backups/customizations-<timestamp>/"
+  log "would snapshot $PROFILE_DIR/package.json, pnpm-workspace.yaml and pnpm-lock.yaml into $DSH_ROOT/data/backups/customizations-<timestamp>/"
+  if [ -n "$RUNTIME_VERSION" ]; then
+    log "would sync the @deepseek-ai/dsh-* overrides in $PROFILE_DIR/pnpm-workspace.yaml to $RUNTIME_VERSION"
+  fi
   log "would rewrite the file: dependencies of: $(printf '%s\n' "$PKG_LINES" | cut -f1 | tr '\n' ' ')"
   log "would REMOVE the obsolete @ddvnguyen/* profile dependencies that the manifest does not list"
   log "would REMOVE the installed copies of the manifest's packages so pnpm re-links this build"
@@ -452,6 +506,7 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="$DSH_ROOT/data/backups/customizations-$TS"
 mkdir -p "$BACKUP_DIR/artifacts" || die "cannot create the backup dir: $BACKUP_DIR"
 cp "$PROFILE_DIR/package.json" "$BACKUP_DIR/package.json" || die "cannot snapshot package.json"
+cp "$PROFILE_DIR/pnpm-workspace.yaml" "$BACKUP_DIR/pnpm-workspace.yaml" || die "cannot snapshot pnpm-workspace.yaml"
 if [ -f "$PROFILE_DIR/pnpm-lock.yaml" ]; then
   cp "$PROFILE_DIR/pnpm-lock.yaml" "$BACKUP_DIR/pnpm-lock.yaml" || die "cannot snapshot pnpm-lock.yaml"
 fi
@@ -501,6 +556,66 @@ BAD_RECORD="$(printf '%s\n' "$PACKED" | awk -F'\t' 'NF != 3 { print; exit }')"
 [ -z "$BAD_RECORD" ] \
   || die "the pack step wrote a line that is not a package record (a child wrote to stdout?): '$BAD_RECORD'"
 
+# The profile pins the runtime's core packages in pnpm-workspace.yaml's
+# overrides, so the profile's install resolves them to a single version. A
+# stale pin (rc.3 against an rc.5 runtime) installs shadowing copies that the
+# boot disables row by row ("Plugin ... is incompatible with dsh ..."), then
+# dies with "startup failed: 2 required plugins did not activate". The sync
+# rewrites every "@deepseek-ai/dsh-*" override to the runtime version being
+# deployed and asserts each overridden package is published at that version,
+# so a typoed or dropped package cannot pin the profile at a version that
+# does not exist. Non-@deepseek-ai entries (cordis, commander,
+# cordis-plugin-*) are third-party pins the runtime bump must not touch.
+#
+# The sync runs BEFORE the profile install and BEFORE INSTALLED=1 (a failed
+# sync leaves the profile untouched, so there is nothing to roll back yet).
+# npm view is a network call the deploy host must already make for the
+# profile install; the names are checked one npm call per package, one at a
+# time, so a missing package fails with its own name in the error.
+sync_overrides() { # $1 = workspace yaml path, $2 = runtime version
+  local yaml="$1" version="$2"
+  log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
+  OVERRIDE_NAMES="$(node -e '
+    const fs = require("node:fs");
+    const [yamlPath] = process.argv.slice(1);
+    const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
+    const names = [];
+    let inOverrides = false;
+    for (const line of lines) {
+      if (/^\S/.test(line)) inOverrides = /^overrides:\s*$/.test(line.trim());
+      if (!inOverrides) continue;
+      const m = line.match(/^\s*"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
+      if (m) names.push(m[1]);
+    }
+    process.stdout.write(names.join("\n") + (names.length ? "\n" : ""));
+  ' "$yaml")" || die "cannot list the @deepseek-ai/dsh-* overrides in $yaml"
+  [ -n "$OVERRIDE_NAMES" ] || die "no @deepseek-ai/dsh-* overrides found in $yaml - the profile does not look like a lane profile"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" \
+      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (see $BACKUP_DIR/override-check.err)"
+    [ "$GOT" = "$version" ] \
+      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (registry says '$GOT')"
+  done <<< "$OVERRIDE_NAMES"
+  node -e '
+    const fs = require("node:fs");
+    const [yamlPath, version] = process.argv.slice(1);
+    const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
+    let inOverrides = false;
+    let changed = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\S/.test(lines[i])) inOverrides = /^overrides:\s*$/.test(lines[i].trim());
+      if (!inOverrides) continue;
+      const m = lines[i].match(/^(\s*)"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
+      if (!m) continue;
+      lines[i] = m[1] + JSON.stringify(m[2]) + ": " + JSON.stringify(version);
+      changed++;
+    }
+    fs.writeFileSync(yamlPath, lines.join("\n"));
+    console.log("synced " + changed + " @deepseek-ai/dsh-* overrides to " + version);
+  ' "$yaml" "$version" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
+}
+
 # --- rollback (definitions) -------------------------------------------------
 # Wired to the EXIT trap, not ERR: `die` calls `exit 1` and bash does not run
 # an ERR trap for `exit`, so an ERR-only rollback would miss every failure
@@ -512,8 +627,9 @@ rollback() {
   [ "$INSTALLED" = "1" ] || return 0
   [ "$ROLLED_BACK" = "1" ] && return 0
   ROLLED_BACK=1
-  log "ROLLING BACK: restoring package.json and pnpm-lock.yaml from $BACKUP_DIR"
+  log "ROLLING BACK: restoring package.json, pnpm-workspace.yaml and pnpm-lock.yaml from $BACKUP_DIR"
   cp "$BACKUP_DIR/package.json" "$PROFILE_DIR/package.json" || log "FATAL: could not restore package.json"
+  cp "$BACKUP_DIR/pnpm-workspace.yaml" "$PROFILE_DIR/pnpm-workspace.yaml" || log "FATAL: could not restore pnpm-workspace.yaml"
   # The tarballs go back first: the restored manifest points at them by path
   # and the restored lockfile pins their checksum, so an install that sees the
   # new tarball under the old name would fail the integrity check.
@@ -724,7 +840,11 @@ rewrite_deps() {
     });')"
 }
 
-# --- 3. rewrite the file: dependencies and install --------------------------
+# --- 3. sync the profile's runtime overrides, then rewrite and install -----
+# The overrides sync runs AFTER the snapshot (so the rollback can restore
+# pnpm-workspace.yaml) and BEFORE INSTALLED=1 (so a missing package fails the
+# deploy while the profile is still untouched).
+sync_overrides "$PROFILE_DIR/pnpm-workspace.yaml" "$RUNTIME_VERSION" || die "could not sync the profile overrides to the runtime version $RUNTIME_VERSION"
 log "rewriting the file: dependency entries in $PROFILE_DIR/package.json"
 rewrite_deps || die "could not rewrite the profile dependencies"
 if [ -f "$PROFILE_DIR/pnpm-lock.yaml" ]; then
