@@ -770,7 +770,7 @@ refloat_deps() {
     const fs = require("node:fs");
     const [pkgPath] = process.argv.slice(1);
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    const EXACT = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/;
+    const EXACT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
     const rewritten = [];
     for (const field of ["dependencies", "devDependencies", "optionalDependencies"]) {
       const deps = pkg[field];
@@ -781,7 +781,12 @@ refloat_deps() {
         if (spec.startsWith("file:") || spec.startsWith("github:")) continue;
         const m = EXACT.exec(spec);
         if (!m) continue; // already a range
-        const base = m[1] + "." + m[2] + "." + m[3];
+        // A pre-release exact (3.4.0-alpha.1) must keep its tag in the range:
+        // semver ranges exclude pre-releases, so ^3.4.0 would NOT match the
+        // already-resolved 3.4.0-alpha.1 and the re-install would fail with
+        // NO_MATCHING_VERSION. Build metadata (+...) stays dropped: it never
+        // participates in precedence.
+        const base = m[1] + "." + m[2] + "." + m[3] + (m[4] ? "-" + m[4] : "");
         const range = Number(m[1]) >= 1 ? "^" + base : ">=" + base;
         deps[name] = range;
         rewritten.push(name);
