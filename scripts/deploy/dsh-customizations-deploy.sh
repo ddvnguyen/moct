@@ -226,12 +226,13 @@ done <<< "$PATCH_APPLIERS"
 if [ -n "${DSH_RUNTIME_VERSION:-}" ]; then
   RUNTIME_VERSION="$DSH_RUNTIME_VERSION"
 elif ! RUNTIME_VERSION="$(resolve_runtime_version "")"; then
-  if [ "$DRY_RUN" = "1" ]; then
-    RUNTIME_VERSION=""
-    warn "the runtime version is unknown (no DSH_RUNTIME_ROOT checkout and no harness sibling) - the rehearsal cannot say which version the overrides would sync to"
-  else
-    die "the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
-  fi
+  # No explicit version and no checkout to read it from (a test fixture or a
+  # rehearsal without the product checkout): leave it empty. sync_overrides
+  # treats an empty version as "no runtime pins to sync" when the profile
+  # carries no @deepseek-ai/dsh-* overrides, and dies loudly otherwise - an
+  # unknown runtime must never silently skip the sync of real pins.
+  RUNTIME_VERSION=""
+  warn "the runtime version is unknown (no DSH_RUNTIME_VERSION and no checkout to read it from) - the overrides sync runs only if the profile pins @deepseek-ai/dsh-* packages"
 fi
 [ -z "${RUNTIME_VERSION:-}" ] || log "runtime version: $RUNTIME_VERSION"
 
@@ -572,9 +573,8 @@ BAD_RECORD="$(printf '%s\n' "$PACKED" | awk -F'\t' 'NF != 3 { print; exit }')"
 # npm view is a network call the deploy host must already make for the
 # profile install; the names are checked one npm call per package, one at a
 # time, so a missing package fails with its own name in the error.
-sync_overrides() { # $1 = workspace yaml path, $2 = runtime version
+sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = none shipped)
   local yaml="$1" version="$2"
-  log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
   OVERRIDE_NAMES="$(node -e '
     const fs = require("node:fs");
     const [yamlPath] = process.argv.slice(1);
@@ -589,7 +589,18 @@ sync_overrides() { # $1 = workspace yaml path, $2 = runtime version
     }
     process.stdout.write(names.join("\n") + (names.length ? "\n" : ""));
   ' "$yaml")" || die "cannot list the @deepseek-ai/dsh-* overrides in $yaml"
-  [ -n "$OVERRIDE_NAMES" ] || die "no @deepseek-ai/dsh-* overrides found in $yaml - the profile does not look like a lane profile"
+  # No runtime pins: nothing to sync, and nothing to verify. A profile that
+  # carries no such pins (a minimal test fixture) deploys without a runtime
+  # version; a lane profile always pins them, so an empty version with real
+  # pins is a loud failure, never a silent skip.
+  if [ -z "$OVERRIDE_NAMES" ]; then
+    log "no @deepseek-ai/dsh-* overrides in $yaml - nothing to sync"
+    return 0
+  fi
+  if [ -z "$version" ]; then
+    die "the profile pins @deepseek-ai/dsh-* overrides but the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
+  fi
+  log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" \

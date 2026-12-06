@@ -260,12 +260,15 @@ describe("the DSH customizations deploy", () => {
     "skips a patch loudly when the installed target is at or above its maxVersionExclusive",
     () => {
       // The applier would fail (FAIL_PATCH), so a green deploy proves it was skipped.
-      const skipped = deploy(fixture({ patchMaxVersionExclusive: "0.0.1" }), SHA_ONE, { FAIL_PATCH: "1" });
+      // Every fixture pins @deepseek-ai/dsh-* overrides, so the deploy needs
+      // the runtime version even here - without it the new sync dies loudly
+      // before the patch step is reached.
+      const skipped = deploy(fixture({ patchMaxVersionExclusive: "0.0.1" }), SHA_ONE, { FAIL_PATCH: "1", DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
       expect(skipped.status).toBe(0);
       expect(`${skipped.stdout}${skipped.stderr}`).toContain("SKIPPING the @ddvnguyen/fake-plugin patch");
 
       // Below the bound the patch still runs, and a failure still rolls back.
-      const applied = deploy(fixture({ patchMaxVersionExclusive: "0.0.2" }), SHA_ONE, { FAIL_PATCH: "1" });
+      const applied = deploy(fixture({ patchMaxVersionExclusive: "0.0.2" }), SHA_ONE, { FAIL_PATCH: "1", DSH_RUNTIME_VERSION: "0.2.2-rc.5" });
       expect(applied.status).not.toBe(0);
       expect(`${applied.stdout}${applied.stderr}`).toContain("ROLLING BACK");
     },
