@@ -17,6 +17,7 @@ import { FLEET_SCHEMA_SQL, APPLIED_SCHEMA_VERSIONS } from "./schema.js";
 import { StateError, makeRowFilter, type RowFilter, type Store } from "./store-interface.js";
 import type { SeatRow, SeatSessionRow, TeamRow } from "./store-interface.js";
 import type { TeamDb } from "./team-db.js";
+import { PresenceService } from "../team-room/presence.js";
 import {
   coerceTrack,
   defaultHandoff,
@@ -358,6 +359,17 @@ export class TursoRepository implements Store {
           await this.conn().exec("PRAGMA wal_checkpoint(TRUNCATE)");
         }),
     };
+  }
+
+  get presence(): PresenceService {
+    return new PresenceService(this.teamDb());
+  }
+
+  async getOwnerPresence(input: { workspaceId: string; now?: unknown }) {
+    return this.presence.getOwnerPresence(input);
+  }
+  async recordHeartbeat(input: { workspaceId: string; actorRef: string; isOwner: boolean; clientId: string; surface: string; now?: unknown }) {
+    return this.presence.recordHeartbeat(input);
   }
 
   async close(): Promise<void> {

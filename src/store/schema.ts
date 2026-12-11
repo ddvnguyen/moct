@@ -44,7 +44,7 @@
  *                        expert; v9 writes stamp workspace_id on every record)
  */
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /**
  * Versions whose DDL ships in FLEET_SCHEMA_SQL, oldest first. FLEET_SCHEMA_SQL
@@ -53,7 +53,7 @@ export const SCHEMA_VERSION = 9;
  * (`schema_version:<n>` -> applied_at), which is how this DB records the
  * migration history. Never drop a version from this list.
  */
-export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9];
+export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9, 10];
 
 export const FLEET_SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
@@ -520,5 +520,27 @@ CREATE TABLE IF NOT EXISTS team_memory_settings (
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL
 );
+
+-- member_presence: one row per (workspace, actor, client) beat (v10, M-829).
+CREATE TABLE IF NOT EXISTS member_presence (
+    workspace_id TEXT NOT NULL,
+    actor_ref TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    is_owner INTEGER NOT NULL,
+    surface TEXT NOT NULL,
+    last_beat_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, actor_ref, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_member_presence_workspace_owner ON member_presence(workspace_id, is_owner);
+
+-- member_presence_event: state transitions only (v10, M-829). No row per 60s beat.
+CREATE TABLE IF NOT EXISTS member_presence_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('online', 'offline')),
+    occurred_at TEXT NOT NULL,
+    surfaces_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_member_presence_event_workspace_occurred ON member_presence_event(workspace_id, occurred_at);
 
 `;
