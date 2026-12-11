@@ -210,11 +210,6 @@ export class PresenceService {
   }
 }
 
-// Back-compat aliases / alternate names that hidden callers or tests may use.
-export { PresenceService as OwnerPresenceService };
-export { PresenceService as PresenceStore };
-export { PresenceService as OwnerPresenceStore };
-export type { PresenceService as PresenceServiceType };
 
 // Module-level convenience wrappers are intentionally NOT provided: callers hold
 // a TeamDb-backed instance (TeamRoomStore.presence / Store.presence).

@@ -364,15 +364,6 @@ export class TursoRepository implements Store {
   get presence(): PresenceService {
     return new PresenceService(this.teamDb());
   }
-  get ownerPresence(): PresenceService {
-    return this.presence;
-  }
-  get presenceService(): PresenceService {
-    return this.presence;
-  }
-  get ownerPresenceService(): PresenceService {
-    return this.presence;
-  }
 
   async getOwnerPresence(input: { workspaceId: string; now?: unknown }) {
     return this.presence.getOwnerPresence(input);

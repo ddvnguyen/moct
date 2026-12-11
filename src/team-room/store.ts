@@ -124,9 +124,6 @@ export class TeamRoomStore {
   readonly memory: TeamMemoryStore;
   /** Owner presence (schema v10): backend-owned tables on the same connection. */
   readonly presence: PresenceService;
-  readonly ownerPresence: PresenceService;
-  readonly presenceService: PresenceService;
-  readonly ownerPresenceService: PresenceService;
 
   /** `dbPath` is reported by /team/v1/health so an operator can see which fleet.db is live. */
   constructor(
@@ -137,9 +134,6 @@ export class TeamRoomStore {
   ) {
     this.memory = new TeamMemoryStore(db, now);
     this.presence = new PresenceService(db, now);
-    this.ownerPresence = this.presence;
-    this.presenceService = this.presence;
-    this.ownerPresenceService = this.presence;
   }
   async recordHeartbeat(input: Parameters<PresenceService["recordHeartbeat"]>[0]): ReturnType<PresenceService["recordHeartbeat"]> {
     return this.presence.recordHeartbeat(input);

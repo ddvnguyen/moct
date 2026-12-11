@@ -44,7 +44,7 @@
  *                        expert; v9 writes stamp workspace_id on every record)
  */
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /**
  * Versions whose DDL ships in FLEET_SCHEMA_SQL, oldest first. FLEET_SCHEMA_SQL
@@ -53,7 +53,7 @@ export const SCHEMA_VERSION = 9;
  * (`schema_version:<n>` -> applied_at), which is how this DB records the
  * migration history. Never drop a version from this list.
  */
-export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9];
+export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9, 10];
 
 export const FLEET_SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;

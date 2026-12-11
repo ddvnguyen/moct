@@ -191,7 +191,7 @@ describe("team room — health and routing", () => {
   it("reports the v9 schema", async () => {
     const h = await startHarness();
     const body = await (await h.get("/team/v1/health")).json();
-    expect(body).toMatchObject({ ok: true, schema: 9 });
+    expect(body).toMatchObject({ ok: true, schema: 10 });
   });
 
   it("answers 404 for an unknown team route and 405 for a wrong method", async () => {

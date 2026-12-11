@@ -232,7 +232,6 @@ async function dispatch(
       clientId: requireString(body["clientId"], "clientId"),
       surface: requireString(body["surface"], "surface"),
       isOwner: requireBoolean(body["isOwner"], "isOwner"),
-      ...(body["now"] !== undefined ? { now: body["now"] } : {}),
     });
     return sendJson(res, 200, { ok: true, ...result });
   }
@@ -240,10 +239,8 @@ async function dispatch(
   if (path === "/presence") {
     if (method !== "GET") return methodNotAllowed(res);
     const workspaceId = requireString(url.searchParams.get("workspaceId"), "workspaceId");
-    const nowParam = url.searchParams.get("now");
     const result = await team.presence.getOwnerPresence({
       workspaceId,
-      ...(nowParam !== null ? { now: nowParam } : {}),
     });
     return sendJson(res, 200, { ok: true, ...result });
   }
