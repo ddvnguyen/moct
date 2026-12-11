@@ -521,4 +521,26 @@ CREATE TABLE IF NOT EXISTS team_memory_settings (
     updated_by TEXT NOT NULL
 );
 
+-- member_presence: one row per (workspace, actor, client) beat (v10, M-829).
+CREATE TABLE IF NOT EXISTS member_presence (
+    workspace_id TEXT NOT NULL,
+    actor_ref TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    is_owner INTEGER NOT NULL,
+    surface TEXT NOT NULL,
+    last_beat_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, actor_ref, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_member_presence_workspace_owner ON member_presence(workspace_id, is_owner);
+
+-- member_presence_event: state transitions only (v10, M-829). No row per 60s beat.
+CREATE TABLE IF NOT EXISTS member_presence_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('online', 'offline')),
+    occurred_at TEXT NOT NULL,
+    surfaces_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_member_presence_event_workspace_occurred ON member_presence_event(workspace_id, occurred_at);
+
 `;

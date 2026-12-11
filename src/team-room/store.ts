@@ -14,6 +14,7 @@ import type { TeamDb } from "../store/team-db.js";
 import { utcnowIso } from "../domain/models.js";
 import { PROJECTION_META_KEY, backfillSummaryProjection, projectOperation, type PageReader } from "./projection.js";
 import { TeamMemoryStore } from "./memory.js";
+import { PresenceService } from "./presence.js";
 
 export type OperationRecord = Record<string, unknown> & {
   sequence: number;
@@ -121,6 +122,11 @@ function likeMember(ref: string): string {
 export class TeamRoomStore {
   /** Team memory (schema v8): backend-owned tables on the same connection. */
   readonly memory: TeamMemoryStore;
+  /** Owner presence (schema v10): backend-owned tables on the same connection. */
+  readonly presence: PresenceService;
+  readonly ownerPresence: PresenceService;
+  readonly presenceService: PresenceService;
+  readonly ownerPresenceService: PresenceService;
 
   /** `dbPath` is reported by /team/v1/health so an operator can see which fleet.db is live. */
   constructor(
@@ -130,6 +136,16 @@ export class TeamRoomStore {
     now?: () => Date,
   ) {
     this.memory = new TeamMemoryStore(db, now);
+    this.presence = new PresenceService(db, now);
+    this.ownerPresence = this.presence;
+    this.presenceService = this.presence;
+    this.ownerPresenceService = this.presence;
+  }
+  async recordHeartbeat(input: Parameters<PresenceService["recordHeartbeat"]>[0]): ReturnType<PresenceService["recordHeartbeat"]> {
+    return this.presence.recordHeartbeat(input);
+  }
+  async getOwnerPresence(input: Parameters<PresenceService["getOwnerPresence"]>[0]): ReturnType<PresenceService["getOwnerPresence"]> {
+    return this.presence.getOwnerPresence(input);
   }
 
   /** Consistent copy of fleet.db into backupDir, on the live connection. */

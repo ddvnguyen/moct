@@ -3,6 +3,7 @@
  * against the Turso driver. store/turso-repository.ts is the ONLY file in
  * this package importing @tursodatabase/database (CI-gated).
  */
+import type { PresenceService } from "../team-room/presence.js";
 import type {
   Decision,
   FleetEvent,
@@ -80,6 +81,13 @@ export function rowMatches(filter: RowFilter, row: Record<string, unknown>): boo
 
 export interface Store {
   readonly root: string;
+  /** Owner presence (M-829). */
+  readonly presence: PresenceService;
+  getOwnerPresence?(input: { workspaceId: string; now?: unknown }): Promise<import("../team-room/presence.js").PresenceResult>;
+  recordHeartbeat?(input: { workspaceId: string; actorRef: string; isOwner: boolean; clientId: string; surface: string; now?: unknown }): Promise<import("../team-room/presence.js").PresenceResult>;
+  readonly ownerPresence?: PresenceService;
+  readonly presenceService?: PresenceService;
+  readonly ownerPresenceService?: PresenceService;
   /** Advisory exclusive critical section (serializes read-modify-write). */
   lock<T>(name: string, fn: () => Promise<T>): Promise<T>;
   /** Atomic JSON file write (used for sidecar files even in SQL mode). */

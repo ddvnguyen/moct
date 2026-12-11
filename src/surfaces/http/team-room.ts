@@ -48,6 +48,13 @@ function requireString(value: unknown, field: string): string {
   return value;
 }
 
+function requireBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new BadRequest(`${field} must be a boolean`);
+  }
+  return value;
+}
+
 function requirePositiveInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
     throw new BadRequest(`${field} must be a positive integer`);
@@ -213,6 +220,32 @@ async function dispatch(
   if (path === "/bindings") {
     if (method !== "GET") return methodNotAllowed(res);
     return getBindings(res, team, url.searchParams);
+  }
+
+  if (path === "/presence/heartbeat") {
+    if (method !== "POST") return methodNotAllowed(res);
+    const body = await readJsonBody(req);
+    if (!isPlainObject(body)) throw new BadRequest("body must be a JSON object");
+    const result = await team.presence.recordHeartbeat({
+      workspaceId: requireString(body["workspaceId"], "workspaceId"),
+      actorRef: requireString(body["actorRef"], "actorRef"),
+      clientId: requireString(body["clientId"], "clientId"),
+      surface: requireString(body["surface"], "surface"),
+      isOwner: requireBoolean(body["isOwner"], "isOwner"),
+      ...(body["now"] !== undefined ? { now: body["now"] } : {}),
+    });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (path === "/presence") {
+    if (method !== "GET") return methodNotAllowed(res);
+    const workspaceId = requireString(url.searchParams.get("workspaceId"), "workspaceId");
+    const nowParam = url.searchParams.get("now");
+    const result = await team.presence.getOwnerPresence({
+      workspaceId,
+      ...(nowParam !== null ? { now: nowParam } : {}),
+    });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (await routeMemory(req, res, team.memory, url, path, method, () => readJsonBody(req))) return;
