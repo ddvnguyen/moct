@@ -121,6 +121,40 @@ retired. `chart` counts `kept` as adopted and `rejected`/`inconclusive` as
 reverted, by verdict week (`--sim`, default `<metrics>/../../sim`).
 `compare` stays for ad-hoc single-metric or canary analysis; it is not the gate.
 
+## Shared RSI core (M-867)
+
+Adds the 6-rule pre-eval Critic, the append-only `sim/history.jsonl` ledger, the
+Harness² experience library, the `mmx-retro` bundle reader, and the `gate_judge`
+sparse-before-window fix.
+
+- `mmx-scan critic --plane dsh|office --component K --diff FILE [--sim DIR|--repo DIR]`
+  — deterministic rules 1 (no card/task leakage), 2 (no no-op/identical resolved
+  config), 4 (single `K` component vs changed paths/keys), 5 (no private
+  path/secret leakage), 6 (no `< 60m` polling, unbounded loops, or
+  `delta_C` over cap); emits the Rule 3 grader-gaming review rubric; appends
+  every outcome (including rejections) to `sim/history.jsonl`; exits non-zero
+  on rejection. Valid `K`: dsh `dsh_instructions`, `dsh_system_prompt`,
+  `dsh_guard`, `dsh_compaction`, `dsh_tools_mode`, `skill`; office `skill`,
+  `office_brief`, `office_instructions`, `memory`.
+- `mmx-scan history append|read|stall-check [--plane ...]` — RRSI ledger over
+  `sim/history.jsonl` (15 locked fields); `stall-check` reports untried `K`
+  components and sets `stall_flag` after 2 consecutive non-accepting rounds.
+- `mmx-scan experience add|list|forget|retain|rebuild-index --repo DIR` —
+  `experiences/<domain>/INDEX.md` + `entries/<id>/EXPERIENCE.md`
+  (`type: win|failure`, `cue`, `lesson`, `evidence`, `source_ref`,
+  `outcome_metrics`) plus full `harness/` snapshot; `add` requires non-empty
+  `cue`/`lesson`/`evidence`; `retain --keep id,...` prunes the rest.
+- `mmx-scan retro-bundle --issue ID|--epic ID|--pr owner/repo#n|--days N`
+  — one bounded read (issue/epic/PR/date window, wins and failures) for
+  `mmx-retro`.
+- `mmx-scan sim close-problem --sim DIR --problem P-n --reason ...` — writes the
+  immutable `P-n.closed.json` marker (now exposed in the CLI).
+- `gate_judge` now requires `>= 5` non-null days per component inside the
+  14-day before window (sparse metrics) while keeping the 14-day span,
+  `>= 10` after-cards and `>= 14` after-days; `gate --write` auto-appends
+  non-pending verdicts to `sim/history.jsonl`. `CURATOR_AGENT` is the verified
+  Architect Role UUID `ce07ea4f-...`.
+
 ## Requirements
 
 Runs inside a Multica task: uses `$MULTICA_CLI_PATH` and the run token. MOCT
