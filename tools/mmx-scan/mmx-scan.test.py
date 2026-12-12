@@ -395,4 +395,232 @@ ok = got == ["inconclusive", "kept", "rejected"]
 fail += not ok
 print(("ok  " if ok else "FAIL"), "chart reads SIM verdict files only", got)
 
+
+# --- M-867: critic, history, experience, sim close-problem, retro-bundle, sparse gate ---
+import io as _io
+
+
+def sparse_rows(non_null):
+    out = []
+    for i, d in enumerate(days(14, "2026-11-01")):
+        done = 2 if i < non_null else 0
+        out += [grow(d, "C", 3, 1, 30000, done, 4.0 if done else 0.0),
+                grow(d, "K", 3, 1, 30000, done, 4.0 if done else 0.0)]
+    for d in days(14, "2026-11-15"):
+        out += [grow(d, "C", 3, 0, 22000, 3, 6.0),
+                grow(d, "K", 3, 0, 22000, 3, 6.0)]
+    return out
+
+
+j = mod.gate_judge(sparse_rows(4), "2026-11-15", "2026-11-28")
+ok = (j["verdict"] == "pending"
+      and any("days_in_review" in r and "non-null days (< 5)" in r for r in j["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: 4 non-null before-days stays pending", j["verdict"],
+      j["reasons"] if not ok else "")
+
+j = mod.gate_judge(sparse_rows(5), "2026-11-15", "2026-11-28")
+ok = not any("non-null days (< 5)" in r for r in j["reasons"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: 5 non-null before-days clears sparse check", j["verdict"])
+
+
+good_diff = ("diff --git a/packages/guard/x.yml b/packages/guard/x.yml\n"
+             "--- a/packages/guard/x.yml\n+++ b/packages/guard/x.yml\n@@ -1 +1 @@\n-x\n+y\n")
+out = mod.critic_check("dsh", "dsh_guard", good_diff)
+ok = out["verdict"] == "pass"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: clean diff passes", out["verdict"])
+
+leak_diff = ("diff --git a/packages/guard/x.yml b/packages/guard/x.yml\n"
+             "--- a/packages/guard/x.yml\n+++ b/packages/guard/x.yml\n@@ -1 +1 @@\n-x\n+fix M-123\n")
+out = mod.critic_check("dsh", "dsh_guard", leak_diff)
+ok = out["verdict"] == "reject:rule1"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule1 card leak", out["verdict"])
+
+out = mod.critic_check("dsh", "dsh_guard", "")
+ok = out["verdict"] == "reject:rule2"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule2 empty diff", out["verdict"])
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _b = os.path.join(_d, "before.txt"); _a = os.path.join(_d, "after.txt")
+    with open(_b, "w") as fh:
+        fh.write("same\n")
+    with open(_a, "w") as fh:
+        fh.write("same\n")
+    out = mod.critic_check("dsh", "dsh_guard", good_diff, resolved_before=_b, resolved_after=_a)
+    ok = out["verdict"] == "reject:rule2"
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "critic: rule2 identical resolved config", out["verdict"])
+
+mismatch_diff = ("diff --git a/packages/compaction/x.yml b/packages/compaction/x.yml\n"
+                 "--- a/packages/compaction/x.yml\n+++ b/packages/compaction/x.yml\n@@ -1 +1 @@\n-x\n+y\n")
+out = mod.critic_check("dsh", "dsh_guard", mismatch_diff)
+ok = out["verdict"] == "reject:rule4"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule4 mismatched surface", out["verdict"])
+
+priv_diff = ("diff --git a/packages/guard/x.yml b/packages/guard/x.yml\n"
+             "--- a/packages/guard/x.yml\n+++ b/packages/guard/x.yml\n@@ -1 +1 @@\n-x\n+Knowledge_Documents/secret\n")
+out = mod.critic_check("dsh", "dsh_guard", priv_diff)
+ok = out["verdict"] == "reject:rule5"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule5 private leak", out["verdict"])
+
+poll_diff = ("diff --git a/packages/guard/x.yml b/packages/guard/x.yml\n"
+             "--- a/packages/guard/x.yml\n+++ b/packages/guard/x.yml\n@@ -1 +1 @@\n-x\n+run --after 30m\n")
+out = mod.critic_check("dsh", "dsh_guard", poll_diff)
+ok = out["verdict"] == "reject:rule6"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule6 short poll", out["verdict"])
+
+out = mod.critic_check("dsh", "dsh_guard", good_diff, delta_c=3000, max_delta_c=2000)
+ok = out["verdict"] == "reject:rule6"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "critic: rule6 delta_c breach", out["verdict"])
+
+
+hrows = [
+    {"type": "edit", "plane": "dsh", "component": "dsh_guard", "round": 1, "accepted": False,
+     "outcome": "rejected"},
+    {"type": "edit", "plane": "dsh", "component": "dsh_compaction", "round": 2, "accepted": False,
+     "outcome": "rejected"},
+]
+out = mod.history_stall(hrows, "dsh")
+ok = out["stall_flag"] is True and out["consecutive_non_accepting"] == 2
+fail += not ok
+print(("ok  " if ok else "FAIL"), "history: stall after 2 non-accepting rounds", out)
+ok = "dsh_instructions" in out["untried"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "history: untried lists remaining K components", out["untried"])
+hrows2 = [dict(hrows[0], accepted=True, outcome="kept")] + hrows[1:]
+out2 = mod.history_stall(hrows2, "dsh")
+ok = out2["stall_flag"] is False
+fail += not ok
+print(("ok  " if ok else "FAIL"), "history: accepted round clears stall", out2["stall_flag"])
+
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _repo = _d
+
+    class _A:
+        pass
+
+    a = _A()
+    a.repo = _repo
+    a.dir = "experiences"
+    a.domain = "dsh-body"
+    a.type = "win"
+    a.cue = "c"
+    a.lesson = "l"
+    a.evidence = "e"
+    a.source_ref = "M-867"
+    a.outcome_metrics = None
+    a.harness_dir = None
+    a.id = None
+    mod.experience_add(a)
+    _exp = os.path.join(_repo, "experiences", "dsh-body", "entries", "E-1", "EXPERIENCE.md")
+    _idx = os.path.join(_repo, "experiences", "dsh-body", "INDEX.md")
+    ok = os.path.isfile(_exp) and os.path.isfile(_idx)
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "experience: add writes entry + index")
+    a.id = "E-1"
+    mod.experience_forget(a)
+    ok = not os.path.exists(os.path.join(_repo, "experiences", "dsh-body", "entries", "E-1"))
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "experience: forget removes entry")
+    for _eid in ("E-2", "E-3"):
+        a2 = _A()
+        a2.repo = _repo
+        a2.dir = "experiences"
+        a2.domain = "dsh-body"
+        a2.type = "failure"
+        a2.cue = "c"
+        a2.lesson = "l"
+        a2.evidence = "e"
+        a2.source_ref = None
+        a2.outcome_metrics = None
+        a2.harness_dir = None
+        a2.id = _eid
+        mod.experience_add(a2)
+    a.keep = "E-2"
+    a.domain = "dsh-body"
+    mod.experience_retain(a)
+    ok = (not os.path.exists(os.path.join(_repo, "experiences", "dsh-body", "entries", "E-3"))
+          and os.path.exists(os.path.join(_repo, "experiences", "dsh-body", "entries", "E-2")))
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "experience: retain prunes unkept entries")
+    a.domain = None
+    mod.experience_rebuild(a)
+    ok = os.path.isfile(os.path.join(_repo, "experiences", "cross-plane", "INDEX.md"))
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "experience: rebuild-index all domains")
+
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _sim = os.path.join(_d, "sim")
+    os.makedirs(os.path.join(_sim, "problems"))
+    os.makedirs(os.path.join(_sim, "attempts"))
+
+    class _A:
+        pass
+
+    a = _A()
+    a.sim = _sim
+    a.repo = None
+    a.sim_dir = "sim"
+    a.name = "p"
+    a.root_cause = "rc"
+    a.round = 1
+    mod.sim_problem(a)
+    a2 = _A()
+    a2.sim = _sim
+    a2.repo = None
+    a2.sim_dir = "sim"
+    a2.problem = "P-1"
+    a2.reason = "fixed"
+    a2.round = 2
+    mod.sim_close_problem(a2)
+    ok = os.path.isfile(os.path.join(_sim, "problems", "P-1.closed.json"))
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "sim: close-problem writes closed marker")
+
+
+class _A:
+    pass
+
+
+a = _A()
+a.issue = a.epic = a.pr = a.days = a.out = None
+a.max_issues = 5
+a.max_comments = 5
+a.max_timeline = 5
+a.max_runs = 5
+a.max_run_messages = 1
+a.max_messages = 5
+try:
+    mod.retro_bundle(a)
+    ok = False
+except SystemExit:
+    ok = True
+fail += not ok
+print(("ok  " if ok else "FAIL"), "retro-bundle: requires exactly one mode")
+
+mod.cli = lambda args, allow_fail=False: ([{"id": "i", "identifier": "M-1", "title": "t",
+                                           "status": "todo", "assignee_id": "a",
+                                           "updated_at": "2026-12-12T00:00:00Z"}], "")
+a.days = 1
+buf = _io.StringIO()
+with redirect_stdout(buf):
+    mod.retro_bundle(a)
+try:
+    parsed = json.loads(buf.getvalue())
+    ok = parsed["mode"] == "days" and "issues" in parsed["bundle"]
+except Exception:
+    ok = False
+fail += not ok
+print(("ok  " if ok else "FAIL"), "retro-bundle: days mode produces bundle")
+
 sys.exit(1 if fail else 0)

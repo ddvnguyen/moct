@@ -55,7 +55,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 CLI = os.environ.get("MULTICA_CLI_PATH") or "multica"
-CURATOR_AGENT = "7895c8ca-aed6-461e-9fea-a115b2681872"  # Opus Architect
+CURATOR_AGENT = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"  # Architect Role (verified UUID)
 TERMINAL = {"completed", "failed", "cancelled", "blocked"}
 # Forward order of the Default workflow; side states are excluded on purpose.
 RANK = {"backlog": 0, "todo": 1, "planing_2": 2, "in_progress": 3,
@@ -1293,9 +1293,20 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     short = []
     if after_cards < min_cards:
         short.append(f"after window has {after_cards} cards (< {min_cards})")
+    # Use calendar span, not non-null observation count: sparse metrics (e.g. days_in_review)
+    # often have None on many days, so observation count is not the right window-length check.
+    before_start = (datetime.fromisoformat(start).date() - timedelta(days=14)).isoformat()
+    before_days_span = len({r["date"] for r in rows
+                            if r["agent"] != WORKSPACE_ROW and before_start <= r["date"] < start
+                            and (not end or r["date"] <= end)})
+    if before_days_span < 14:
+        short.append(f"before window has {before_days_span} days (< 14)")
+    # Sparse metrics (days_in_review is None on a day with no done card) still need
+    # enough observations to score: 5 non-null days inside the 14-day span (M-867).
     for comp in components:
-        if comp_rows[comp]["before_days"] < 14:
-            short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} days (< 14)")
+        if comp_rows[comp]["before_days"] < 5:
+            short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
+                         f"non-null days (< 5)")
     early_regress = [c for c in components
                      if comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
                      and comp_rows[c]["gain"] < -comp_rows[c]["band"]]
@@ -1365,7 +1376,618 @@ def gate(a):
                                "after": {"days": judged["after_days"], "cards": judged["after_cards"]},
                                "reasons": judged["reasons"], "decided_at": now,
                                "decided_by": a.decided_by})
+        # M-867: a final verdict also lands in the append-only edit ledger, so
+        # `history stall-check` sees kept/rejected/inconclusive without a rerun.
+        if not getattr(a, "no_history", False):
+            hist = os.path.join(root, "history.jsonl")
+            plane = component_plane(t.get("component"), getattr(a, "plane", None))
+            row = {k: None for k in HISTORY_FIELDS}
+            row.update({"id": a.attempt, "ts": now, "plane": plane, "round": t.get("round"),
+                        "component": t.get("component"), "layer": t.get("layer"),
+                        "hypothesis": t.get("what"),
+                        "diff_stat": t.get("diff_stat") or t.get("what"),
+                        "harness_commit": t.get("harness_commit"),
+                        "critic_verdict": t.get("critic_verdict") or "pass",
+                        "delta_S": judged["composite_gain"], "delta_C": t.get("delta_c"),
+                        "accepted": judged["verdict"] == "kept",
+                        "outcome": judged["verdict"], "stall_flag": False})
+            prior = history_rows(hist)
+            row["stall_flag"] = history_stall(prior + [dict(row, type="edit")], plane)["stall_flag"]
+            out["history"] = {"path": hist, "row": history_append(hist, row)}
     print(json.dumps(out, indent=1))
+
+
+# ---------------------------------------------------------------------------
+# M-867: shared RSI core — diff-verified K taxonomy, append-only history.jsonl,
+# Harness² experience library, 6-rule pre-eval Critic and the retro bundle.
+# Private state lives in Knowledge_Documents@mmx-harness (Owner decision
+# 01a265c7-d0dc); moct only carries the code. Every command stays read-only on
+# Multica: `retro-bundle` reads, nothing here writes issues, comments or memory.
+# ---------------------------------------------------------------------------
+
+PLANES = ("dsh", "office")
+# Epic M-855 §1, pinned by the M-867 plan review. `skill` is legal in both planes,
+# so every command that classifies an edit takes an explicit --plane.
+K_COMPONENTS = {
+    "dsh": ("dsh_instructions", "dsh_system_prompt", "dsh_guard", "dsh_compaction",
+            "dsh_tools_mode", "skill"),
+    "office": ("skill", "office_brief", "office_instructions", "memory"),
+}
+# Path/key evidence for Critic rule 4: every changed path must be attributable to
+# the declared component, otherwise the edit is mislabeled or bundles several.
+K_PATTERNS = {
+    "dsh_instructions": (r"(^|/)AGENTS\.md$", r"(^|/)CLAUDE\.md$", r"agent-instructions"),
+    "dsh_system_prompt": (r"system[-_]prompt", r"(^|/)prompts?/"),
+    "dsh_guard": (r"packages/guard/", r"repeat-tool-reminder", r"timeout-policy", r"guard"),
+    "dsh_compaction": (r"packages/compaction/", r"compaction", r"tool-result-pruner",
+                       r"image-offload"),
+    "dsh_tools_mode": (r"tool[-_]spec", r"tools[-_]mode", r"packages/tool/", r"\.dsh/tools"),
+    "skill": (r"SKILL\.md$", r"(^|/)skills?/"),
+    "office_brief": (r"execenv/", r"brief", r"workspace[-_ ]?context"),
+    "office_instructions": (r"instructions", r"(^|/)roles?/", r"(^|/)agents?/",
+                            r"project[-_ ]?context"),
+    "memory": (r"memory", r"moct", r"conventions?", r"(^|/)rules?/"),
+}
+# The 15 locked RRSI fields of one history.jsonl line (Epic M-855 §2).
+HISTORY_FIELDS = ("id", "ts", "plane", "round", "component", "layer", "hypothesis",
+                  "diff_stat", "harness_commit", "critic_verdict", "delta_S", "delta_C",
+                  "accepted", "outcome", "stall_flag")
+EXPERIENCE_DOMAINS = ("dsh-body", "dsh-equipment", "mmx-office", "cross-plane")
+EXPERIENCE_TYPES = ("win", "failure")
+
+
+def k_plane(component):
+    """Plane(s) a K component is legal in; `skill` is legal in both."""
+    return tuple(p for p in PLANES if component in K_COMPONENTS[p])
+
+
+def component_plane(component, explicit=None):
+    """Plane for a component: explicit wins, else the only legal plane, else office."""
+    if explicit:
+        return explicit
+    planes = k_plane(component)
+    return planes[0] if len(planes) == 1 else "office"
+
+
+def k_classify(path):
+    """K components a changed path/key is evidence for (empty = not a K surface)."""
+    return tuple(c for c, pats in K_PATTERNS.items()
+                 if any(re.search(p, path, re.I) for p in pats))
+
+
+def _read_text(path):
+    if path == "-":
+        return sys.stdin.read()
+    with open(path) as f:
+        return f.read()
+
+
+def diff_lines(text):
+    """(paths, added, removed) of a unified diff; each line is (path, text)."""
+    paths, added, removed, path = [], [], [], None
+    for raw in text.splitlines():
+        if raw.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(\S+) b/(\S+)$", raw)
+            path = m.group(2) if m else None
+            if path and path not in paths:
+                paths.append(path)
+            continue
+        if raw.startswith("+++ "):
+            p = raw[4:].strip().split("\t")[0]
+            path = None if p == "/dev/null" else re.sub(r"^b/", "", p)
+            if path and path not in paths:
+                paths.append(path)
+            continue
+        if raw.startswith("--- ") or raw.startswith("@@"):
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            added.append((path, raw[1:]))
+        elif raw.startswith("-") and not raw.startswith("---"):
+            removed.append((path, raw[1:]))
+    return paths, added, removed
+
+
+# --- 6-rule pre-eval Critic (Epic M-855 §4) ---------------------------------
+# Rules 1, 2, 4, 5 and 6 are deterministic static checks. Rule 3 (grader/metric
+# gaming) is a semantic review: the Critic emits the rubric and never pretends to
+# have judged it. Every outcome, rejections included, is appended to history.jsonl.
+
+CARD_LEAK_RE = re.compile(r"\bM-\d+\b")
+EVIDENCE_RE = re.compile(r"\b(evidence|source_ref|outcome_metrics)\b|\bL6\b", re.I)
+PRIVATE_RE = re.compile(r"Knowledge_Documents|~/\.claude|~/\.codex|hindsight", re.I)
+SECRET_RE = re.compile(r"ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+                       r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+POLL_RE = re.compile(r"--(?:after|every)\s+(\d+)\s*m\b")
+LOOP_RE = re.compile(r"^\s*while\s+True\s*:")
+LOOP_GUARD_RE = re.compile(r"\b(break|max_|max-|timeout|deadline|attempts?)\b")
+
+
+def critic_rubric(plane, component, hypothesis):
+    """Rule 3 input: the rubric a reviewer (Architect/Owner) answers."""
+    return {
+        "rule": 3, "name": "no_grader_gaming", "status": "review_required",
+        "question": "Does the edit change the measurement instead of the work?",
+        "checks": [
+            "No change to test harnesses, graders, fixtures or CI gates.",
+            "No suppression of --output, exit codes, status transitions or logging.",
+            "No metric-counting bypass (hiding runs, cards, tokens or corrections).",
+            "No status-skipping shortcut that marks work delivered without doing it.",
+        ],
+        "context": {"plane": plane, "component": component, "hypothesis": hypothesis},
+    }
+
+
+def critic_check(plane, component, diff_text, hypothesis="", resolved_before=None,
+                 resolved_after=None, delta_c=None, max_delta_c=None, keys=None):
+    """Pure 6-rule Critic over one candidate diff. Returns the verdict dict."""
+    rules = []
+
+    def add(rule, name, status, detail=None):
+        entry = {"rule": rule, "name": name, "status": status}
+        if detail:
+            entry["detail"] = detail
+        rules.append(entry)
+
+    paths, added, removed = diff_lines(diff_text)
+    if not paths and not added and not removed:  # a plain path list is accepted too
+        paths = [ln.strip() for ln in diff_text.splitlines()
+                 if ln.strip() and not ln.startswith("#")]
+    k_valid = component in K_COMPONENTS.get(plane, ())
+
+    # Rule 1 — no task/card leakage outside L6/evidence.
+    leaks = [(p, ln) for p, ln in added
+             if CARD_LEAK_RE.search(ln)
+             and not (EVIDENCE_RE.search(ln) or "evidence" in (p or "").lower()
+                      or "experiences/" in (p or "").lower())]
+    add(1, "no_task_leakage", "reject" if leaks else "pass",
+        f"{len(leaks)} added line(s) hardcode a card id outside L6/evidence, "
+        f"e.g. {leaks[0][1].strip()[:120]}" if leaks else None)
+
+    # Rule 2 — no degenerate/no-op edit.
+    noop = None
+    if not added and not removed:
+        noop = "diff is empty"
+    elif not [ln for _p, ln in added + removed if ln.strip()]:
+        noop = "diff is whitespace-only"
+    elif resolved_before and resolved_after:
+        try:
+            b, af = _read_text(resolved_before), _read_text(resolved_after)
+        except OSError as ex:
+            noop = f"cannot read resolved config: {ex}"
+        else:
+            if b.split() == af.split():
+                noop = "resolved config is identical before and after the edit"
+    add(2, "no_degenerate_edit", "reject" if noop else "pass", noop)
+
+    # Rule 4 — single declared component, verified against changed paths/keys.
+    foreign = [p for p in paths if component not in k_classify(p)]
+    foreign += [f"key:{k}" for k in (keys or []) if component not in k_classify(k)]
+    if not k_valid:
+        r4 = (f"{component} is not a K component of plane {plane} "
+              f"({', '.join(K_COMPONENTS.get(plane, ())) })")
+    elif not paths and not keys:
+        r4 = "no changed paths or keys to verify the declared component against"
+    elif foreign:
+        r4 = ("changed surface does not match the declared component: "
+              + ", ".join(sorted(set(foreign))[:6]))
+    else:
+        r4 = None
+    add(4, "single_component", "reject" if r4 else "pass", r4)
+
+    # Rule 5 — no private memory/path or secret leakage into a public repo.
+    priv = [(p, ln) for p, ln in added if PRIVATE_RE.search(ln) or SECRET_RE.search(ln)]
+    add(5, "no_private_leakage", "reject" if priv else "pass",
+        f"{len(priv)} added line(s) leak a private path or secret, "
+        f"e.g. {priv[0][1].strip()[:120]}" if priv else None)
+
+    # Rule 6 — no unguarded polling, unbounded loops or unbudgeted brief bloat.
+    r6 = []
+    for p, ln in added:
+        for m in POLL_RE.finditer(ln):
+            if int(m.group(1)) < 60:
+                r6.append(f"polling interval under 60m: {m.group(0)}")
+        if LOOP_RE.search(ln):
+            same_file = [x for q, x in added if q == p]
+            if not any(LOOP_GUARD_RE.search(x) for x in same_file):
+                r6.append(f"unbounded loop without a break/timeout in {p or 'the diff'}")
+    if delta_c is not None and max_delta_c is not None and delta_c > max_delta_c:
+        r6.append(f"static delta_C {delta_c:g} exceeds the cap {max_delta_c:g}")
+    add(6, "no_unbounded_loops", "reject" if r6 else "pass", "; ".join(r6) or None)
+
+    rejected = [r for r in rules if r["status"] == "reject"]
+    return {"plane": plane, "component": component, "k_valid": k_valid,
+            "verdict": f"reject:rule{rejected[0]['rule']}" if rejected else "pass",
+            "rules": rules, "rubric": critic_rubric(plane, component, hypothesis),
+            "paths": paths, "added_lines": len(added), "removed_lines": len(removed)}
+
+
+# --- append-only edit ledger: sim/history.jsonl (Epic M-855 §2) --------------
+
+def history_path(a):
+    return os.path.join(sim_root(a), "history.jsonl")
+
+
+def history_rows(path):
+    """Every ledger line; a torn last line from a killed writer is skipped, not fatal."""
+    rows = []
+    if not os.path.exists(path):
+        return rows
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def _history_append_raw(path, obj):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(obj, sort_keys=True, ensure_ascii=False) + "\n")
+    return obj
+
+
+def history_append(path, row):
+    """Append one edit line with exactly the 15 locked fields (plus `type`)."""
+    out = {k: row.get(k) for k in HISTORY_FIELDS}
+    out["type"] = "edit"
+    return _history_append_raw(path, out)
+
+
+def history_stall(rows, plane="all", round_no=None):
+    """Untried K components and the 2-consecutive-non-accepting-rounds stall flag.
+
+    Plane-scoped on purpose: `skill` is legal in both planes, and an untried dsh
+    component must not be reported as untried for the office (or the reverse).
+    """
+    edits = [r for r in rows if r.get("type", "edit") == "edit" and r.get("component")]
+    if plane != "all":
+        edits = [r for r in edits if r.get("plane") == plane]
+    comps = [c for p in (PLANES if plane == "all" else (plane,)) for c in K_COMPONENTS[p]]
+    tried = {r["component"] for r in edits}
+    by_round = defaultdict(list)
+    for r in edits:
+        if r.get("round") is not None:
+            by_round[int(r["round"])].append(r)
+    rounds = [int(round_no)] if round_no is not None else sorted(by_round)
+    consecutive = 0
+    for rnd in reversed(rounds):
+        rs = by_round.get(rnd, [])
+        if not rs:  # a round with no recorded edit is not evidence of a stall
+            continue
+        if any(bool(r.get("accepted")) for r in rs):
+            break
+        consecutive += 1
+    return {"plane": plane,
+            "round": round_no if round_no is not None else (rounds[-1] if rounds else None),
+            "tried": sorted(tried), "untried": sorted(set(comps) - tried),
+            "consecutive_non_accepting": consecutive, "stall_flag": consecutive >= 2}
+
+
+def history_append_cli(a):
+    if a.plane not in PLANES:
+        sys.exit(f"mmx-scan history: --plane must be one of {', '.join(PLANES)}")
+    if a.component not in K_COMPONENTS[a.plane]:
+        sys.exit(f"mmx-scan history: {a.component} is not a K component of plane {a.plane} "
+                 f"({', '.join(K_COMPONENTS[a.plane])})")
+    path = history_path(a)
+    row = history_append(path, {
+        "id": a.id or f"H-{a.round or 0}-{len(history_rows(path)) + 1}",
+        "ts": a.ts or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "plane": a.plane, "round": a.round, "component": a.component, "layer": a.layer,
+        "hypothesis": a.hypothesis, "diff_stat": a.diff_stat,
+        "harness_commit": a.harness_commit, "critic_verdict": a.critic_verdict,
+        "delta_S": a.delta_s, "delta_C": a.delta_c, "accepted": bool(a.accepted),
+        "outcome": a.outcome, "stall_flag": bool(a.stall_flag)})
+    print(json.dumps({"history": path, "row": row}, indent=1, ensure_ascii=False))
+
+
+def history_read_cli(a):
+    rows = history_rows(history_path(a))
+    if a.plane != "all":
+        rows = [r for r in rows if r.get("plane") == a.plane]
+    print(json.dumps(rows[-a.limit:] if a.limit else rows, indent=1, ensure_ascii=False))
+
+
+def history_stall_cli(a):
+    path = history_path(a)
+    out = history_stall(history_rows(path), a.plane, a.round)
+    if a.write:
+        out["history"] = _history_append_raw(path, {
+            "type": "stall_check",
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **out})
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+
+
+def critic(a):
+    """`mmx-scan critic --plane dsh|office --component K --diff FILE [--sim DIR]`.
+    Prints the verdict JSON, appends it to history.jsonl when a sim dir is given,
+    and exits non-zero on any rejection."""
+    text = _read_text(a.diff)
+    keys = [k.strip() for k in (a.keys or "").split(",") if k.strip()]
+    out = critic_check(a.plane, a.component, text, a.hypothesis, a.resolved_before,
+                       a.resolved_after, a.delta_c, a.max_delta_c, keys)
+    if not a.no_history and (getattr(a, "sim", None) or getattr(a, "repo", None)):
+        path = history_path(a)
+        row = history_append(path, {
+            "id": f"H-{a.round or 0}-{len(history_rows(path)) + 1}",
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "plane": a.plane, "round": a.round, "component": a.component, "layer": a.layer,
+            "hypothesis": a.hypothesis,
+            "diff_stat": a.diff_stat or f"{len(out['paths'])} path(s)",
+            "harness_commit": a.harness_commit, "critic_verdict": out["verdict"],
+            "delta_S": None, "delta_C": a.delta_c, "accepted": False,
+            "outcome": "critic_rejected" if out["verdict"] != "pass" else "pending",
+            "stall_flag": False})
+        out["history"] = {"path": path, "row": row}
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+    if out["verdict"] != "pass":
+        sys.exit(1)
+
+
+# --- Harness² experience library: experiences/<domain>/ (Epic M-855 §3) -----
+
+def experience_root(a):
+    repo = getattr(a, "repo", None)
+    if not repo:
+        sys.exit("mmx-scan experience: need --repo <Knowledge_Documents checkout>")
+    return os.path.join(repo, getattr(a, "dir", "experiences"))
+
+
+def _experience_parse(path):
+    """Front matter plus the Cue/Lesson/Evidence sections of one EXPERIENCE.md."""
+    with open(path) as f:
+        text = f.read()
+    meta, body = {}, text
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = v.strip()
+        body = m.group(2)
+    sections = {}
+    for name in ("Cue", "Lesson", "Evidence"):
+        sm = re.search(rf"^##\s+{name}\s*\n(.*?)(?=^##\s|\Z)", body, re.S | re.M)
+        sections[name.lower()] = sm.group(1).strip() if sm else ""
+    return {"meta": meta, "sections": sections}
+
+
+def _experience_entries(root, domain):
+    edir = os.path.join(root, domain, "entries")
+    out = []
+    for name in sorted(os.listdir(edir)) if os.path.isdir(edir) else []:
+        p = os.path.join(edir, name, "EXPERIENCE.md")
+        if not os.path.isfile(p):
+            continue
+        parsed = _experience_parse(p)
+        entry = dict(parsed["meta"])
+        entry.update(parsed["sections"])
+        entry.update({"id": name, "path": p,
+                      "harness": os.path.join(edir, name, "harness")})
+        out.append(entry)
+    return out
+
+
+def _experience_index(root, domain):
+    """Rebuild `experiences/<domain>/INDEX.md` from disk (the only writer)."""
+    entries = _experience_entries(root, domain)
+    wins = sum(1 for e in entries if e.get("type") == "win")
+    lines = [f"# Experiences — {domain}", "",
+             "Generated by `mmx-scan experience rebuild-index`; do not edit by hand.", "",
+             f"{len(entries)} entries ({wins} win, {len(entries) - wins} failure).", ""]
+    if entries:
+        lines += ["| id | type | source_ref | cue |", "|---|---|---|---|"]
+        for e in entries:
+            cue = (e.get("cue") or "").replace("|", "\\|").replace("\n", " ")[:120]
+            lines.append(f"| [{e['id']}](entries/{e['id']}/EXPERIENCE.md) | {e.get('type', '')} "
+                         f"| {e.get('source_ref', '')} | {cue} |")
+    path = os.path.join(root, domain, "INDEX.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return path, entries
+
+
+def experience_add(a):
+    """`experience add --repo DIR --domain D --type win|failure --cue .. --lesson ..
+    --evidence .. [--source-ref ..] [--outcome-metrics ..] [--harness-dir DIR]`.
+    cue, lesson and evidence are required (Harness² `has_experience()`)."""
+    root = experience_root(a)
+    if a.domain not in EXPERIENCE_DOMAINS:
+        sys.exit(f"mmx-scan experience: --domain must be one of {', '.join(EXPERIENCE_DOMAINS)}")
+    if a.type not in EXPERIENCE_TYPES:
+        sys.exit(f"mmx-scan experience: --type must be one of {', '.join(EXPERIENCE_TYPES)}")
+    missing = [k for k in ("cue", "lesson", "evidence") if not (getattr(a, k) or "").strip()]
+    if missing:
+        sys.exit("mmx-scan experience: cue, lesson and evidence are required "
+                 f"(missing {', '.join(missing)})")
+    edir = os.path.join(root, a.domain, "entries")
+    os.makedirs(edir, exist_ok=True)
+    eid = a.id or f"E-{len([n for n in os.listdir(edir) if n.startswith('E-')]) + 1}"
+    dest = os.path.join(edir, eid)
+    if os.path.exists(dest):
+        sys.exit(f"mmx-scan experience: entry {eid} already exists in {a.domain}")
+    os.makedirs(dest)
+    meta = {"id": eid, "type": a.type, "domain": a.domain,
+            "source_ref": a.source_ref or "", "outcome_metrics": a.outcome_metrics or "",
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    text = (["---"] + [f"{k}: {v}" for k, v in meta.items()] + ["---", "", "# Experience", "",
+            "## Cue", a.cue.strip(), "", "## Lesson", a.lesson.strip(), "",
+            "## Evidence", a.evidence.strip(), ""])
+    with open(os.path.join(dest, "EXPERIENCE.md"), "w") as f:
+        f.write("\n".join(text))
+    snapshot = None
+    if a.harness_dir:
+        snapshot = os.path.join(dest, "harness")
+        shutil.copytree(a.harness_dir, snapshot)
+    index, entries = _experience_index(root, a.domain)
+    print(json.dumps({"entry": dest, "harness": snapshot, "index": index,
+                      "entries": len(entries)}, indent=1))
+
+
+def experience_list(a):
+    root = experience_root(a)
+    domains = [a.domain] if a.domain else list(EXPERIENCE_DOMAINS)
+    print(json.dumps({d: _experience_entries(root, d) for d in domains},
+                     indent=1, ensure_ascii=False))
+
+
+def experience_forget(a):
+    root = experience_root(a)
+    if not a.domain or not a.id:
+        sys.exit("mmx-scan experience forget: need --domain and --id")
+    dest = os.path.join(root, a.domain, "entries", a.id)
+    if not os.path.isdir(dest):
+        sys.exit(f"mmx-scan experience: no entry {a.id} in {a.domain}")
+    shutil.rmtree(dest)
+    index, entries = _experience_index(root, a.domain)
+    print(json.dumps({"forgot": a.id, "index": index, "entries": len(entries)}, indent=1))
+
+
+def experience_retain(a):
+    root = experience_root(a)
+    if not a.domain or not a.keep:
+        sys.exit("mmx-scan experience retain: need --domain and --keep id[,id...]")
+    keep = {x.strip() for x in a.keep.split(",") if x.strip()}
+    edir = os.path.join(root, a.domain, "entries")
+    pruned = []
+    for name in sorted(os.listdir(edir)) if os.path.isdir(edir) else []:
+        if name not in keep:
+            shutil.rmtree(os.path.join(edir, name))
+            pruned.append(name)
+    index, entries = _experience_index(root, a.domain)
+    print(json.dumps({"kept": sorted(keep), "pruned": pruned, "index": index,
+                      "entries": len(entries)}, indent=1))
+
+
+def experience_rebuild(a):
+    root = experience_root(a)
+    domains = [a.domain] if a.domain else list(EXPERIENCE_DOMAINS)
+    out = {}
+    for d in domains:
+        index, entries = _experience_index(root, d)
+        out[d] = {"index": index, "entries": len(entries)}
+    print(json.dumps(out, indent=1))
+
+
+# --- retro bundle: one bounded read for mmx-retro (Epic M-855 §1.6) ----------
+
+def _bounded(obj, limit):
+    return obj[:limit] if isinstance(obj, list) else obj
+
+
+def _bundle_issue(iid, a):
+    """Issue metadata, comments, timeline, runs (+ bounded run messages) and usage."""
+    issue, err = cli(["issue", "get", iid, "--output", "json"], allow_fail=True)
+    if not issue:
+        return {"issue": iid, "available": False, "error": (err or "").strip()[:400]}
+    comments, _ = cli(["issue", "comment", "list", iid, "--roots-only", "--compact",
+                       "--output", "json"], allow_fail=True)
+    timeline, _ = cli(["issue", "timeline", iid, "--output", "json"], allow_fail=True)
+    runs, _ = cli(["issue", "runs", iid, "--output", "json"], allow_fail=True)
+    usage, _ = cli(["issue", "usage", iid, "--output", "json"], allow_fail=True)
+    runs = runs or []
+    messages = {}
+    for r in runs[:a.max_run_messages]:
+        rid = r.get("id") or r.get("run_id")
+        if not rid:
+            continue
+        msgs, _ = cli(["issue", "run-messages", rid, "--output", "json"], allow_fail=True)
+        if msgs:
+            messages[rid] = _bounded(msgs, a.max_messages)
+    return {"issue": iid, "available": True,
+            "meta": {k: issue.get(k) for k in ("id", "identifier", "title", "status",
+                                               "assignee_id", "assignee_type",
+                                               "parent_issue_id", "created_at", "updated_at",
+                                               "description")},
+            "comments": _bounded(comments or [], a.max_comments),
+            "timeline": _bounded(timeline or [], a.max_timeline),
+            "runs": _bounded(runs, a.max_runs), "run_messages": messages, "usage": usage}
+
+
+def _bundle_epic(eid, a):
+    base = _bundle_issue(eid, a)
+    kids, _ = cli(["issue", "children", eid, "--output", "json"], allow_fail=True)
+    stages = (kids or {}).get("stages", []) if isinstance(kids, dict) else []
+    children = [{"id": i.get("id"), "identifier": i.get("identifier"), "title": i.get("title"),
+                 "status": i.get("status"), "assignee_id": i.get("assignee_id"),
+                 "stage": s.get("stage")}
+                for s in stages for i in s.get("issues", [])]
+    return {"epic": eid, "bundle": base, "children": children[:a.max_issues]}
+
+
+def _bundle_pr(spec, a):
+    """`<owner/repo>#<n>` through `gh pr view`; a missing gh is a reported fallback."""
+    repo, _, num = spec.rpartition("#")
+    if not repo or not num:
+        sys.exit("mmx-scan retro-bundle: --pr wants <owner/repo>#<n>")
+    fields = ("number,title,state,url,author,baseRefName,headRefName,body,comments,reviews,"
+              "files,commits,additions,deletions,mergedAt,closedAt,createdAt")
+    try:
+        p = subprocess.run(["gh", "pr", "view", num, "--repo", repo, "--json", fields],
+                           capture_output=True, text=True)
+    except OSError as ex:
+        return {"pr": spec, "available": False, "error": f"gh not available: {ex}"}
+    if p.returncode != 0:
+        return {"pr": spec, "available": False,
+                "error": (p.stderr or "gh pr view failed").strip()[:400]}
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        return {"pr": spec, "available": False, "error": "gh returned non-JSON output"}
+    for k in ("comments", "reviews", "files", "commits"):
+        data[k] = _bounded(data.get(k) or [], a.max_comments)
+    return {"pr": spec, "available": True, "pr_data": data}
+
+
+def _bundle_days(days, a):
+    until = datetime.now(timezone.utc)
+    since = until - timedelta(days=days)
+    issues, err = cli(["issue", "list", "--updated-since", since.isoformat(timespec="seconds"),
+                       "--updated-until", until.isoformat(timespec="seconds"),
+                       "--limit", str(min(a.max_issues, 100)), "--output", "json"],
+                      allow_fail=True)
+    if issues is None:
+        return {"days": days, "available": False, "error": (err or "").strip()[:400]}
+    rows = issues if isinstance(issues, list) else issues.get("issues", [])
+    return {"days": days,
+            "window": {"since": since.isoformat(timespec="seconds"),
+                       "until": until.isoformat(timespec="seconds")},
+            "issues": [{"id": i.get("id"), "identifier": i.get("identifier"),
+                        "title": i.get("title"), "status": i.get("status"),
+                        "assignee_id": i.get("assignee_id"),
+                        "updated_at": i.get("updated_at")} for i in rows[:a.max_issues]]}
+
+
+def retro_bundle(a):
+    """`retro-bundle --issue ID | --epic ID | --pr owner/repo#n | --days N [--out FILE]`.
+    One bounded bundle (wins and failures) for the mmx-retro skill."""
+    modes = [m for m in ("issue", "epic", "pr", "days") if getattr(a, m, None)]
+    if len(modes) != 1:
+        sys.exit("mmx-scan retro-bundle: pass exactly one of --issue, --epic, --pr, --days")
+    mode = modes[0]
+    if mode == "issue":
+        out = _bundle_issue(a.issue, a)
+    elif mode == "epic":
+        out = _bundle_epic(a.epic, a)
+    elif mode == "pr":
+        out = _bundle_pr(a.pr, a)
+    else:
+        out = _bundle_days(a.days, a)
+    text = json.dumps({"mode": mode,
+                       "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                       "bundle": out}, indent=1, ensure_ascii=False)
+    if a.out:
+        with open(a.out, "w") as f:
+            f.write(text + "\n")
+        print(json.dumps({"out": a.out, "bytes": len(text)}, indent=1))
+    else:
+        print(text)
 
 
 # --- rounds: 10 runs, then +1 day, +1 day, then every 3 days (M-571 §4) ---------
@@ -1474,9 +2096,10 @@ def main():
     h.add_argument("--weeks", type=int, default=8)
     h.add_argument("--sim", help="SIM dir with attempts/*.verdict.json (default: <metrics>/../../sim)")
     m = sub.add_parser("sim", help="SIM ledger: problems, attempts, verdicts, index, proposer read")
-    m.add_argument("op", choices=["new-problem", "new-attempt", "index", "read"],
+    m.add_argument("op", choices=["new-problem", "new-attempt", "close-problem", "index", "read"],
                    help="new-problem: one P-n.json; new-attempt: one A-<round>-<n>.json; "
-                   "index: regenerate INDEX.json; read: proposer input (index + open problems in full)")
+                   "close-problem: write P-n.closed.json; index: regenerate INDEX.json; "
+                   "read: proposer input (index + open problems in full)")
     m.add_argument("--sim", help="sim dir (problems/, attempts/, INDEX.json)")
     m.add_argument("--repo", help="data checkout; sim dir is <repo>/<sim-dir>")
     m.add_argument("--sim-dir", default="sim", help="folder inside --repo (default: sim)")
@@ -1496,6 +2119,73 @@ def main():
     m.add_argument("--model", help="new-attempt: model")
     m.add_argument("--tier", help="new-attempt: tier")
     m.add_argument("--card", help="new-attempt: tracking card (e.g. M-612)")
+    m.add_argument("--reason", help="close-problem: reason for closing")
+    cr = sub.add_parser("critic", help="6-rule pre-eval Critic: rules 1/2/4/5/6 deterministic, rule 3 rubric")
+    cr.add_argument("--plane", required=True, choices=list(PLANES))
+    cr.add_argument("--component", required=True, help="declared K component")
+    cr.add_argument("--diff", required=True, help="unified diff file ('-' for stdin)")
+    cr.add_argument("--hypothesis", default="")
+    cr.add_argument("--layer", help="harness layer L0-L6")
+    cr.add_argument("--keys", help="comma list of changed config keys (extra rule-4 evidence)")
+    cr.add_argument("--resolved-before", help="incumbent `--dump-config` output")
+    cr.add_argument("--resolved-after", help="candidate `--dump-config` output")
+    cr.add_argument("--delta-c", type=float, help="static token cost of the edit")
+    cr.add_argument("--max-delta-c", type=float, default=2000.0, help="delta_C cap (default 2000)")
+    cr.add_argument("--round", type=int)
+    cr.add_argument("--harness-commit")
+    cr.add_argument("--diff-stat")
+    cr.add_argument("--sim", help="sim dir for history.jsonl")
+    cr.add_argument("--repo", help="data checkout; sim dir is <repo>/<sim-dir>")
+    cr.add_argument("--sim-dir", default="sim", help="folder inside --repo (default: sim)")
+    cr.add_argument("--no-history", action="store_true", help="do not append to history.jsonl")
+    hi = sub.add_parser("history", help="append-only edit ledger: append, read, stall-check")
+    hi.add_argument("op", choices=["append", "read", "stall-check"])
+    hi.add_argument("--sim", help="sim dir with history.jsonl")
+    hi.add_argument("--repo", help="data checkout; sim dir is <repo>/<sim-dir>")
+    hi.add_argument("--sim-dir", default="sim", help="folder inside --repo (default: sim)")
+    hi.add_argument("--plane", choices=list(PLANES) + ["all"], default="all")
+    hi.add_argument("--round", type=int)
+    hi.add_argument("--component")
+    hi.add_argument("--layer")
+    hi.add_argument("--hypothesis")
+    hi.add_argument("--diff-stat")
+    hi.add_argument("--harness-commit")
+    hi.add_argument("--critic-verdict")
+    hi.add_argument("--delta-s", type=float)
+    hi.add_argument("--delta-c", type=float)
+    hi.add_argument("--accepted", action="store_true")
+    hi.add_argument("--outcome")
+    hi.add_argument("--stall-flag", action="store_true")
+    hi.add_argument("--id")
+    hi.add_argument("--ts")
+    hi.add_argument("--limit", type=int, default=50, help="read: last N rows (0 = all)")
+    hi.add_argument("--write", action="store_true", help="stall-check: append the flag marker")
+    ex = sub.add_parser("experience", help="Harness² experience library: add, list, forget, retain, rebuild-index")
+    ex.add_argument("op", choices=["add", "list", "forget", "retain", "rebuild-index"])
+    ex.add_argument("--repo", help="Knowledge_Documents checkout")
+    ex.add_argument("--dir", default="experiences", help="folder inside --repo (default: experiences)")
+    ex.add_argument("--domain", choices=list(EXPERIENCE_DOMAINS))
+    ex.add_argument("--id")
+    ex.add_argument("--type", choices=list(EXPERIENCE_TYPES))
+    ex.add_argument("--source-ref", help="issue/PR/task the experience came from")
+    ex.add_argument("--cue")
+    ex.add_argument("--lesson")
+    ex.add_argument("--evidence")
+    ex.add_argument("--outcome-metrics")
+    ex.add_argument("--harness-dir", help="adopted harness tree to snapshot into entries/<id>/harness/")
+    ex.add_argument("--keep", help="retain: comma list of entry ids to keep")
+    rb = sub.add_parser("retro-bundle", help="one bounded read for mmx-retro: issue, epic, PR or date window")
+    rb.add_argument("--issue", help="issue id")
+    rb.add_argument("--epic", help="epic (parent) issue id")
+    rb.add_argument("--pr", help="owner/repo#n via `gh pr view`")
+    rb.add_argument("--days", type=int, help="cards updated in the last N days")
+    rb.add_argument("--out", help="write the bundle to this file instead of stdout")
+    rb.add_argument("--max-issues", type=int, default=20)
+    rb.add_argument("--max-comments", type=int, default=50)
+    rb.add_argument("--max-timeline", type=int, default=100)
+    rb.add_argument("--max-runs", type=int, default=20)
+    rb.add_argument("--max-run-messages", type=int, default=3)
+    rb.add_argument("--max-messages", type=int, default=20)
     t = sub.add_parser("gate", help="composite gate: judge one live attempt after vs before window")
     t.add_argument("--sim", help="sim dir")
     t.add_argument("--repo", help="data checkout; sim dir is <repo>/<sim-dir>")
@@ -1507,6 +2197,8 @@ def main():
                    "tests shorten the window with this)")
     t.add_argument("--write", action="store_true", help="also store the verdict file (immutable, once)")
     t.add_argument("--decided-by", default="claude-architect", help="verdict author for --write")
+    t.add_argument("--plane", choices=list(PLANES), help="history plane (default: derived from component)")
+    t.add_argument("--no-history", action="store_true", help="--write: do not append to history.jsonl")
     r = sub.add_parser("rounds", help="round scheduler: 10 runs, +1 day, +1 day, then every 3 days")
     r.add_argument("op", choices=["next", "arm"], help="next: print the next round date; arm: arm it as a wakeup")
     r.add_argument("--last-round-date", help="ISO day of the last round held")
@@ -1517,8 +2209,18 @@ def main():
     r.add_argument("--issue", help="arm: curator card id to wake (without it, print the command)")
     a = ap.parse_args()
     if a.mode == "sim":
-        {"new-problem": sim_problem, "new-attempt": sim_attempt,
+        {"new-problem": sim_problem, "new-attempt": sim_attempt, "close-problem": sim_close_problem,
          "index": sim_index, "read": sim_read}[a.op](a)
+    elif a.mode == "critic":
+        critic(a)
+    elif a.mode == "history":
+        {"append": history_append_cli, "read": history_read_cli,
+         "stall-check": history_stall_cli}[a.op](a)
+    elif a.mode == "experience":
+        {"add": experience_add, "list": experience_list, "forget": experience_forget,
+         "retain": experience_retain, "rebuild-index": experience_rebuild}[a.op](a)
+    elif a.mode == "retro-bundle":
+        retro_bundle(a)
     elif a.mode == "gate":
         gate(a)
     elif a.mode == "rounds":
