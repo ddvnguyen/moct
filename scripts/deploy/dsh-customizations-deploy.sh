@@ -90,6 +90,40 @@ printf '%s' "$PLUGINS_SHA" | grep -Eq '^[0-9a-f]{7,40}$' \
   || die "PLUGINS_SHA is not a commit sha: '$PLUGINS_SHA'"
 PLUGINS_SHORT_SHA="$(printf '%s' "$PLUGINS_SHA" | cut -c1-7)"
 
+# The runtime version the profile's @deepseek-ai/dsh-* overrides must match:
+# the profile pins the core packages in its pnpm-workspace.yaml overrides,
+# and a stale pin (e.g. rc.3 against an rc.5 runtime) shadows the runtime
+# with incompatible copies that disable every plugin row at boot. Read it
+# from the runtime being deployed, never hard-coded.
+#
+# DSH_RUNTIME_VERSION  the exact version the deploy ships (default: read
+#                   from the runtime checkout's root package.json).
+# DSH_RUNTIME_ROOT     the runtime checkout the deploy ships (default: the
+#                   harness sibling under DSH_HARNESS_DIR, which in the lane
+#                   workflow IS the product checkout at the deployed sha).
+resolve_runtime_version() { # $1 = explicit version or empty
+  if [ -n "${1:-}" ]; then
+    printf '%s' "$1"
+    return 0
+  fi
+  local root="" v=""
+  # NOTE: the script's own REPO_ROOT is the TRAIN owner (this repo), whose
+  # package.json version is unrelated to the DSH runtime - it must never be
+  # a candidate here. The runtime is the harness checkout the deploy ships:
+  # DSH_RUNTIME_ROOT when the workflow names it, else the harness sibling
+  # the plugins repo compiles against (which in the lane workflow IS the
+  # product checkout at the deployed sha).
+  for root in "${DSH_RUNTIME_ROOT:-}" "$PLUGINS_ROOT/../${DSH_HARNESS_DIR:-deepseek-harness}"; do
+    [ -n "$root" ] && [ -f "$root/package.json" ] || continue
+    v="$(node -p "require('$root/package.json').version" 2>/dev/null || true)"
+    if [ -n "$v" ]; then
+      printf '%s' "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
 DSH_ROOT="${DSH_ROOT:-/mnt/workspace/clouds/dsh-$LANE}"
 PROFILE_DIR="${PROFILE_DIR:-$DSH_ROOT/data/home/profiles/web}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$DSH_ROOT/artifacts}"
@@ -144,12 +178,12 @@ read_manifest() {
     const repo = (m.repos || [])[0];
     if (!repo) { console.error("manifest has no repos[] entry"); process.exit(2); }
     for (const p of repo.packages || []) console.log(`${p.name}\t${p.dir}`);
-    for (const patch of m.patches || []) console.log(`#PATCH\t${patch.target}\t${patch.script}`);
+    for (const patch of m.patches || []) console.log(`#PATCH\t${patch.target}\t${patch.script}\t${patch.maxVersionExclusive || "-"}`);
   ' "$MANIFEST"
 }
 
 MANIFEST_LINES="$(read_manifest)" || die "manifest is unreadable: $MANIFEST"
-PATCH_LINES="$(printf '%s\n' "$MANIFEST_LINES" | awk -F'\t' '$1=="#PATCH" && NF==3 { print $2 "\t" $3 }')"
+PATCH_LINES="$(printf '%s\n' "$MANIFEST_LINES" | awk -F'\t' '$1=="#PATCH" && NF==4 { print $2 "\t" $3 "\t" $4 }')"
 PKG_LINES="$(printf '%s\n' "$MANIFEST_LINES" | awk -F'\t' '$1!="#PATCH" && NF==2')"
 [ -n "$PKG_LINES" ] || die "manifest lists no packages"
 [ -n "$PATCH_LINES" ] || die "the manifest names no patches"
@@ -167,9 +201,9 @@ done <<< "$PKG_LINES"
 # The appliers are owned by the plugins repo; their paths are relative to
 # that checkout.
 PATCH_APPLIERS=""
-while IFS=$'\t' read -r target script; do
+while IFS=$'\t' read -r target script below; do
   [ -n "${target:-}" ] || continue
-  PATCH_APPLIERS="${PATCH_APPLIERS}${target}	${PLUGINS_ROOT}/${script}
+  PATCH_APPLIERS="${PATCH_APPLIERS}${target}	${PLUGINS_ROOT}/${script}	${below}
 "
 done <<< "$PATCH_LINES"
 
@@ -179,10 +213,28 @@ log "profile: $PROFILE_DIR"
 log "artifacts: $ARTIFACTS_DIR"
 log "packages: $(printf '%s\n' "$PKG_LINES" | cut -f1 | tr '\n' ' ')"
 log "patches:"
-while IFS=$'\t' read -r target applier; do
+while IFS=$'\t' read -r target applier below; do
   [ -n "${target:-}" ] || continue
-  log "  $target <- $applier"
+  log "  $target <- $applier (only below ${below:--})"
 done <<< "$PATCH_APPLIERS"
+# The runtime version the profile's overrides must match (exact, never a
+# range): the DSH_RUNTIME_VERSION env wins, otherwise the version of the
+# runtime checkout being deployed (DSH_RUNTIME_ROOT first, the harness
+# sibling second). DRY_RUN resolves it too, but only to PRINT the plan:
+# require_path is soft in a rehearsal and the checkout may be absent, so an
+# unresolvable version is reported instead of dying.
+if [ -n "${DSH_RUNTIME_VERSION:-}" ]; then
+  RUNTIME_VERSION="$DSH_RUNTIME_VERSION"
+elif ! RUNTIME_VERSION="$(resolve_runtime_version "")"; then
+  # No explicit version and no checkout to read it from (a test fixture or a
+  # rehearsal without the product checkout): leave it empty. sync_overrides
+  # treats an empty version as "no runtime pins to sync" when the profile
+  # carries no @deepseek-ai/dsh-* overrides, and dies loudly otherwise - an
+  # unknown runtime must never silently skip the sync of real pins.
+  RUNTIME_VERSION=""
+  warn "the runtime version is unknown (no DSH_RUNTIME_VERSION and no checkout to read it from) - the overrides sync runs only if the profile pins @deepseek-ai/dsh-* packages"
+fi
+[ -z "${RUNTIME_VERSION:-}" ] || log "runtime version: $RUNTIME_VERSION"
 
 # --- build and pack (definitions) -------------------------------------------
 # The plugins repo is a pnpm workspace whose root build script compiles the
@@ -191,7 +243,7 @@ done <<< "$PATCH_APPLIERS"
 # npm pack, so the tarball is exactly what the lane installs.
 install_deps() {
   log "installing the plugins repo dependencies (pnpm install --frozen-lockfile)"
-  ( cd "$PLUGINS_ROOT" && pnpm install --frozen-lockfile ) || die "pnpm install failed in $PLUGINS_ROOT"
+  ( cd "$PLUGINS_ROOT" && pnpm install --frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) || die "pnpm install failed in $PLUGINS_ROOT"
 }
 
 # The profile's lockfile pins the integrity of every installed tarball. A
@@ -210,7 +262,7 @@ install_deps() {
 # again. Dropping the importer's entry instead leaves its `specifier:` and
 # `version:` lines orphaned under `dependencies:`, which is a lockfile pnpm
 # cannot read (pnpm 11 fails on it with "Cannot read properties of undefined").
-strip_lock_entries() { # $1 = lockfile path
+strip_lock_entries() { # $1 = lockfile path; $2 = optional extra package names (JSON array) to strip as well
   node -e '
     const fs = require("node:fs");
     const [lockPath, namesJson] = process.argv.slice(1);
@@ -229,8 +281,32 @@ strip_lock_entries() { # $1 = lockfile path
       }
       const trimmed = line.trim();
       // A top-level section header: "packages:", "snapshots:", "importers:".
-      if (/^[A-Za-z][A-Za-z0-9_-]*:\s*$/.test(trimmed)) {
+      // Top-level means flush left: a nested "peerDependencies:" value line
+      // inside an entry must not flip the section, or every entry after it is
+      // silently skipped (that is what happened to the dshmarket entries).
+      if (/^[A-Za-z][A-Za-z0-9_-]*:\s*$/.test(line)) {
         section = trimmed.slice(0, -1);
+        out.push(line);
+        continue;
+      }
+      if (section === "importers") {
+        let impKey = null;
+        const impTrimmed = trimmed;
+        if (impTrimmed.startsWith("'"'"'")) {
+          const first = impTrimmed.indexOf("'"'"'");
+          const last = impTrimmed.lastIndexOf("'"'"'");
+          if (last > first && impTrimmed.slice(last + 1).trim() === ":") impKey = impTrimmed.slice(first + 1, last);
+        } else {
+          const colon = impTrimmed.indexOf(":");
+          if (colon > 0 && impTrimmed.slice(colon + 1).trim() === "") impKey = impTrimmed.slice(0, colon).trim();
+        }
+        if (impKey !== null && names.has(impKey)) {
+          const indent = line.length - line.trimStart().length;
+          dropIndent = indent;
+          removed++;
+          console.log("removed the stale lockfile entry " + impKey);
+          continue;
+        }
         out.push(line);
         continue;
       }
@@ -243,11 +319,18 @@ strip_lock_entries() { # $1 = lockfile path
         const first = trimmed.indexOf("'"'"'");
         const last = trimmed.lastIndexOf("'"'"'");
         if (last > first) key = trimmed.slice(first + 1, last);
-      } else if (trimmed.startsWith("@ddvnguyen/")) {
+      } else if (trimmed.startsWith("@ddvnguyen/") || /^[A-Za-z@][^:@\s]*@\d/.test(trimmed)) {
         key = trimmed.replace(/:$/, "");
       }
       if (key !== null) {
-        const base = key.split("@file:")[0];
+        let base = key.split("@file:")[0];
+        // npm entries key as name@version, optionally followed by a peer
+        // group (name@version(peer@1.0)) - drop that suffix to get the name
+        // the caller asked for. The names-set check below is the real guard
+        // against matching anything else in these sections.
+        const paren = base.indexOf("(");
+        if (paren !== -1) base = base.slice(0, paren);
+        if (!base.includes("@file:")) base = base.replace(/@\d[^:]*$/, "");
         if (names.has(base)) {
           const indent = line.length - line.trimStart().length;
           dropIndent = indent;
@@ -261,15 +344,16 @@ strip_lock_entries() { # $1 = lockfile path
     fs.writeFileSync(lockPath, out.join("\n"));
     console.log("removed " + removed + " stale lockfile entries");
   ' "$1" "$(printf '%s\n' "$PACKED" | node -e '
+    const extra = process.argv[1] ? JSON.parse(process.argv[1]) : [];
+    const out = new Set(extra);
     let s = "";
     process.stdin.on("data", d => s += d).on("end", () => {
-      const out = [];
       for (const line of s.trim().split("\n")) {
         const [name] = line.split("\t");
-        if (name) out.push(name);
+        if (name) out.add(name);
       }
-      process.stdout.write(JSON.stringify(out));
-    });')"
+      process.stdout.write(JSON.stringify([...out]));
+    });' "${2:-}")"
 }
 
 # The plugins repo compiles against a sibling `deepseek-harness` checkout: its
@@ -390,15 +474,20 @@ if [ "$DRY_RUN" = "1" ]; then
     log "would build and pack $name from $PLUGINS_ROOT/$dir into $ARTIFACTS_DIR as <name>-<version>-$PLUGINS_SHORT_SHA.tgz"
   done <<< "$PKG_LINES"
   log "would write the build info (plugins $PLUGINS_SHORT_SHA) into every artifact"
-  log "would snapshot $PROFILE_DIR/package.json and pnpm-lock.yaml into $DSH_ROOT/data/backups/customizations-<timestamp>/"
+  log "would snapshot $PROFILE_DIR/package.json, pnpm-workspace.yaml and pnpm-lock.yaml into $DSH_ROOT/data/backups/customizations-<timestamp>/"
+  if [ -n "$RUNTIME_VERSION" ]; then
+    log "would sync the @deepseek-ai/dsh-* overrides in $PROFILE_DIR/pnpm-workspace.yaml to $RUNTIME_VERSION"
+  fi
   log "would rewrite the file: dependencies of: $(printf '%s\n' "$PKG_LINES" | cut -f1 | tr '\n' ' ')"
   log "would REMOVE the obsolete @ddvnguyen/* profile dependencies that the manifest does not list"
   log "would REMOVE the installed copies of the manifest's packages so pnpm re-links this build"
   log "would run pnpm install in $PROFILE_DIR"
+  log "would re-float every exact DSH-plugin specifier the market re-pinned back to a range (M-60), then re-resolve so the lockfile agrees"
+  log "would FAIL (FATAL, naming the plugin) if a DSH plugin still carries an exact pin after the re-float"
   log "would compare every installed package with the artifact it was installed from"
-  while IFS=$'\t' read -r target applier; do
+  while IFS=$'\t' read -r target applier below; do
     [ -n "${target:-}" ] || continue
-    log "would apply $applier to $PROFILE_DIR/node_modules/$target"
+    log "would apply $applier (skipped when the installed $target is >= ${below:--}) to $PROFILE_DIR/node_modules/$target"
     log "would verify that $PROFILE_DIR/node_modules/$target carries its patch"
   done <<< "$PATCH_APPLIERS"
   log "would verify every package version and print the package -> version table"
@@ -418,6 +507,7 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="$DSH_ROOT/data/backups/customizations-$TS"
 mkdir -p "$BACKUP_DIR/artifacts" || die "cannot create the backup dir: $BACKUP_DIR"
 cp "$PROFILE_DIR/package.json" "$BACKUP_DIR/package.json" || die "cannot snapshot package.json"
+cp "$PROFILE_DIR/pnpm-workspace.yaml" "$BACKUP_DIR/pnpm-workspace.yaml" || die "cannot snapshot pnpm-workspace.yaml"
 if [ -f "$PROFILE_DIR/pnpm-lock.yaml" ]; then
   cp "$PROFILE_DIR/pnpm-lock.yaml" "$BACKUP_DIR/pnpm-lock.yaml" || die "cannot snapshot pnpm-lock.yaml"
 fi
@@ -467,6 +557,76 @@ BAD_RECORD="$(printf '%s\n' "$PACKED" | awk -F'\t' 'NF != 3 { print; exit }')"
 [ -z "$BAD_RECORD" ] \
   || die "the pack step wrote a line that is not a package record (a child wrote to stdout?): '$BAD_RECORD'"
 
+# The profile pins the runtime's core packages in pnpm-workspace.yaml's
+# overrides, so the profile's install resolves them to a single version. A
+# stale pin (rc.3 against an rc.5 runtime) installs shadowing copies that the
+# boot disables row by row ("Plugin ... is incompatible with dsh ..."), then
+# dies with "startup failed: 2 required plugins did not activate". The sync
+# rewrites every "@deepseek-ai/dsh-*" override to the runtime version being
+# deployed and asserts each overridden package is published at that version,
+# so a typoed or dropped package cannot pin the profile at a version that
+# does not exist. Non-@deepseek-ai entries (cordis, commander,
+# cordis-plugin-*) are third-party pins the runtime bump must not touch.
+#
+# The sync runs BEFORE the profile install and BEFORE INSTALLED=1 (a failed
+# sync leaves the profile untouched, so there is nothing to roll back yet).
+# npm view is a network call the deploy host must already make for the
+# profile install; the names are checked one npm call per package, one at a
+# time, so a missing package fails with its own name in the error.
+sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = none shipped)
+  local yaml="$1" version="$2"
+  OVERRIDE_NAMES="$(node -e '
+    const fs = require("node:fs");
+    const [yamlPath] = process.argv.slice(1);
+    const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
+    const names = [];
+    let inOverrides = false;
+    for (const line of lines) {
+      if (/^\S/.test(line)) inOverrides = /^overrides:\s*$/.test(line.trim());
+      if (!inOverrides) continue;
+      const m = line.match(/^\s*"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
+      if (m) names.push(m[1]);
+    }
+    process.stdout.write(names.join("\n") + (names.length ? "\n" : ""));
+  ' "$yaml")" || die "cannot list the @deepseek-ai/dsh-* overrides in $yaml"
+  # No runtime pins: nothing to sync, and nothing to verify. A profile that
+  # carries no such pins (a minimal test fixture) deploys without a runtime
+  # version; a lane profile always pins them, so an empty version with real
+  # pins is a loud failure, never a silent skip.
+  if [ -z "$OVERRIDE_NAMES" ]; then
+    log "no @deepseek-ai/dsh-* overrides in $yaml - nothing to sync"
+    return 0
+  fi
+  if [ -z "$version" ]; then
+    die "the profile pins @deepseek-ai/dsh-* overrides but the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
+  fi
+  log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" \
+      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (see $BACKUP_DIR/override-check.err)"
+    [ "$GOT" = "$version" ] \
+      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (registry says '$GOT')"
+  done <<< "$OVERRIDE_NAMES"
+  node -e '
+    const fs = require("node:fs");
+    const [yamlPath, version] = process.argv.slice(1);
+    const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
+    let inOverrides = false;
+    let changed = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\S/.test(lines[i])) inOverrides = /^overrides:\s*$/.test(lines[i].trim());
+      if (!inOverrides) continue;
+      const m = lines[i].match(/^(\s*)"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
+      if (!m) continue;
+      lines[i] = m[1] + JSON.stringify(m[2]) + ": " + JSON.stringify(version);
+      changed++;
+    }
+    fs.writeFileSync(yamlPath, lines.join("\n"));
+    console.log("synced " + changed + " @deepseek-ai/dsh-* overrides to " + version);
+  ' "$yaml" "$version" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
+}
+
 # --- rollback (definitions) -------------------------------------------------
 # Wired to the EXIT trap, not ERR: `die` calls `exit 1` and bash does not run
 # an ERR trap for `exit`, so an ERR-only rollback would miss every failure
@@ -478,8 +638,9 @@ rollback() {
   [ "$INSTALLED" = "1" ] || return 0
   [ "$ROLLED_BACK" = "1" ] && return 0
   ROLLED_BACK=1
-  log "ROLLING BACK: restoring package.json and pnpm-lock.yaml from $BACKUP_DIR"
+  log "ROLLING BACK: restoring package.json, pnpm-workspace.yaml and pnpm-lock.yaml from $BACKUP_DIR"
   cp "$BACKUP_DIR/package.json" "$PROFILE_DIR/package.json" || log "FATAL: could not restore package.json"
+  cp "$BACKUP_DIR/pnpm-workspace.yaml" "$PROFILE_DIR/pnpm-workspace.yaml" || log "FATAL: could not restore pnpm-workspace.yaml"
   # The tarballs go back first: the restored manifest points at them by path
   # and the restored lockfile pins their checksum, so an install that sees the
   # new tarball under the old name would fail the integrity check.
@@ -522,14 +683,14 @@ rollback() {
     || log "FATAL: could not drop the current-state lock"
   if [ -f "$BACKUP_DIR/pnpm-lock.yaml" ]; then
     cp "$BACKUP_DIR/pnpm-lock.yaml" "$PROFILE_DIR/pnpm-lock.yaml" || log "FATAL: could not restore pnpm-lock.yaml"
-    ( cd "$PROFILE_DIR" && pnpm install --frozen-lockfile ) \
+    ( cd "$PROFILE_DIR" && pnpm install --frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) \
       || log "FATAL: the rollback install failed - the profile must be repaired by hand"
   else
     # The profile had no lockfile before this run: the one the failed install
     # wrote describes the new tarballs and no longer matches the restored
     # package.json, so it goes away with them.
     rm -f "$PROFILE_DIR/pnpm-lock.yaml"
-    ( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ) \
+    ( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) \
       || log "FATAL: the rollback install failed - the profile must be repaired by hand"
   fi
   # The rollback is only as good as what it left behind, so it asserts the
@@ -566,28 +727,36 @@ process.stdout.write(deps[name] ? "1" : "");
       RESTORE_OK=0
     fi
   done <<< "$PACKED"
-  # dshmarket is pinned exactly by the restored package.json, so the restored
-  # version is a string compare against that pin. A pin that is not an exact
-  # version (a range) cannot be compared with a string, and the check is
-  # skipped for it rather than reporting a mismatch it cannot judge.
+  # dshmarket's version is decided by the RESTORED LOCKFILE, not by the
+  # manifest spec: under the unpin (M-60) the manifest carries a range, which
+  # a string compare cannot judge an installed version against, and the old
+  # check degraded to a warning. The lockfile entry is the witness that
+  # resolved the version and stays exact under a floating manifest, so the
+  # expected version is read from it and the assertion still fires.
   WANT_DSHMARKET="$(node -e '
-const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-const spec = (p.dependencies && p.dependencies.dshmarket) || (p.devDependencies && p.devDependencies.dshmarket) || "";
-process.stdout.write(spec);
-' "$PROFILE_DIR/package.json" 2>/dev/null || true)"
-  if [ -n "$WANT_DSHMARKET" ] && ! printf '%s' "$WANT_DSHMARKET" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
-    warn "the profile pins dshmarket as '$WANT_DSHMARKET' - not an exact version, so the restored version is not compared"
-    WANT_DSHMARKET=""
-  fi
+const fs = require("node:fs");
+const lockPath = process.argv[1];
+let want = "";
+if (fs.existsSync(lockPath)) {
+  // packages:/snapshots: entry "<name>@<version>:" - its first hit records
+  // the single resolved version. The importers: section names the spec
+  // ("dshmarket:" with a specifier line), never the name@version form.
+  const m = /dshmarket@(\d+\.\d+\.\d+[^\s:]*)/.exec(fs.readFileSync(lockPath, "utf8"));
+  if (m) want = m[1];
+}
+process.stdout.write(want);
+' "$PROFILE_DIR/pnpm-lock.yaml" 2>/dev/null || true)"
   if [ -n "$WANT_DSHMARKET" ]; then
     GOT_DSHMARKET="$(node -e '
 const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
 process.stdout.write(p.version || "");
 ' "$PROFILE_DIR/node_modules/dshmarket/package.json" 2>/dev/null || true)"
     if [ "$GOT_DSHMARKET" != "$WANT_DSHMARKET" ]; then
-      log "FATAL: rollback restored dshmarket ${GOT_DSHMARKET:-<missing>}, package.json pins $WANT_DSHMARKET"
+      log "FATAL: rollback restored dshmarket ${GOT_DSHMARKET:-<missing>}, the restored lockfile pins $WANT_DSHMARKET"
       RESTORE_OK=0
     fi
+  else
+    warn "the restored lockfile carries no dshmarket version - the restored dshmarket version is not compared"
   fi
   if [ "$RESTORE_OK" = "1" ]; then
     log "rollback done: the profile is back at the state of $BACKUP_DIR"
@@ -682,7 +851,11 @@ rewrite_deps() {
     });')"
 }
 
-# --- 3. rewrite the file: dependencies and install --------------------------
+# --- 3. sync the profile's runtime overrides, then rewrite and install -----
+# The overrides sync runs AFTER the snapshot (so the rollback can restore
+# pnpm-workspace.yaml) and BEFORE INSTALLED=1 (so a missing package fails the
+# deploy while the profile is still untouched).
+sync_overrides "$PROFILE_DIR/pnpm-workspace.yaml" "$RUNTIME_VERSION" || die "could not sync the profile overrides to the runtime version $RUNTIME_VERSION"
 log "rewriting the file: dependency entries in $PROFILE_DIR/package.json"
 rewrite_deps || die "could not rewrite the profile dependencies"
 if [ -f "$PROFILE_DIR/pnpm-lock.yaml" ]; then
@@ -712,7 +885,90 @@ while IFS=$'\t' read -r name _rest; do
   fi
 done <<< "$PACKED"
 log "installing the profile"
-( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ) || die "pnpm install failed in $PROFILE_DIR"
+( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) || die "pnpm install failed in $PROFILE_DIR"
+
+# --- 3b. re-float the market's pins (M-60) ------------------------------------
+# The market's install/update path always asks pnpm for an exact version
+# (pnpm add <name>@<exact>), and pnpm writes that exact specifier into the
+# profile manifest: one market click re-pins a plugin on the lane, silently.
+# So after the install, every exact DSH-plugin specifier is written back as a
+# range - the same rule as the unpin (M-59): ^ on 1.x and above (minor and
+# patch float), >= on 0.x (a ^ there would freeze the minor line, which is
+# a pin in everything but the name). The train's own packages are exempt:
+# they are file: records, rewritten above, and stay exact.
+refloat_deps() {
+  node -e '
+    const fs = require("node:fs");
+    const [pkgPath] = process.argv.slice(1);
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const EXACT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
+    const rewritten = [];
+    for (const field of ["dependencies", "devDependencies", "optionalDependencies"]) {
+      const deps = pkg[field];
+      if (!deps) continue;
+      for (const [name, spec] of Object.entries(deps)) {
+        if (typeof spec !== "string") continue;
+        if (name.startsWith("@ddvnguyen/")) continue;
+        if (spec.startsWith("file:") || spec.startsWith("github:")) continue;
+        const m = EXACT.exec(spec);
+        if (!m) continue; // already a range
+        // A pre-release exact (3.4.0-alpha.1) must keep its tag in the range:
+        // semver ranges exclude pre-releases, so ^3.4.0 would NOT match the
+        // already-resolved 3.4.0-alpha.1 and the re-install would fail with
+        // NO_MATCHING_VERSION. Build metadata (+...) stays dropped: it never
+        // participates in precedence.
+        const base = m[1] + "." + m[2] + "." + m[3] + (m[4] ? "-" + m[4] : "");
+        const range = Number(m[1]) >= 1 ? "^" + base : ">=" + base;
+        deps[name] = range;
+        rewritten.push(name);
+        console.log("re-floated " + name + ": " + spec + " -> " + range);
+      }
+    }
+    if (rewritten.length) fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+    process.stdout.write(JSON.stringify(rewritten));
+  ' "$PROFILE_DIR/package.json"
+}
+
+# The profile's manifest and lockfile must agree after the rewrite: a changed
+# spec makes pnpm re-check the dependency. The already-resolved version stays
+# pinned because it still satisfies the new range, so the lockfile entries are
+# not dropped here (dropping them would re-resolve to the latest release).
+# Unlike the manifest's file: tarballs, the floated packages need no
+# node_modules removal: the spec change alone makes pnpm re-link them.
+log "re-floating every exact DSH-plugin specifier the market re-pinned"
+REFLOATED="$(refloat_deps)" || die "could not re-float the profile dependencies"
+if [ "$REFLOATED" != "[]" ] && [ -n "$REFLOATED" ]; then
+  # Keep the already-resolved versions: re-resolving the ranges here would
+  # silently upgrade every floated plugin (the lockfile already pins a
+  # version inside the new range). Only the spec in package.json changes.
+  log "re-installing the profile against the ranges"
+  ( cd "$PROFILE_DIR" && pnpm install --no-frozen-lockfile ${DSH_PNPM_STORE_DIR:+--store-dir "$DSH_PNPM_STORE_DIR"} ) \
+    || die "pnpm install failed in $PROFILE_DIR after the re-float"
+fi
+
+# A deploy that leaves an exact pin behind must fail loudly, naming the plugin:
+# a pin that survives a deploy silently is the failure this step exists to end.
+log "checking that no DSH plugin is still exactly pinned"
+STILL_PINNED=""
+if ! STILL_PINNED="$(node -e '
+    const fs = require("node:fs");
+    const [pkgPath] = process.argv.slice(1);
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const EXACT = /^\d+\.\d+\.\d+(?:[-+].*)?$/;
+    const deps = Object.assign({}, pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies);
+    const pinned = [];
+    for (const [name, spec] of Object.entries(deps)) {
+      if (typeof spec !== "string") continue;
+      if (name.startsWith("@ddvnguyen/")) continue;
+      if (spec.startsWith("file:") || spec.startsWith("github:")) continue;
+      if (EXACT.test(spec)) pinned.push(name + "@" + spec);
+    }
+    for (const p of pinned) console.log("STILL PINNED  " + p);
+    process.exit(pinned.length ? 1 : 0);
+  ' "$PROFILE_DIR/package.json")"; then
+  die "the profile still carries exact DSH-plugin pins after the re-float: ${STILL_PINNED}"
+fi
+log "every DSH plugin specifier in the profile is a range"
 
 # The proof that the lane runs the build this deploy produced is the
 # CONTENT: the installed package must carry the bytes of the artifact it was
@@ -734,10 +990,27 @@ done <<< "$PACKED"
 # patch. A package that was left half-patched - an applier that wrote one
 # file and stopped, a package that was already patched in a way this applier
 # does not recognise - fails the deploy here instead of reaching the lane.
-while IFS=$'\t' read -r target applier; do
+while IFS=$'\t' read -r target applier below; do
   [ -n "${target:-}" ] || continue
   patch_dir="$PROFILE_DIR/node_modules/$target"
   [ -d "$patch_dir" ] || die "patch target not installed: $patch_dir"
+  # A patch may declare maxVersionExclusive: the first target version it is
+  # NOT written for. An installed target at or above it is skipped loudly
+  # (the patch is for an older bundle layout); below it, a missing anchor
+  # still fails the deploy.
+  if [ "${below:--}" != "-" ]; then
+    installed_version="$(node -p 'require(process.argv[1]).version' "$patch_dir/package.json")" \
+      || die "cannot read the installed $target version"
+    if node -e '
+      const parse = (v) => String(v).split("-")[0].split(".").map((n) => parseInt(n, 10) || 0);
+      const [a, b] = [parse(process.argv[1]), parse(process.argv[2])];
+      for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== (b[i] || 0)) process.exit((a[i] || 0) > (b[i] || 0) ? 0 : 1); }
+      process.exit(0);
+    ' "$installed_version" "$below"; then
+      log "SKIPPING the $target patch: installed $target $installed_version is >= $below, the version this patch is not written for"
+      continue
+    fi
+  fi
   require_path "$applier" "the patch applier for $target"
   log "applying the $target patch: $applier $patch_dir"
   case "$applier" in
