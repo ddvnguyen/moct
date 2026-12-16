@@ -547,8 +547,12 @@ def _live_texts_for_lint():
 
 
 def _live_agents_map():
+    # `agent list` hides archived agents by default, so an archived target would
+    # look "unknown" and only the hardcoded dead pool would ever be flagged.
+    # `--include-archived` makes `find_dangling_uuids` flag any archived agent,
+    # including ones archived after this line was written (M-929 review fix).
     try:
-        lst, _ = cli(["agent", "list", "--output", "json"], allow_fail=True)
+        lst, _ = cli(["agent", "list", "--include-archived", "--output", "json"], allow_fail=True)
         return {str(a["id"]).lower(): a for a in (lst or []) if isinstance(a, dict) and a.get("id")}
     except Exception:
         return {}
@@ -813,8 +817,15 @@ def render_signals(o):
     else:
         lines.append(f"- stalled_cards: {len(sc)} ({sch}h)")
     se = o.get("scheduler_errors")
-    lines.append("- scheduler_errors: " + (f"unavailable ({se['unavailable']})" if isinstance(se, dict)
-                                           else f"{se.get('count')} ({', '.join(se.get('details', []))})"))
+    # count_scheduler_errors returns {"count", "details"}; only a failed live read
+    # is the {"unavailable": ...} dict (M-929 review fix: this used to KeyError).
+    if isinstance(se, dict) and "count" in se:
+        _detail = ", ".join(se.get("details") or [])
+        lines.append(f"- scheduler_errors: {se.get('count')}" + (f" ({_detail})" if _detail else ""))
+    elif isinstance(se, dict):
+        lines.append(f"- scheduler_errors: unavailable ({se.get('unavailable')})")
+    else:
+        lines.append(f"- scheduler_errors: {se}")
     pa = o.get("paused_system_autopilots")
     lines.append("- paused_system_autopilots: " + (f"unavailable ({pa['unavailable']})" if isinstance(pa, dict)
                                                   else f"{len(pa)}"))
@@ -1300,6 +1311,10 @@ METRICS = {
     "untriggered_handoff_rate": (("untriggered_handoffs",), ("runs",), True),
 }
 
+# Metrics whose counts live only on the `_workspace` snapshot row (board-level,
+# not agent-attributable). See `metric_rows`.
+WORKSPACE_ONLY_METRICS = {"stalled_hours_per_card", "untriggered_handoff_rate"}
+
 
 def load_metrics(d):
     rows = []
@@ -1317,6 +1332,18 @@ def pooled(rows, metric):
     return (n / dd) if dd else None
 
 
+def metric_rows(rows, metric):
+    """The rows a metric is pooled over.
+
+    Flow-Liveness counts are board-level: `snapshot_day` records them on the
+    `_workspace` row (agent rows keep 0), so pooling agent rows would always
+    read 0 and the gate could never see a stall (M-929 review fix). Every other
+    metric is per-agent and skips the `_workspace` total row.
+    """
+    workspace_scoped = metric in WORKSPACE_ONLY_METRICS
+    return [r for r in rows if (r.get("agent") == WORKSPACE_ROW) == workspace_scoped]
+
+
 def evaluate(rows, metric, canary, start, before_days=14, after_end=None, iters=2000, seed=7):
     """Effect of an edit started on `start` and its noise band δ.
 
@@ -1327,7 +1354,7 @@ def evaluate(rows, metric, canary, start, before_days=14, after_end=None, iters=
     it exceeds what baseline noise alone produces.
     """
     import random
-    agent_rows = [r for r in rows if r["agent"] != WORKSPACE_ROW]
+    agent_rows = metric_rows(rows, metric)
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=before_days)).isoformat()
     before = [r for r in agent_rows if b0 <= r["date"] < start]
@@ -1757,9 +1784,7 @@ def gate_series(rows, metric, start, end):
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=14)).isoformat()
     per_day = defaultdict(list)
-    for r in rows:
-        if r["agent"] == WORKSPACE_ROW:
-            continue
+    for r in metric_rows(rows, metric):
         per_day[r["date"]].append(r)
     def val(day_rows):
         return pooled(day_rows, metric)
@@ -1802,15 +1827,18 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     comp_band = statistics.fmean([w for w in wobble.values() if w is not None]) \
         if any(w is not None for w in wobble.values()) else None
     per_agent_gain = {}
+    # Board-level components (Flow-Liveness) cannot be attributed to one agent;
+    # per-agent gains average the attributable components only (M-929).
+    per_agent_comps = [c for c in components if GATE_METRICS[c] not in WORKSPACE_ONLY_METRICS]
     for agent, rs in sorted(per_agent.items()):
         gs = []
-        for comp in components:
+        for comp in per_agent_comps:
             before, after = gate_series(rs, GATE_METRICS[comp], start, end)
             after_val = statistics.fmean(after) if after else None
             z = gate_z(before, after_val)
             gs.append(None if z is None else -z)
         per_agent_gain[agent] = statistics.fmean(gs) \
-            if all(g is not None and math.isfinite(g) for g in gs) else None
+            if gs and all(g is not None and math.isfinite(g) for g in gs) else None
     # `pending` is not a verdict: the windows cannot judge the edit yet, so `--write`
     # refuses to store it and the edit stays live for a later round (M-692, SIM P-10).
     short = []

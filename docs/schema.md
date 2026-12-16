@@ -156,8 +156,11 @@ Rules the store enforces (`src/team-room/memory.ts`):
 - **Human only.** `restore`, `purge`, settings, and approving a team-scoped rule.
 - **Approval.** With `expert_approval = required`, a worker's `rule`, `decision`
   and `how_to_work` start `pending`, and a worker's text edit puts an active one
-  back to `pending`. A team-scoped rule written or widened by anyone but the human
-  is `pending` for the human. Nobody approves their own record.
+  back to `pending`. A team or channel `rule` or `convention` written or widened
+  by anyone but the human is always `pending` (M-929: an orchestrator included,
+  because it always loads into every future run); a team-scoped `rule` is
+  released by the human, a `convention` by an orchestrator or the human. Nobody
+  approves their own record.
 - **Always-load cap.** Rules and pinned records always load, so a write, pin,
   approval or widen that would push a home's set past 2000 tokens is refused with
   409 `BUDGET_FULL`. `details` carries `home`, `capTokens`, `usedTokens`,
