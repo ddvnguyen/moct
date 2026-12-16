@@ -92,7 +92,7 @@ STUCK_PROBLEM_REASONS = frozenset({"dead-wakeup", "partial-stop", "wakeup-stale"
 INCOMPLETE_TURNS_KEY = "incomplete_turns"
 INCOMPLETE_TURNS_MAX_ISSUES = 40
 INCOMPLETE_WORKING_STATUSES = {"in_progress", "planing_2"}
-INCOMPLETE_LEADER_ID = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"  # Lead (M-720)
+INCOMPLETE_LEADER_ID = "71e495e4-e51b-4700-a689-7a28ffd00edb"  # Lead Role (live, M-927)
 # in_progress child states an agent (or reviewer) can still move forward.
 # Anything else open (in_review waits on the Owner, wait_for_decision on the
 # Owner/Architect, blocked on a fix) never auto-fires children_done.
@@ -129,6 +129,13 @@ JEV_STATE_FILE = "state.json"
 # cooldown-routing | wakeup-pending | resumable:<sub>). `action` keeps its old
 # values; `resumable` always pairs with reason dead-wakeup | partial-stop |
 # wakeup-stale | idle. `wakeup_detail` lists each enabled wakeup as live/dead.
+# M-927: live Role ids (verified 2026-12-16 via `multica agent list`).
+# Hardcoded pools below are LEGACY fallbacks only; runtime code must resolve
+# live ids via resolve_live_roles() and filter archived/deleted ids via
+# is_live_agent(). Never auto-wake the Architect Role (Owner 01a24ee3/01a24ee6).
+LIVE_LEAD_ROLE_ID = "71e495e4-e51b-4700-a689-7a28ffd00edb"
+LIVE_ENGINEER_ROLE_ID = "01edc3a0-7079-460f-a300-6c979564c141"
+LIVE_ARCHITECT_ROLE_ID = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"
 ENGINEERS_ORDER = [  # ok daily-free rows first, then codex window (burst); unknown-tier rows last
     "934934a4-5f72-4fb4-a73a-f8f33940e271",  # Opencode2   opencode-zen  daily-free
     "1f23308e-83e4-4923-9ff6-2fc7ce80d841",  # [Go Free] Engineer  omp-go  daily-free
@@ -141,22 +148,26 @@ ENGINEERS_ORDER = [  # ok daily-free rows first, then codex window (burst); unkn
     "b70d1cb9-97c9-41f4-a78e-d6be562b2866",  # Freebuff Engineer   freebuff unknown
 ]
 LEAD_POOL = [  # committee lead seat (Owner amendment 2026-11-07)
-    "9ecc1dde-1c4b-4f58-a9ef-1fcf59fb8545",  # Lead (Muse Spark)
-    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect
+    "71e495e4-e51b-4700-a689-7a28ffd00edb",  # Lead Role (live, M-927)
+    "9ecc1dde-1c4b-4f58-a9ef-1fcf59fb8545",  # Lead (Muse Spark, deleted)
+    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect (archived)
 ]
 ARCHITECT_POOL = [  # committee architect seat (Owner amendment 2026-11-07)
-    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect
-    "88908ce5-231a-450c-a2a1-5212e028a1eb",  # Codex Architect
-    "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e",  # Architect (fallback >2h only)
+    "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9",  # Architect Role (live, M-927)
+    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect (archived)
+    "88908ce5-231a-450c-a2a1-5212e028a1eb",  # Codex Architect (deleted)
+    "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e",  # Architect Legacy (archived)
 ]
 SEATS_KEY = "quota_seats"
-REVIEWERS_ORDER = [
-    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect    manager
-    "88908ce5-231a-450c-a2a1-5212e028a1eb",  # Codex Architect   window
-    "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e",  # Architect         fallback >2h only
+REVIEWERS_ORDER = [  # LEGACY fallback; prefer live Architect Role.
+    "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9",  # Architect Role (live, M-927)
+    "7895c8ca-aed6-461e-9fea-a115b2681872",  # Opus Architect (archived)
+    "88908ce5-231a-450c-a2a1-5212e028a1eb",  # Codex Architect (deleted)
+    "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e",  # Architect Legacy (archived)
 ]
-GITHUB_REPOS = ["ddvnguyen/moct", "ddvnguyen/moct-dsh-team-room",
-                "ddvnguyen/multica-x", "ddvnguyen/deepseek-harness"]
+GITHUB_REPOS_FALLBACK = ["ddvnguyen/moct", "ddvnguyen/moct-dsh-team-room",
+                         "ddvnguyen/multica-x", "ddvnguyen/deepseek-harness"]
+GITHUB_REPOS = GITHUB_REPOS_FALLBACK
 ACTIVE_RUN_STATUSES = {"running", "queued", "dispatched", "waiting_local_directory", "started"}
 
 ICT = timezone(timedelta(hours=7))  # Asia/Ho_Chi_Minh
@@ -176,6 +187,15 @@ LEADER_REARM_MIN = 6 * 60  # unchanged queue: at most one Leader wake per 6 h
 LEADER_QUEUE_ARM_KEY = "leader_queue_arm"  # Leader-card metadata: last armed queue identity
 WAKE_MAX_FIRES_DEFAULT = 3  # repeating event/every/cron rules stop themselves
 LEADER_CARD = "M-269"  # epic the batched Leader queue is delivered on
+# M-927: system autopilots the Smart Watchdog must never see paused.
+SYSTEM_AUTOPILOTS = {
+    "1ca35239-dd25-4d8d-acab-afc629cc6145": "Leader hourly deep checkup",
+    "8f48716d-410c-4d8e-aa3c-1a48596424b5": "Orchestrating",
+    "50987b71-a1b6-46f4-b762-fd86c7473027": "MMX curator (daily)",
+    "ba1fe4b5-56ff-4206-9a48-0cd5dfb3d688": "Orchestrator daily rollover",
+}
+CONTROL_PLANE_WAKE_KEY = "control_plane_wake"
+CONTROL_PLANE_COOLDOWN_MIN = 60
 PLAN_GATE_MIN = 60     # planing_2 idle this long with no driver -> Leader queue
 COOLDOWN_WAKE_SLACK_MIN = 2  # M-693: fire just after the quota reset, not on it
 COOLDOWN_WAKE_MAX_MIN = 24 * 60  # M-693: longer cooldowns route the card instead of waiting
@@ -183,7 +203,9 @@ COOLDOWN_WAKE_MAX_MIN = 24 * 60  # M-693: longer cooldowns route the card instea
 SWEEP_CONFIG_DEFAULT = "/mnt/workspace/bin/orch-sweep.json"
 DEFAULT_WAIT_TIMEOUT_MIN = 60
 ARCHITECT_ROLE_ID = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"
-CLAUDE_ARCHITECT_ID = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"  # Lead (successor to archived Claude Architect, M-721)
+CLAUDE_ARC_ID = "3e67fb09-e6c5-49c3-9e63-14c3b2f14a32"
+ARCHIVED_ARCHITECT_IDS = ("bd7b7aae-88e9-4260-a7b5-301993757e59", "96a1cd5e-2a6e-4ced-a8b3-c28d413e956e")
+CLAUDE_ARCHITECT_ID = "71e495e4-e51b-4700-a689-7a28ffd00edb"  # Lead Role (live, M-927)
 WAIT_ESCALATE_KEY = "wait_escalated"
 MODEL_ERROR_LEDGER_KEY = "model_error_escalated"
 WAIT_GH_RUN_RE = re.compile(r"^gh-run:([^:\s]+/[^:\s]+):(\d+)$")
@@ -343,6 +365,185 @@ def agent_names():
                             "subtype": a.get("subtype"),
                             "max_concurrent_tasks": a.get("max_concurrent_tasks")}
     return out
+
+
+def resolve_live_roles(names=None):
+    """Resolve live Lead/Engineer/Architect Role ids dynamically from the
+    agent roster. Archived/deleted agents are excluded; returns {} for any
+    role that is missing or archived. `names` may be an agent_names() dict
+    (or a list of agent dicts) for testability; otherwise it is fetched.
+    """
+    if names is None:
+        names = agent_names()
+    if isinstance(names, list):
+        roster = {}
+        for a in names:
+            if isinstance(a, dict) and a.get("id"):
+                roster[a["id"]] = a
+        names = roster
+    if not isinstance(names, dict):
+        return {}
+    out = {}
+    for aid, info in names.items():
+        if not isinstance(info, dict) or not aid:
+            continue
+        if (info.get("archived_at") not in (None, "", False)):
+            continue
+        if str(info.get("subtype") or "").lower() != "role":
+            continue
+        nm = info.get("name")
+        if nm in ("Lead", "Engineer", "Architect") and nm not in out:
+            out[nm] = aid
+    return out
+
+
+def live_role_id(role, names=None):
+    return (resolve_live_roles(names) or {}).get(role)
+
+
+def is_live_agent(aid, names=None):
+    """True when aid is present in the roster and not archived/deleted.
+
+    `names` is an agent_names() dict (or list); when None the roster is
+    fetched. Deleted agents are absent from the roster, archived agents carry
+    archived_at. A missing roster fails open (True) so a transient list
+    failure never blocks a wake; callers that need strictness pass names.
+    """
+    if not aid:
+        return False
+    if names is None:
+        try:
+            names = agent_names()
+        except Exception:
+            return True
+    if isinstance(names, list):
+        roster = {}
+        for a in names:
+            if isinstance(a, dict) and a.get("id"):
+                roster[a["id"]] = a
+        names = roster
+    if not isinstance(names, dict):
+        return True
+    if aid in (LIVE_LEAD_ROLE_ID, LIVE_ENGINEER_ROLE_ID, LIVE_ARCHITECT_ROLE_ID):
+        info = names.get(aid)
+        if info is None:
+            return True
+        return info.get("archived_at") in (None, "", False)
+    info = names.get(aid)
+    if info is None:
+        return False
+    if not isinstance(info, dict):
+        return False
+    if info.get("archived_at") not in (None, "", False):
+        return False
+    if str(info.get("status") or "").lower() == "archived":
+        return False
+    return True
+
+
+def live_lead_pool(names=None):
+    """Lead pool with live Lead Role first, archived/deleted ids removed.
+
+    Returns [live Lead Role] when resolvable, else the filtered LEGACY pool.
+    Empty when no live leader exists (caller must emit no-live-leader).
+    """
+    resolved = resolve_live_roles(names)
+    live = resolved.get("Lead") or LIVE_LEAD_ROLE_ID
+    pool = []
+    if live and (names is None or is_live_agent(live, names)):
+        pool.append(live)
+    for aid in LEAD_POOL:
+        if aid not in pool and (names is None or is_live_agent(aid, names)):
+            pool.append(aid)
+    if INCOMPLETE_LEADER_ID not in pool and (names is None or is_live_agent(INCOMPLETE_LEADER_ID, names)):
+        pool.append(INCOMPLETE_LEADER_ID)
+    return pool
+
+
+def live_engineer_pool(names=None):
+    """Engineer worker pool filtered to live agents, live-first.
+
+    LEGACY ENGINEERS_ORDER rows that are archived/deleted are dropped. Live
+    roster agents implementing the Engineer Role are appended so newly added
+    workers are picked up without a script edit.
+    """
+    if names is None:
+        try:
+            names = agent_names()
+        except Exception:
+            names = {}
+    if isinstance(names, list):
+        roster = {}
+        for a in names:
+            if isinstance(a, dict) and a.get("id"):
+                roster[a["id"]] = a
+        names = roster
+    if not isinstance(names, dict):
+        names = {}
+    pool = [aid for aid in ENGINEERS_ORDER if is_live_agent(aid, names)]
+    for aid, info in names.items():
+        if not isinstance(info, dict):
+            continue
+        if info.get("archived_at") not in (None, "", False):
+            continue
+        if str(info.get("subtype") or "").lower() == "role":
+            continue
+        if info.get("implements_role_id") == LIVE_ENGINEER_ROLE_ID and aid not in pool:
+            pool.append(aid)
+        elif str(info.get("implements_role_id") or "") == "":
+            pass
+    # Fallback: any live non-role agent not already listed (probes excluded by
+    # name prefix unless nothing else is live).
+    if not pool:
+        for aid, info in names.items():
+            if isinstance(info, dict) and info.get("archived_at") in (None, "", False) \
+                    and str(info.get("subtype") or "").lower() != "role" \
+                    and not str(info.get("name") or "").startswith("[Probe]"):
+                pool.append(aid)
+    return pool
+
+
+def live_reviewer_pool(names=None):
+    """Reviewer pool: live Architect Role first, archived/deleted removed."""
+    resolved = resolve_live_roles(names)
+    live = resolved.get("Architect") or LIVE_ARCHITECT_ROLE_ID
+    pool = []
+    if live and (names is None or is_live_agent(live, names)):
+        pool.append(live)
+    for aid in REVIEWERS_ORDER:
+        if aid not in pool and (names is None or is_live_agent(aid, names)):
+            pool.append(aid)
+    return pool
+
+
+def resolve_github_repos():
+    """Refresh GITHUB_REPOS from the live workspace (`multica repo list`).
+
+    Returns the live repo short-names (owner/repo); falls back to
+    GITHUB_REPOS_FALLBACK when the list call fails or is empty.
+    """
+    try:
+        d = sh_json(["multica", "repo", "list", "--output", "json"], timeout=30)
+    except Exception:
+        return list(GITHUB_REPOS_FALLBACK)
+    rows = d if isinstance(d, list) else (d.get("repos", d.get("items", [])) if isinstance(d, dict) else [])
+    if not isinstance(rows, list):
+        return list(GITHUB_REPOS_FALLBACK)
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        url = r.get("url") or r.get("repo") or r.get("name") or ""
+        if "github.com/" in url:
+            short = url.split("github.com/")[-1].strip().rstrip("/").removesuffix(".git")
+            if short and short not in out:
+                out.append(short)
+        elif "/" in url and not url.startswith("http"):
+            if url not in out:
+                out.append(url)
+    # Keep the managed subset when the workspace lists more (e.g. Knowledge_Documents).
+    managed = [r for r in out if r in GITHUB_REPOS_FALLBACK]
+    return managed or (out if out else list(GITHUB_REPOS_FALLBACK))
 
 
 def fetch_issues():
@@ -1027,7 +1228,45 @@ def children_statuses(card_key):
     return out
 
 
-def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
+def target_has_live_driver(ident, t, dcache):
+    """M-707: a blocked target is only dead when it has no live driver of its
+    own: an active run, a time wakeup with a future next_fire_at, or an open
+    ask. An other_issue wait (including one that points back at us) does not
+    count, which is what breaks wait cycles."""
+    if dcache is None:
+        dcache = {}
+    if ident in dcache:
+        return dcache[ident]
+    res = False
+    try:
+        runs = card_runs(ident)
+        if isinstance(runs, dict) and "__error__" in runs:
+            runs = []
+        runs = runs or []
+        if any((r.get("status") or "").lower() in ACTIVE_RUN_STATUSES
+               for r in runs if isinstance(r, dict)):
+            res = True
+        if not res:
+            for w in (card_wakeups(ident) or []):
+                if not (w.get("enabled") and not w.get("disabled_at")):
+                    continue
+                if w.get("kind") in TIME_WAKEUP_KINDS and wakeup_fires_in_future(w, t):
+                    res = True
+                    break
+        if not res:
+            n, qerr = read_open_questions(ident)
+            if qerr is None and (n or 0) > 0:
+                res = True
+        if not res and isinstance(runs, list):
+            if parked_owner_waits(runs):
+                res = True
+    except Exception:
+        res = False
+    dcache[ident] = res
+    return res
+
+
+def classify_wakeup(w, card_key, idle_min, t, tcache, chcache, dcache=None):
     """M-284 r1: live or dead + dead reason. Dead wakeups never fire, so a
     card whose only wakeups are dead has no driver (reason dead-wakeup)."""
     cond = w.get("condition") or {}
@@ -1052,7 +1291,9 @@ def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
             ts = tcache[ident]
             if ts is None:
                 return False, "target-missing"
-            if wait == "in_review" and ts in ("blocked", "done", "cancelled"):
+            if wait == "in_review" and ts in ("done", "cancelled"):
+                return False, "target-irrelevant"
+            if wait == "in_review" and ts == "blocked" and not target_has_live_driver(ident, t, dcache):
                 return False, "target-irrelevant"
             if wait == "done" and ts == "cancelled":
                 return False, "target-irrelevant"
@@ -1064,13 +1305,13 @@ def classify_wakeup(w, card_key, idle_min, t, tcache, chcache):
     return True, None
 
 
-def wakeup_liveness(wakeups, card_key, idle_min, t, tcache, chcache):
+def wakeup_liveness(wakeups, card_key, idle_min, t, tcache, chcache, dcache=None):
     """-> (live_list, [(id6, kind, live, dead_reason)]) for enabled wakeups."""
     live, detail = [], []
     for w in wakeups:
         if not (w.get("enabled") and not w.get("disabled_at")):
             continue
-        is_live, why = classify_wakeup(w, card_key, idle_min, t, tcache, chcache)
+        is_live, why = classify_wakeup(w, card_key, idle_min, t, tcache, chcache, dcache)
         if is_live:
             live.append(w)
         kind = ((w.get("condition") or {}).get("type") or "+".join(w.get("event_types") or [])
@@ -1080,10 +1321,10 @@ def wakeup_liveness(wakeups, card_key, idle_min, t, tcache, chcache):
     return live, detail
 
 
-def fetch_prs():
+def fetch_prs(repos=None):
     """One gh call per repo -> open PRs with head sha + review decision."""
     prs = []
-    for repo in GITHUB_REPOS:
+    for repo in (repos or resolve_github_repos()):
         d = sh_json(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json",
                      "number,title,state,headRefOid,reviewDecision,statusCheckRollup,baseRefName,updatedAt,createdAt"], timeout=60)
         rows = d if isinstance(d, list) else []
@@ -1201,10 +1442,10 @@ def fetch_cancelled_projects():
     return {p.get("id") for p in rows if p.get("status") == "cancelled"}, None
 
 
-def fetch_merged_prs():
+def fetch_merged_prs(repos=None):
     """Recently merged PRs: a merge is a PR change even with no status move."""
     prs = []
-    for repo in GITHUB_REPOS:
+    for repo in (repos or resolve_github_repos()):
         d = sh_json(["gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", "30",
                      "--json", "number,title,mergedAt"], timeout=60)
         for r in d if isinstance(d, list) else []:
@@ -1386,6 +1627,39 @@ def stale_wake_pass(index, apply):
             report[key].append(row)
     for k in (key, "kept_member_event"):
         report[k].sort(key=lambda r: (r["card"] or "", r["wakeup_id"] or ""))
+    return report
+
+ARCHITECT_WAKEUP_AGENT_IDS = (ARCHITECT_ROLE_ID, CLAUDE_ARC_ID) + ARCHIVED_ARCHITECT_IDS
+
+
+def architect_wake_reaper(index, apply):
+    """Disable (only with --apply) every enabled wakeup whose target agent is an
+    Architect Role/Claude Arc/archived Architect, routing follow-up to Lead."""
+    key = "disabled" if apply else "would_disable"
+    report = {"applied": bool(apply), key: [], "errors": []}
+    index.prefetch()
+    ids = list(index.issues)
+    with ThreadPoolExecutor(ACTIVITY_WORKERS) as ex:
+        lists = list(ex.map(
+            lambda k: sh_json(["multica", "issue", "wakeup", "list", k, "--output", "json"]), ids))
+    for card_id, d in zip(ids, lists):
+        issue = index.issues[card_id]
+        card = issue.get("identifier")
+        if isinstance(d, dict) and "__error__" in d:
+            report["errors"].append({"card": card, "reason": "wakeup list: " + d["__error__"][:120]})
+            continue
+        rows = d if isinstance(d, list) else d.get("wakeups", [])
+        enabled = [w for w in rows if w.get("enabled") and not w.get("disabled_at")
+                   and w.get("agent_id") in ARCHITECT_WAKEUP_AGENT_IDS]
+        for w in enabled:
+            row = {"card": card, "wakeup_id": w.get("id"), "agent_id": w.get("agent_id")}
+            if apply:
+                rc, _, err = sh(["multica", "issue", "wakeup", "disable", card_id, w.get("id"),
+                                 "--output", "json"])
+                if rc != 0:
+                    report["errors"].append({**row, "reason": "disable failed: " + err.strip()[:150]})
+                    continue
+            report[key].append(row)
     return report
 
 
@@ -1576,7 +1850,17 @@ def gate_waiting_rows(planing, runs_for, t=None):
         if t is not None and card_stale(i, t):  # M-704
             continue
         runs = runs_for(i["id"]) if callable(runs_for) else []
-        waits = parked_owner_waits(runs if isinstance(runs, list) else [])
+        # M-927: cross-check live open questions when the caller provides a
+        # real CLI (runs_for is card_runs); test doubles pass lists and skip
+        # the extra call (open_questions=None -> superseding-run check only).
+        _oq = None
+        if runs_for is not None and getattr(runs_for, "__name__", "") == "card_runs":
+            try:
+                _n, _qerr = read_open_questions(i["id"])
+                _oq = _n if not _qerr else None
+            except Exception:
+                _oq = None
+        waits = parked_owner_waits(runs if isinstance(runs, list) else [], open_questions=_oq)
         row = {"card": i.get("identifier"), "assignee_id": i.get("assignee_id"),
                "idle_minutes": idle_minutes(i.get("last_activity_at"))}
         if waits:
@@ -1587,6 +1871,116 @@ def gate_waiting_rows(planing, runs_for, t=None):
 
 
 # -------------------------------------------------------------------- board
+def fetch_autopilots():
+    """List autopilots (id, title, status, assignee). Fail-open: [] on error."""
+    try:
+        d = sh_json(["multica", "autopilot", "list", "--output", "json"], timeout=30)
+    except Exception:
+        return []
+    rows = d if isinstance(d, list) else (d.get("autopilots", d.get("items", [])) if isinstance(d, dict) else [])
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def build_control_plane_errors(board, v2, names, scfg, agent_row=None, t=None, autopilots=None):
+    """M-927 Smart Watchdog self-diagnostics. Returns list of {kind, detail}.
+
+    Kinds:
+      no-live-leader: pick_escalation_agent would return None.
+      archived-target: configured escalation_target/fallback is archived/missing.
+      wakeup-create-failed: any v2 action/escalation or leader_ping arm failed.
+      resumable_hidden_by_ask: board resumable cards hidden from v2 violators.
+      paused-autopilot: a SYSTEM_AUTOPILOTS entry is status paused.
+    Never raises; empty list means healthy.
+    """
+    errors = []
+    try:
+        names = names or {}
+        # no-live-leader: no live, non-cooling leader.
+        try:
+            lead = pick_escalation_agent({"items": 1}, t or now(), agent_row or {}, names=names)
+        except Exception:
+            lead = None
+        if not lead:
+            errors.append({"kind": "no-live-leader",
+                           "detail": "no live non-cooling Lead Role; leader_queue undeliverable"})
+        # archived-target: configured escalation ids must be live.
+        for k in ("escalation_target", "escalation_fallback"):
+            target = (scfg or {}).get(k)
+            if target and not is_live_agent(target, names):
+                errors.append({"kind": "archived-target",
+                               "detail": f"{k}={target} is archived/deleted; fix orch-sweep.json to live Lead {LIVE_LEAD_ROLE_ID}"})
+        # wakeup-create-failed: any v2 create that did not arm.
+        v2 = v2 or {}
+        for a in (v2.get("actions") or []):
+            if isinstance(a, dict) and not a.get("armed") and not a.get("dry_run") and not a.get("refused") and a.get("cause"):
+                errors.append({"kind": "wakeup-create-failed",
+                               "detail": f"{a.get('card')}:{a.get('cause')}:{str(a.get('error') or 'create failed')[:120]}"})
+        for e in (v2.get("escalations") or []):
+            if isinstance(e, dict) and e.get("reason") == "wakeup-create-failed":
+                errors.append({"kind": "wakeup-create-failed",
+                               "detail": f"{e.get('card')}:{str(e.get('error') or 'create failed')[:120]}"})
+        ping = (v2.get("leader_ping") or {})
+        if ping.get("reason") in ("arm-failed",):
+            errors.append({"kind": "wakeup-create-failed",
+                           "detail": f"leader_ping:{str(ping.get('error') or 'arm failed')[:120]}"})
+        # resumable_hidden_by_ask: board resumable not in violators and not
+        # driven elsewhere (overdue wait / wait_actions / covered). M-912-type
+        # cards with an overdue metadata wait are driven via the Leader queue,
+        # not hidden by a stale ask, so they must not fire this anomaly.
+        try:
+            resumable = {b.get("card") for b in (board or []) if isinstance(b, dict) and b.get("action") == "resumable" and b.get("card")}
+            violators = {v.get("card") for v in (v2.get("violators") or []) if isinstance(v, dict) and v.get("card")}
+            driven = set((v2.get("covered") or {}).keys())
+            driven |= {w.get("card") for w in (v2.get("overdue_waits") or []) if isinstance(w, dict) and w.get("card")}
+            driven |= {w.get("card") for w in (v2.get("wait_actions") or []) if isinstance(w, dict) and w.get("card")}
+            hidden = sorted(resumable - violators - driven)
+            if hidden:
+                errors.append({"kind": "resumable_hidden_by_ask",
+                               "detail": f"{len(hidden)} resumable hidden from v2.violators: {', '.join(hidden[:8])}"})
+        except Exception:
+            pass
+        # paused-autopilot: system autopilots must be active.
+        try:
+            rows = autopilots if autopilots is not None else fetch_autopilots()
+            by_id = {r.get("id"): r for r in (rows or []) if isinstance(r, dict)}
+            for aid, title in SYSTEM_AUTOPILOTS.items():
+                r = by_id.get(aid)
+                if r is None:
+                    continue
+                st = str(r.get("status") or "").lower()
+                if st == "paused" or r.get("paused"):
+                    errors.append({"kind": "paused-autopilot",
+                                   "detail": f"{title} ({aid[:8]}) is paused: {str(r.get('pause_reason') or '')[:120]}"})
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return errors
+
+
+def read_control_plane_wake():
+    d = sh_json(["multica", "issue", "metadata", "get", M86_ID, "--key", CONTROL_PLANE_WAKE_KEY])
+    if isinstance(d, dict) and "__error__" in d:
+        return {}, ("absent" if "not found" in d.get("__error__", "").lower() else d["__error__"][:120])
+    val = d.get("value") if isinstance(d, dict) else d
+    if val in (None, ""):
+        return {}, "absent"
+    try:
+        st = json.loads(val) if isinstance(val, str) else val
+        return (st, None) if isinstance(st, dict) else ({}, "bad-shape")
+    except json.JSONDecodeError:
+        return {}, "bad-json"
+
+
+def write_control_plane_wake(state):
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    rc, _, err = sh(["multica", "issue", "metadata", "set", M86_ID, "--key", CONTROL_PLANE_WAKE_KEY,
+                     "--value", payload, "--type", "string"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
 def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=260,
           apply_incomplete_turns=False, v2_enabled=True, v2_apply=False,
           v2_cards=INVARIANT_CARDS_DEFAULT, wake_limit=WAKE_LIMIT_DEFAULT,
@@ -1607,6 +2001,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     ACTIVITY = ActivityIndex(t_start, all_rows, list(all_prs) + fetch_merged_prs(), cancelled,
                              [e for e in (all_err, project_err) if e])
     stale_report = stale_wake_pass(ACTIVITY, v2_apply)
+    architect_wake_report = architect_wake_reaper(ACTIVITY, v2_apply)
     issues_d = fetch_issues()
     if isinstance(issues_d, list):
         issues = issues_d
@@ -1638,7 +2033,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     # the sweep's stdout is byte-identical with the flag on or off.
     jev_facts = {}
     sig_detections = {}
-    tcache, chcache = {}, {}  # M-284 r1: target-issue statuses, children statuses
+    tcache, chcache, dcache = {}, {}, {}  # M-284 r1: target-issue statuses, children statuses, target drivers
     for i in selected:
         key = i.get("identifier")
         runs = card_runs(i["id"])
@@ -1656,7 +2051,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         fc = fcs
         wakeups = card_wakeups(i["id"])
         idle = idle_minutes(i.get("last_activity_at"))
-        live_w, wdetail = wakeup_liveness(wakeups, key, idle, t_start, tcache, chcache)
+        live_w, wdetail = wakeup_liveness(wakeups, key, idle, t_start, tcache, chcache, dcache)
         wpending = [w for w in wakeups if w.get("enabled") and not w.get("disabled_at")]
         jev_facts[key] = {
             "wakeup_fired": any((w.get("fire_count") or 0) > 0 for w in wpending),
@@ -1767,10 +2162,11 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
                     c["write_error"] = f"ledger exceeds 4KB ({len(payload)}B); not written"
 
     # todo reroutes: todo cards owned by a cooling account -> next eligible row.
-    # Next = first ok row in ENGINEERS_ORDER routing (daily-free, then window burst).
+    # Next = first ok row in live engineer pool routing (M-927: legacy
+    # ENGINEERS_ORDER filtered to live agents).
     def first_ok_account(exclude=None):
         seen = set()
-        for aid in ENGINEERS_ORDER:
+        for aid in live_engineer_pool(names):
             acct = (agent_row.get(aid) or {}).get("account")
             if not acct or acct in seen or acct == exclude:
                 continue
@@ -1791,8 +2187,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
 
     # WIP counts engineer-owned in_progress cards only; the Leader tracks its own
     # cards outside WIP-1 (tick refinement 2026-10-31).
+    _live_eng = set(live_engineer_pool(names))
     wip_breaches = [{"agent": aid, "name": (names.get(aid) or {}).get("name"), "in_progress": cnt}
-                    for aid, cnt in wip.items() if cnt > 1 and aid in set(ENGINEERS_ORDER)]
+                    for aid, cnt in wip.items() if cnt > 1 and aid in _live_eng]
 
     def pool_eligibility(ids, roles):
         out = []
@@ -1810,7 +2207,12 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     # No WIP filter: seats are not card assignments, and the Leader tracks its own
     # cards outside the engineer WIP-1 rule. One agent never holds both seats.
     # Pools read from M-86 `quota_seats` when present; built-in default otherwise.
-    seat_pools = read_seats() or {"lead": LEAD_POOL, "architect": ARCHITECT_POOL}
+    seat_pools = read_seats() or {"lead": live_lead_pool(names), "architect": live_reviewer_pool(names)}
+    # M-927: filter any configured seat pool to live agents (archived/deleted
+    # ids in M-86 quota_seats or legacy pools must not hold a seat).
+    for _seat in list(seat_pools.keys()):
+        _ids = seat_pools.get(_seat) or []
+        seat_pools[_seat] = [a for a in _ids if is_live_agent(a, names)] or _ids[:1]
     seats = {}
     taken = set()
     for seat in ("lead", "architect"):
@@ -1849,6 +2251,15 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
     stuck = build_stuck_list(board, issues, t_start, baseline_resume())
     incomplete_turns = collect_incomplete_turns([i for i in issues if not card_stale(i, t_start)],
                                                 issue_errors=issue_errors)
+    # M-927: arm recovery wakes for incomplete turns. v2_apply is the write
+    # mode for the invariant pass; --apply-incomplete-turns is the legacy
+    # explicit flag. Either arms with verified exit 0; dry run marks nothing.
+    _inc_apply = bool(v2_apply or apply_incomplete_turns)
+    try:
+        _by_id = {i.get("id"): i for i in (issues or []) if isinstance(i, dict) and i.get("id")}
+        arm_incomplete_turns_recovery(incomplete_turns, _by_id, _inc_apply, wake_limit, t_start)
+    except Exception:
+        pass
     if apply_incomplete_turns and incomplete_turns.get("state") is not None:
         saved, save_error = save_incomplete_turns_state(incomplete_turns["state"])
         incomplete_turns["state_saved"] = saved
@@ -1916,8 +2327,64 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         except Exception:  # noqa: BLE001 - observation must never fail a tick
             pass
     queues = fetch_queues(t_start)
+    # M-927 Smart Watchdog self-diagnostics: control_plane_errors + anomalies.
+    # Computed on every pass (read-only); the wake below only fires on --apply.
+    try:
+        _scfg = load_sweep_config(sweep_config_path)
+    except Exception:
+        _scfg = {"escalation_target": CLAUDE_ARCHITECT_ID, "escalation_fallback": CLAUDE_ARCHITECT_ID}
+    try:
+        control_plane_errors = build_control_plane_errors(board, v2, names, _scfg, agent_row, t_start)
+    except Exception:
+        control_plane_errors = [{"kind": "diagnostics-failed", "detail": "build_control_plane_errors raised"}]
+    anomalies = {}
+    try:
+        _hidden = [e for e in control_plane_errors if e.get("kind") == "resumable_hidden_by_ask"]
+        anomalies = {
+            "resumable_hidden_by_ask": len(_hidden),
+            "resumable_hidden_cards": (_hidden[0].get("detail") if _hidden else ""),
+            "no_live_leader": any(e.get("kind") == "no-live-leader" for e in control_plane_errors),
+            "wakeup_create_failed": sum(1 for e in control_plane_errors if e.get("kind") == "wakeup-create-failed"),
+            "paused_autopilots": [e.get("detail") for e in control_plane_errors if e.get("kind") == "paused-autopilot"],
+        }
+    except Exception:
+        pass
+    # M-927: wake Orchestrator on persistent control_plane_errors. Bounded
+    # cooldown (60 min) via M-86 metadata; never suppressed indefinitely.
+    control_plane_wake = {"armed": False, "errors": len(control_plane_errors)}
+    if control_plane_errors and (v2_apply or apply_incomplete_turns):
+        try:
+            _cp_state, _cp_err = read_control_plane_wake()
+            _last = parse_ts((_cp_state or {}).get("at"))
+            _cooldown_ok = not (_last and _last.tzinfo and 0 <= (t_start - _last).total_seconds() < CONTROL_PLANE_COOLDOWN_MIN * 60)
+            control_plane_wake["cooldown_ok"] = _cooldown_ok
+            control_plane_wake["last_at"] = (_cp_state or {}).get("at")
+            if _cooldown_ok:
+                _kinds = sorted({e.get("kind") for e in control_plane_errors if isinstance(e, dict)})
+                _text = f"orch-sweep control-plane: {len(control_plane_errors)} errors ({', '.join(_kinds[:4])}) - " + "; ".join(str(e.get('detail') or '')[:120] for e in control_plane_errors[:3])
+                _flags = ["--kind", "at", "--after", "1m", "--agent-id", TICK_AGENT,
+                          "--instruction", _text[:600]]
+                # Wake the Orchestrator card? No card: use the Leader card as
+                # the queue carrier would conflate; instead wake M-86 (delivery
+                # management) so the Orchestrator tick sees it. Fall back to
+                # recording only when the create fails.
+                _rc, _out, _err = sh(["multica", "issue", "wakeup", "create", M86_ID] + _flags + ["--output", "json"], timeout=60)
+                control_plane_wake["armed"] = (_rc == 0)
+                control_plane_wake["reason"] = "armed" if _rc == 0 else "arm-failed"
+                if _rc != 0:
+                    control_plane_wake["error"] = (_err.strip() or _out.strip())[:200]
+                else:
+                    _ok, _werr = write_control_plane_wake({"at": t_start.strftime("%Y-%m-%dT%H:%M:%SZ"), "count": len(control_plane_errors), "kinds": _kinds})
+                    control_plane_wake["state_written"] = _ok
+                    if _werr:
+                        control_plane_wake["state_write_error"] = _werr
+            else:
+                control_plane_wake["reason"] = "cooldown"
+        except Exception as _exc:
+            control_plane_wake["reason"] = "error"
+            control_plane_wake["error"] = repr(_exc)[:150]
     ACTIVITY = None
-    return {"stale_wakeups": stale_report, "board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
+    return {"stale_wakeups": stale_report, "architect_wakeups": architect_wake_report, "board": board, "gate_waiting": gate_waiting, "todo_reroutes": todo_reroutes,
             "cooldown_writes": cooldown_writes, "counts": counts, "stuck": stuck,
             "v2": v2,
             "difficulty": difficulty,
@@ -1925,8 +2392,10 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             "incomplete_turns": incomplete_turns,
             "queues": queues,
             "wip_breaches": wip_breaches, "seats": seats,
-            "eligible": {"engineers": pool_eligibility(ENGINEERS_ORDER, "engineer"),
-                         "reviewers": pool_eligibility(REVIEWERS_ORDER, "reviewer")}}
+            "control_plane_errors": control_plane_errors, "anomalies": anomalies,
+            "control_plane_wake": control_plane_wake,
+            "eligible": {"engineers": pool_eligibility(live_engineer_pool(names), "engineer"),
+                         "reviewers": pool_eligibility(live_reviewer_pool(names), "reviewer")}}
 
 # --------------------------------------------------- M-268 stuck-list (committee)
 def read_baseline():
@@ -2073,7 +2542,7 @@ def card_has_live_wait(issue, wakeups, t, tcache, chcache):
 
 def classify_incomplete_turns(issues, histories, activities, comments, wakeups,
                               state, t=None, max_issues=INCOMPLETE_TURNS_MAX_ISSUES,
-                              live_waits=None):
+                              live_waits=None, recovery_armed=False, **kwargs):
     """Pure D6 classifier. Inputs are snapshots keyed by issue id; unreadable
     snapshots are represented by an error string and fail closed. `live_waits`
     maps issue id to whether the card has a live wakeup now (M-720); missing
@@ -2154,10 +2623,31 @@ def classify_incomplete_turns(issues, histories, activities, comments, wakeups,
                 continue
             count = int(counts.get(key) or 0)
             if count >= 2:
+                # Already escalated twice: nothing new to do; safe to mark.
                 processed_now.append(rid)
                 continue
             if count < 2:
                 count += 1
+            # M-927: do not mark the run processed (and do not persist the
+            # incremented count) until the recovery action actually succeeds.
+            if not recovery_armed:
+                # Still surface the action for the caller, but leave state untouched.
+                if aid == INCOMPLETE_LEADER_ID:
+                    action = "leader_noop"
+                    target = aid
+                elif count == 1:
+                    action = "requeue_same_agent"
+                    target = aid
+                elif count == 2:
+                    action = "assign_leader"
+                    target = INCOMPLETE_LEADER_ID
+                else:
+                    continue
+                actions.append({"issue": issue.get("identifier"), "issue_id": iid,
+                                "run_id": rid, "agent_id": aid, "occurrence": count,
+                                "action": action, "target_agent_id": target,
+                                "reminder": INCOMPLETE_REMINDER})
+                continue
             counts[key] = count
             processed_now.append(rid)
             if aid == INCOMPLETE_LEADER_ID:
@@ -2189,6 +2679,62 @@ def classify_incomplete_turns(issues, histories, activities, comments, wakeups,
         state.pop("cursor", None)
     return {"checked_issues": len(selected), "eligible_issues": len(working),
             "actions": actions, "skipped": skipped, "state": state}
+
+
+def arm_incomplete_turns_recovery(result, issues_by_id, apply, limit, t):
+    """M-927: arm recovery wakes for incomplete-turn actions, marking processed
+    only on verified success. Dry run (apply=False) marks nothing. On apply,
+    each requeue/assign action arms a one-shot wake via arm_wake; only armed
+    wakes (exit 0) advance processed_run_ids and counts. leader_noop marks on
+    apply (explicit ack) without a wake. Failed arms leave state untouched so
+    the next tick retries. Returns the mutated result.
+    """
+    if not isinstance(result, dict) or not result.get("actions"):
+        return result
+    state = result.get("state")
+    if not isinstance(state, dict):
+        return result
+    counts = state.setdefault("counts", {})
+    processed = set(state.get("processed_run_ids") or [])
+    processed_now = []
+    for a in result["actions"]:
+        rid = a.get("run_id")
+        if not rid or rid in processed:
+            continue
+        act = a.get("action")
+        if act == "leader_noop":
+            if apply:
+                processed_now.append(rid)
+                a["acked"] = True
+            else:
+                a["dry_run"] = True
+            continue
+        if act not in ("requeue_same_agent", "assign_leader"):
+            continue
+        card = a.get("issue")
+        iid = a.get("issue_id")
+        target = a.get("target_agent_id") or a.get("agent_id")
+        # Recovery wake: resume the card now. One-shot, budget-enforced.
+        w = arm_wake(card, iid, "resume", ["--after", "1m"],
+                     apply, limit, t, agent_id=target)
+        a["recovery_wake"] = w
+        if apply and w.get("armed"):
+            processed_now.append(rid)
+            # Persist the incremented occurrence only on success.
+            key = None
+            iss = (issues_by_id or {}).get(iid) or {}
+            ident = iss.get("identifier") or card
+            if ident and a.get("agent_id"):
+                key = f"{ident}:{a.get('agent_id')}"
+            if key:
+                counts[key] = a.get("occurrence", 1)
+        elif not apply:
+            a["dry_run"] = True
+    if processed_now:
+        merged = list(dict.fromkeys((state.get("processed_run_ids") or []) + processed_now))
+        state["processed_run_ids"] = merged[-40:]
+        state["counts"] = dict(list(counts.items())[-40:])
+    return result
 
 
 def collect_incomplete_turns(issues, max_issues=INCOMPLETE_TURNS_MAX_ISSUES, issue_errors=None):
@@ -2468,6 +3014,20 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None):
     # event/every/cron cause gets a fire cap on top of its expiry.
     if ({"--event", "--every", "--cron"} & set(flags)) and "--max-fires" not in flags:
         flags = flags + ["--max-fires", str(WAKE_MAX_FIRES_DEFAULT)]
+    # M-686 (M-927: live Lead): never arm a wakeup targeting Architect
+    # Role/Claude Arc/archived Architects; redirect to live Lead Role instead.
+    # Owner decisions 01a24ee3/01a24ee6: never auto-wake the Architect Role.
+    if agent_id in (ARCHITECT_ROLE_ID, CLAUDE_ARC_ID, LIVE_ARCHITECT_ROLE_ID) + ARCHIVED_ARCHITECT_IDS:
+        agent_id = INCOMPLETE_LEADER_ID
+        act["redirected_from_architect"] = True
+    # M-927: never arm a wakeup targeting an archived/deleted agent; redirect
+    # to the live Lead Role so wakeup-create does not fail with rc=3.
+    if agent_id and not is_live_agent(agent_id, names if "names" in dir() else None):
+        # Strict roster check needs names; arm_wake has no roster param, so
+        # check the known-dead ids directly (archived pools + legacy lead).
+        if agent_id in (set(ARCHIVED_ARCHITECT_IDS) | set(LEAD_POOL) | set(REVIEWERS_ORDER) | set(ARCHITECT_POOL) | {"2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe", "9ecc1dde-1c4b-4f58-a9ef-1fcf59fb8545", "88908ce5-231a-450c-a2a1-5212e028a1eb"} - {LIVE_LEAD_ROLE_ID, LIVE_ARCHITECT_ROLE_ID, LIVE_ENGINEER_ROLE_ID, INCOMPLETE_LEADER_ID}):
+            act["redirected_from_archived"] = agent_id
+            agent_id = INCOMPLETE_LEADER_ID
     if agent_id:
         flags = flags + ["--agent-id", agent_id]
     act["agent_id"] = agent_id
@@ -2520,17 +3080,25 @@ PLAN_VERDICT_EVIDENCE_KIND = "plan_verdict"
 OWNER_WAIT_EVIDENCE_KINDS = ASK_EVIDENCE_KINDS + (PLAN_VERDICT_EVIDENCE_KIND,)
 
 
-def parked_owner_waits(runs):
+def parked_owner_waits(runs, open_questions=None):
     """[{kind, ref}] from unfinished runs parked on an Owner ask or plan verdict.
 
     A native ask and a plan verdict have no CLI list-by-issue; their open state
     is the unfinished `blocked` run parked on them. An answer/verdict cancels
     the park, and an expired/withdrawn card is reaped the same way, so neither
     leaves a parked run behind. `multica issue runs` already exposes this.
+
+    A `blocked` run is only an active Owner wait when no later run on the same
+    issue supersedes it: a later run carrying
+    `trigger_evidence_kind in ('question_answer','plan_verdict')` matching it,
+    or any newer completed/active run after it. (M-927)
     """
+    runs = [r for r in (runs or []) if isinstance(r, dict)]
+    # runs are newest-first; index i has newer runs before it.
+    superseding_kinds = ("question_answer", "plan_verdict")
     waits = []
-    for r in runs or []:
-        if not isinstance(r, dict) or r.get("completed_at"):
+    for i, r in enumerate(runs):
+        if r.get("completed_at"):
             continue
         if (r.get("status") or "").lower() != ASK_PARK_STATUS:
             continue
@@ -2538,7 +3106,27 @@ def parked_owner_waits(runs):
         kind = r.get("trigger_evidence_kind") or evidence.get("kind")
         if kind not in OWNER_WAIT_EVIDENCE_KINDS:
             continue
-        waits.append({"kind": kind, "ref": evidence.get("ref_id")})
+        ref = evidence.get("ref_id")
+        # Superseded if any newer run answers/verdicts this ref or is a newer
+        # completed/active run.
+        superseded = False
+        for newer in runs[:i]:
+            nk = newer.get("trigger_evidence_kind") or ((newer.get("attribution") or {}).get("evidence") or {}).get("kind")
+            ne = (newer.get("attribution") or {}).get("evidence") or {}
+            nref = ne.get("ref_id")
+            if nk in superseding_kinds and (nref is None or nref == ref):
+                superseded = True
+                break
+            if (newer.get("status") or "").lower() in ACTIVE_RUN_STATUSES or newer.get("completed_at"):
+                superseded = True
+                break
+        if superseded:
+            continue
+        # Cross-check live open question cards when provided.
+        if open_questions is not None and open_questions == 0 and kind in ("question_answer", "question_card"):
+            # no live open cards -> stale park
+            continue
+        waits.append({"kind": kind, "ref": ref})
     return waits
 
 
@@ -2648,7 +3236,7 @@ def load_sweep_config(path=None):
     """Read optional orch-sweep.json config next to orch-sweep; fall back to defaults."""
     cfg = {
         "default_wait_timeout_min": DEFAULT_WAIT_TIMEOUT_MIN,
-        "escalation_target": ARCHITECT_ROLE_ID,
+        "escalation_target": CLAUDE_ARCHITECT_ID,
         "escalation_fallback": CLAUDE_ARCHITECT_ID,
     }
     p = path or os.environ.get("ORCH_SWEEP_CONFIG") or SWEEP_CONFIG_DEFAULT
@@ -2923,8 +3511,10 @@ def propose_driver(fact):
     if fact.get("account_state") == "cooling":
         drv = cooldown_driver(fact)
     # D3 item 4: Leader-owned cards are resumed, not skipped; the wake targets
-    # the Leader because `--agent-id` is the assignee.
-    if fact.get("assignee_id") in LEAD_POOL:
+    # the Leader because `--agent-id` is the assignee. (M-927: live Lead Role
+    # plus legacy pool, archived filtered by is_live_agent when roster known.)
+    _lead_ids = {LIVE_LEAD_ROLE_ID, INCOMPLETE_LEADER_ID} | set(LEAD_POOL)
+    if fact.get("assignee_id") in _lead_ids:
         drv["leader_owned"] = True
     return drv
 
@@ -2969,7 +3559,7 @@ def build_invariant(facts, scope_total=None):
             "satisfied_by": by, "violators": violators}
 
 
-def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
+def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row, dcache=None,
                      wait_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN,
                      wait_gh_fn=None, wait_http_fn=None, names=None):
     """Per-card facts for D2/D3: run, live wakeups, open asks, waits, refs, PRs."""
@@ -3015,26 +3605,32 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row,
                 newest.get("model_override")
                 or ((names or {}).get(issue.get("assignee_id")) or {}).get("model")
             )
-    # Parked Owner waits come from runs already fetched (no extra subprocess).
-    parked_waits = parked_owner_waits(runs_list)
+    # M-927: read live open-question count FIRST so parked_owner_waits can
+    # cross-check stale parks (answered asks with no live question card).
+    # read_open_questions errors fail open (qerr -> n=None -> no cross-check).
+    n, qerr = read_open_questions(iid)
+    if qerr:
+        f["errors"].append("questions")
+        n = None
+    parked_waits = parked_owner_waits(runs_list, open_questions=n)
     wakeups = card_wakeups(iid)
-    live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache)
+    live, f["wakeup_detail"] = wakeup_liveness(wakeups, key, f["idle_min"], t, tcache, chcache, dcache)
     f["live_wakeups"] = len(live)
     f["live_condition_wakeups"] = [w for w in live if w.get("condition")]
     if not f["active_run"] and not live:
-        n, qerr = read_open_questions(iid)
-        if qerr:
-            f["errors"].append("questions")
-            n = 0
+        n_count = n if isinstance(n, int) else 0
         # Legacy structured questions + runs parked on an Owner ask or plan
         # verdict. A parked `plan_verdict` is an open Owner wait exactly like
         # an ask: the card is driven by the Owner's verdict, not routable by
         # the sweep (M-657). Parked waits are still applied even when
-        # read_open_questions errors (M-726).
-        f["open_asks"] = n + len(parked_waits)
-        if parked_waits:
-            f["owner_wait_kinds"] = sorted({w["kind"] for w in parked_waits})
-            f["owner_wait_refs"] = [str(w["ref"]) for w in parked_waits if w["ref"]]
+        # read_open_questions errors (M-726). M-927: parked_waits already
+        # excludes answered/stale parks via superseding-run + open-question
+        # cross-check above.
+        waits = parked_waits
+        f["open_asks"] = n_count + len(waits)
+        if waits:
+            f["owner_wait_kinds"] = sorted({w["kind"] for w in waits})
+            f["owner_wait_refs"] = [str(w["ref"]) for w in waits if w["ref"]]
     elif f["status"] == "blocked" and parked_waits:
         # M-726: reflect parked Owner waits even when live wakeups exist, so
         # open_asks stays accurate for blocked(owner) cards (runs already fetched).
@@ -3076,10 +3672,7 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
     clusters = {}
     for b in blocked:
         if b["kind"] == "owner":
-            # M-726: a blocked(owner) card that already has an open Owner ask
-            # (parked native ask / plan verdict) must not re-enter the Leader
-            # queue; the Owner is already being asked. Only owner-blocked cards
-            # with open_asks == 0 need the Leader to ask.
+            # M-726: skip blocked(owner) cards that already have an open Owner ask.
             if (by_card.get(b["card"], {}).get("open_asks", 0) or 0) > 0:
                 continue
             clusters.setdefault(b["cluster"], []).append(b["card"])
@@ -3208,17 +3801,32 @@ def write_leader_arm(card_id, state):
 
 
 def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None, names=None):
-    """M-705 D3: prefer Architect Role for overdue waits / model errors when its
-    tier route is ready; otherwise fall back to an active non-cooling leader
-    (LEAD_POOL, then Architect Role, then Lead / INCOMPLETE_LEADER_ID)."""
+    """M-705 D3 (M-686 amendment 2026-12-07, M-927 live roles): NEVER auto-wake
+    the Architect Role (gemini neon) — quota burn. Prefer the dynamically
+    resolved live Lead Role, then the filtered legacy pool. Returns None
+    (no-live-leader) when no live, non-cooling leader exists.
+    The Leader wakes the Architect Role on its own cadence (every 8 h)."""
+    resolved = resolve_live_roles(names)
+    live_lead_id = resolved.get("Lead") or LIVE_LEAD_ROLE_ID
+    roster_keys = (*LEAD_POOL, ARCHITECT_ROLE_ID, INCOMPLETE_LEADER_ID, LIVE_LEAD_ROLE_ID)
+    if live_lead_id:
+        roster_keys = roster_keys + (live_lead_id,)
     has_live_roster = bool(
-        names and any(k in names for k in (*LEAD_POOL, ARCHITECT_ROLE_ID, INCOMPLETE_LEADER_ID))
+        names and any(k in names for k in roster_keys)
     )
 
     def _is_active(aid):
         if not has_live_roster:
-            return True
-        return aid in names and (names.get(aid) or {}).get("status") != "archived"
+            return is_live_agent(aid, names) if names else True
+        # Strict: present in roster, not archived, not status archived.
+        if aid not in names:
+            return False
+        info = names.get(aid) or {}
+        if info.get("archived_at") not in (None, "", False):
+            return False
+        if str(info.get("status") or "").lower() == "archived":
+            return False
+        return True
 
     def _arch_ready():
         if not _is_active(ARCHITECT_ROLE_ID):
@@ -3233,18 +3841,18 @@ def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None, names=N
             pass
         return False
 
-    if (queue.get("overdue_waits") or queue.get("model_errors")) and _arch_ready():
-        return ARCHITECT_ROLE_ID
+    # M-686: do not auto-wake Architect Role; route overdue/model errors to
+    # a leader instead. Prefer the dynamically resolved live Lead Role.
+    if live_lead_id and _is_active(live_lead_id) and row_state(agent_row.get(live_lead_id) or {}, t) != "cooling":
+        return live_lead_id
     live_lead = next(
-        (a for a in LEAD_POOL
+        (a for a in live_lead_pool(names)
          if _is_active(a) and row_state(agent_row.get(a) or {}, t) != "cooling"),
         None,
     )
     if live_lead:
         return live_lead
     if has_live_roster:
-        if _arch_ready():
-            return ARCHITECT_ROLE_ID
         if (_is_active(INCOMPLETE_LEADER_ID)
                 and row_state(agent_row.get(INCOMPLETE_LEADER_ID) or {}, t) != "cooling"):
             return INCOMPLETE_LEADER_ID
@@ -3355,7 +3963,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
              wait_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN, wait_gh_fn=None,
              wait_http_fn=None, escalation_route_fn=None):
     """D2 + D3 + D4 + M-705 waits in one pass, bounded by card_cap (oldest idle first)."""
-    tcache, chcache = {}, {}
+    tcache, chcache, dcache = {}, {}, {}
     scope = [i for i in issues if i.get("status") in V2_STATUSES]
     # M-704: parked cards sort last so they never use up the cap.
     scope.sort(key=lambda i: (card_stale(i, t), i.get("last_activity_at") or ""))
@@ -3369,7 +3977,7 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
         selected.sort(key=lambda i: i.get("last_activity_at") or "")
     else:
         selected = scope
-    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row,
+    facts = [collect_v2_facts(i, t, all_prs, tcache, chcache, agent_row, dcache=dcache,
                               wait_timeout_min=wait_timeout_min,
                               wait_gh_fn=wait_gh_fn, wait_http_fn=wait_http_fn,
                               names=names) for i in selected]
@@ -3449,8 +4057,8 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
                 escalations.append({"card": v["card"], "reason": drv.get("why"),
                                     "driver": drv})
 
-    idle = [a for a in ENGINEERS_ORDER
-            if wip.get(a, 0) == 0 and (names.get(a) or {}).get("status") != "archived"
+    idle = [a for a in live_engineer_pool(names)
+            if wip.get(a, 0) == 0 and is_live_agent(a, names)
             and row_state(agent_row.get(a) or {}, t) != "cooling"]
     has_model_err = any(v["proposed"].get("action") == "escalate-model" for v in inv["violators"])
     me_ledger = read_model_error_ledger() if has_model_err else {}
@@ -3581,6 +4189,11 @@ def build_gate_decision(result, baseline=None):
     ping = v2.get("leader_ping") or {}
     if ping.get("reason") in ("would-arm", "armed"):
         reasons.append(f"leader_ping:{ping.get('items', 0)}")
+    # M-927: control-plane errors always wake (bounded cooldown is enforced by
+    # the control_plane_wake arming path, never by suppressing gate reasons).
+    for e in ((result or {}).get("control_plane_errors") or []):
+        if isinstance(e, dict) and e.get("kind"):
+            reasons.append(f"control_plane:{e.get('kind')}")
 
     for esc in v2.get("escalations") or []:
         if esc.get("reason") == "budget-exhausted" and esc.get("escalate") is False:
@@ -3622,7 +4235,9 @@ def build_gate_decision(result, baseline=None):
             "model_errors": len(v2.get("model_errors") or []),
             "v2_violators": len(v2.get("violators") or []),
             "leader_queue_items": (v2.get("leader_queue") or {}).get("items", 0),
+            "control_plane_errors": len((result or {}).get("control_plane_errors") or []),
         },
+        "control_plane_errors": (result or {}).get("control_plane_errors") or [],
     }
 
 
