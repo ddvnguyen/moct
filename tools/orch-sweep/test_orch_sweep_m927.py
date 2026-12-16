@@ -8,10 +8,11 @@ injected rosters/histories.
 """
 import importlib.machinery
 import importlib.util
+import os
 import sys
 from datetime import datetime, timezone
 
-PATH = "./orch-sweep"
+PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orch-sweep")
 loader = importlib.machinery.SourceFileLoader("m927", PATH)
 spec = importlib.util.spec_from_loader("m927", loader)
 s = importlib.util.module_from_spec(spec)
@@ -107,9 +108,10 @@ runs_open = [
 check("a-open-ask-kept",
       len(s.parked_owner_waits(runs_open, open_questions=1)) == 1,
       str(s.parked_owner_waits(runs_open, open_questions=1)))
-# stale park: no live question card -> hidden
-check("a-stale-park-hidden",
-      s.parked_owner_waits(runs_open, open_questions=0) == [],
+# native ask: open_questions (legacy count) never reaps a parked native ask,
+# because `multica question list` cannot see native ask cards. (M-927 review #3)
+check("a-stale-park-not-reaped",
+      len(s.parked_owner_waits(runs_open, open_questions=0)) == 1,
       str(s.parked_owner_waits(runs_open, open_questions=0)))
 # answered plan verdict
 runs_verdict = [
@@ -153,6 +155,10 @@ check("c-dry-run-marks-nothing",
       res["state"]["processed_run_ids"] == [] and res["state"]["counts"] == {},
       f"processed={res['state']['processed_run_ids']} counts={res['state']['counts']}")
 # arm path: dry-run (apply=False) still marks nothing
+s.sh = lambda args, timeout=90: (0, "{\"id\": \"w1\"}", "")
+s.wake_refusal = lambda cid: None
+s.read_wake_budget = lambda cid: ({}, "absent")
+s.write_wake_budget = lambda cid, b: (True, None)
 res2 = s.classify_incomplete_turns(
     issues, {"iid1": hist}, {"iid1": []}, {"iid1": []}, {"iid1": []},
     dict(state), t=T, live_waits={}, recovery_armed=False)
@@ -162,6 +168,19 @@ armed = s.arm_incomplete_turns_recovery(
 check("c-arm-dry-run-marks-nothing",
       armed["state"]["processed_run_ids"] == [],
       str(armed["state"]["processed_run_ids"]))
+# arm path: a failed wakeup create (rc != 0) leaves processed/counts untouched
+res3 = s.classify_incomplete_turns(
+    issues, {"iid1": hist}, {"iid1": []}, {"iid1": []}, {"iid1": []},
+    dict(state), t=T, live_waits={}, recovery_armed=False)
+s.sh = lambda args, timeout=90: (3, "", "permission denied")
+failed_arm = s.arm_incomplete_turns_recovery(
+    {"actions": list(res3["actions"]), "state": dict(res3["state"])},
+    {"iid1": issues[0]}, apply=True, limit=6, t=T)
+check("c-failed-arm-marks-nothing",
+      failed_arm["state"]["processed_run_ids"] == []
+      and failed_arm["state"]["counts"] == {}
+      and failed_arm["actions"][0].get("recovery_wake", {}).get("armed") is False,
+      str(failed_arm["actions"]))
 
 # (d) control_plane_errors flags no-live-leader, wakeup-create-failed, paused autopilots
 errs_nolead = s.build_control_plane_errors(

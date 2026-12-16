@@ -411,10 +411,12 @@ def is_live_agent(aid, names=None):
     """
     if not aid:
         return False
-    if names is None:
+    if not names:
         try:
             names = agent_names()
         except Exception:
+            return True
+        if not names:
             return True
     if isinstance(names, list):
         roster = {}
@@ -3092,6 +3094,11 @@ def parked_owner_waits(runs, open_questions=None):
     issue supersedes it: a later run carrying
     `trigger_evidence_kind in ('question_answer','plan_verdict')` matching it,
     or any newer completed/active run after it. (M-927)
+
+    `open_questions` is accepted for callers but intentionally not used to
+    reap a parked run: `multica question list` only sees legacy structured
+    questions and reports 0 for native ask cards, so 0 would false-positive
+    every genuinely open native ask (M-927 review #3).
     """
     runs = [r for r in (runs or []) if isinstance(r, dict)]
     # runs are newest-first; index i has newer runs before it.
@@ -3122,10 +3129,12 @@ def parked_owner_waits(runs, open_questions=None):
                 break
         if superseded:
             continue
-        # Cross-check live open question cards when provided.
-        if open_questions is not None and open_questions == 0 and kind in ("question_answer", "question_card"):
-            # no live open cards -> stale park
-            continue
+        # Native asks and plan verdicts have no CLI list-by-issue: their open
+        # state is the parked run itself (see read_open_questions docstring).
+        # A legacy `question_card` count (open_questions) is tracked
+        # separately via n_count in collect_v2_facts and must not be used to
+        # reap a parked native ask — doing so false-positives on every native
+        # ask, which `multica question list` cannot see. (M-927 review #3)
         waits.append({"kind": kind, "ref": ref})
     return waits
 
