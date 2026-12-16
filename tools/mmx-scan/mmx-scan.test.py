@@ -179,7 +179,25 @@ def grow(day, agent, cards, corrected, tok, done, din):
     return r
 
 
-def gate_rows(after_tok, after_days=14):
+def add_workspace_rows(rows, stalled=0.0, stalled_from=""):
+    """Append the `_workspace` total rows exactly as `snapshot_day` writes them.
+
+    Board-level Flow-Liveness counts (`stalled_card_hours`) live on this row
+    only, so a gate/compare fixture without it can never score flow_liveness.
+    """
+    per_day = {}
+    for r in rows:
+        per_day.setdefault(r["date"], []).append(r)
+    out = list(rows)
+    for d, rs in sorted(per_day.items()):
+        ws = {k: sum(r.get(k, 0) or 0 for r in rs) for k in mod.COUNT_KEYS}
+        ws.update(date=d, agent=mod.WORKSPACE_ROW, agent_id=None)
+        ws["stalled_card_hours"] = stalled if d >= stalled_from else 0.0
+        out.append(ws)
+    return out
+
+
+def gate_rows(after_tok, after_days=14, stalled=0.0):
     r2 = random.Random(3)
     out = []
     for d in days(14, "2026-11-01"):
@@ -187,7 +205,7 @@ def gate_rows(after_tok, after_days=14):
                 grow(d, "K", 3, r2.choice([1, 2]), 30000 + r2.randint(0, 4000), 2, 4.0 + r2.random() * 3)]
     for d in days(after_days, "2026-11-15"):
         out += [grow(d, "C", 3, 0, after_tok, 3, 6.0), grow(d, "K", 3, 0, after_tok, 3, 6.0)]
-    return out
+    return add_workspace_rows(out, stalled, "2026-11-15")
 
 
 # Clear win on all three components -> kept, with per-agent gains reported.
@@ -241,7 +259,7 @@ def noise_rows():
         for i, d in enumerate(days(14, start)):
             out += [grow(d, "C", 3, i % 2, pat[i % 8], 2, 4.0 + (i % 3)),
                     grow(d, "K", 3, i % 2, pat[(i + 3) % 8], 2, 4.0 + ((i + 1) % 3))]
-    return out
+    return add_workspace_rows(out)
 
 
 j = mod.gate_judge(noise_rows(), "2026-11-15", "2026-11-28")
@@ -409,7 +427,7 @@ def sparse_rows(non_null):
     for d in days(14, "2026-11-15"):
         out += [grow(d, "C", 3, 0, 22000, 3, 6.0),
                 grow(d, "K", 3, 0, 22000, 3, 6.0)]
-    return out
+    return add_workspace_rows(out)
 
 
 j = mod.gate_judge(sparse_rows(4), "2026-11-15", "2026-11-28")
@@ -622,5 +640,169 @@ except Exception:
     ok = False
 fail += not ok
 print(("ok  " if ok else "FAIL"), "retro-bundle: days mode produces bundle")
+
+# --- M-929: Flow-Liveness telemetry + harness UUID linter + gate guardrail ---
+from datetime import timezone as _tz
+
+_T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=_tz.utc)
+
+
+def _tl_status(h, f, t):
+    return {"type": "activity", "action": "status_changed",
+            "created_at": (_T0 + timedelta(hours=h)).isoformat(),
+            "details": {"from": f, "to": t}}
+
+
+def _run(h, iid="i1"):
+    return {"id": f"r{h}", "issue_id": iid,
+            "created_at": (_T0 + timedelta(hours=h)).isoformat()}
+
+
+# untriggered: status change into in_progress with no run in 5m.
+tls = {"i1": [_tl_status(0, "todo", "in_progress")]}
+runs_map = {"i1": []}
+u = mod.find_untriggered_handoffs(tls, runs_map, _T0 - timedelta(hours=1), _T0 + timedelta(hours=1))
+ok = len(u) == 1 and u[0]["detail"] == "todo->in_progress"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: status change with no run is untriggered", u if not ok else "")
+
+runs_map = {"i1": [_run(0.03)]}  # ~2m later: handoff fulfilled.
+u = mod.find_untriggered_handoffs(tls, runs_map, _T0 - timedelta(hours=1), _T0 + timedelta(hours=1))
+ok = len(u) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: status change with a run in 5m is triggered")
+
+# non-active target is not a handoff.
+tls2 = {"i2": [_tl_status(0, "in_progress", "blocked")]}
+u = mod.find_untriggered_handoffs(tls2, {"i2": []}, _T0 - timedelta(hours=1), _T0 + timedelta(hours=1))
+ok = len(u) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: move to blocked is not a handoff")
+
+# stalled: active idle >60m with no run/wakeup/ask.
+issues = [{"id": "i1", "identifier": "M-1", "title": "t", "status": "in_progress",
+           "updated_at": (_T0 - timedelta(hours=2)).isoformat()},
+          {"id": "i2", "identifier": "M-2", "title": "t", "status": "todo",
+           "updated_at": (_T0 - timedelta(hours=5)).isoformat()}]
+s = mod.find_stalled_cards(issues, {}, {}, {}, _T0)
+ok = len(s) == 1 and s[0]["card"] == "M-1" and s[0]["idle_hours"] >= 1.9
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: idle in_progress with nothing live is stalled", s if not ok else "")
+
+s = mod.find_stalled_cards(issues, {"i1": 1}, {}, {}, _T0)
+ok = len(s) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: active run excuses the stall")
+
+s = mod.find_stalled_cards(issues, {}, {}, {"i1": 1}, _T0)
+ok = len(s) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: live wakeup excuses the stall")
+
+# scheduler errors: baseline escalations + blocked wakeup writes + archived sweep target.
+base = {"escalations": [{"card": "M-913", "reason": "wakeup-create-failed"}],
+        "wakeup_write_perm_error": {"blocked_cards": ["M-913", "M-911"], "note": "rc=3"}}
+sweep = {"escalation_target": "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"}
+c = mod.count_scheduler_errors(base, None, sweep)
+ok = c["count"] == 4  # 1 escalation + 2 blocked + 1 archived target.
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: scheduler errors count control-plane failures", c if not ok else "")
+
+# paused autopilots.
+aps = [{"id": "a1", "title": "Leader hourly deep checkup", "status": "paused", "pause_reason": "agent_runtime_required"},
+       {"id": "a2", "title": "other", "status": "active", "pause_reason": None}]
+p = mod.find_paused_autopilots(aps)
+ok = len(p) == 1 and p[0]["pause_reason"] == "agent_runtime_required" and p[0]["system"] is True
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: paused system autopilots flagged", p if not ok else "")
+
+# dangling UUIDs: archived pool reference vs live agent.
+texts = {"autopilots/leader/prompt.md": "hand off to Lead (2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe) now"}
+d = mod.find_dangling_uuids(texts, {})
+ok = len(d) == 1 and d[0]["status"] == "archived"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: archived UUID in prompt is dangling", d if not ok else "")
+
+live = {"2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe": {"id": "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe", "archived_at": None}}
+d = mod.find_dangling_uuids(texts, live)
+ok = len(d) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: live UUID is not dangling")
+
+arch = {"2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe": {"id": "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe",
+                                                "archived_at": "2026-12-09T17:07:30Z"}}
+d = mod.find_dangling_uuids(texts, arch)
+ok = len(d) == 1
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: archived agent UUID is dangling")
+
+# The live agent map must ask for archived agents: `agent list` hides them, so a
+# newly archived target would look "unknown" and slip past the linter (M-929
+# review fix). Any archived agent, not only the hardcoded dead pool, is flagged.
+_seen = {}
+
+
+def _fake_cli(args, allow_fail=False):
+    _seen["args"] = list(args)
+    return ([{"id": "abcd1234-1111-2222-3333-444455556666",
+              "archived_at": "2026-12-15T00:00:00Z"}], "")
+
+
+_orig_cli = mod.cli
+mod.cli = _fake_cli
+amap = mod._live_agents_map()
+d = mod.find_dangling_uuids(
+    {"autopilots/x/prompt.md": "targets abcd1234-1111-2222-3333-444455556666"}, amap)
+ok = "--include-archived" in _seen["args"] and len(d) == 1 and d[0]["status"] == "archived"
+mod.cli = _orig_cli
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: live agent map includes archived agents", d if not ok else "")
+
+# markdown rendering must handle a successful scheduler_errors dict
+# ({"count","details"}); it used to treat every dict as "unavailable" and crash
+# with KeyError on the live path (M-929 review fix).
+_o = {"window": {"since": "2026-12-16T00:00:00+00:00", "until": "2026-12-16T01:00:00+00:00"},
+      "counts": {}, "items": [], "pending_memory": [],
+      "untriggered_handoffs": [], "stalled_cards": [], "stalled_card_hours": 0,
+      "scheduler_errors": {"count": 2, "details": ["M-1:wakeup-create-failed"]},
+      "paused_system_autopilots": [], "dangling_agent_uuids": []}
+txt = mod.render_signals(_o)
+ok = "- scheduler_errors: 2" in txt and "M-1:wakeup-create-failed" in txt
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: markdown renders scheduler error counts")
+
+# COUNT_KEYS / METRICS / gate wiring.
+ok = all(k in mod.COUNT_KEYS for k in ("untriggered_handoffs", "stalled_card_hours",
+                                       "scheduler_errors", "paused_autopilots", "dangling_uuids"))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: COUNT_KEYS carries daily flow counts")
+
+ok = "stalled_hours_per_card" in mod.METRICS and "flow_liveness" in mod.SIM_COMPONENTS
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: gate has a flow-liveness component")
+
+# Gate guardrail: throughput win with a stall regression must not pass as kept.
+# The stall counts sit on the `_workspace` row (as snapshot_day writes them); the
+# gate must read that row, not pool agent rows that carry 0.
+rows = gate_rows(22000, stalled=30)
+j = mod.gate_judge(rows, "2026-11-15", "2026-11-28")
+ok = j["verdict"] == "rejected" and any("flow_liveness" in x for x in j["reasons"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: stall regression rejects despite throughput win",
+      j["verdict"], j["reasons"] if not ok else "")
+
+# Same rows, no stall: the flow component reads 0/0 -> 0 and the win stays kept.
+j = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28")
+ok = j["verdict"] == "kept" and j["components"]["flow_liveness"]["after_mean"] == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: no stall keeps the throughput win",
+      j["verdict"], j["components"]["flow_liveness"] if not ok else "")
+
+# compare reads the same row: a stall rise is a positive effect for the guard.
+ev = mod.evaluate(gate_rows(22000, stalled=30), "stalled_hours_per_card", [], "2026-11-15")
+ok = ev["effect"] is not None and ev["effect"] > 0 and ev["lower_is_better"] is True
+fail += not ok
+print(("ok  " if ok else "FAIL"), "compare: workspace stall rows score the guard",
+      ev["effect"] if not ok else "")
 
 sys.exit(1 if fail else 0)

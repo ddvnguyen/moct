@@ -72,6 +72,20 @@ CURSOR_RE = re.compile(r'--before "([^"]+)"')
 # Native Owner question card (`ask` on the multica MCP server).
 ASK_RE = re.compile(r"(?:^|__)ask$")
 
+# --- M-929: Flow-Liveness telemetry (RSI survivorship-bias fix) -----------------
+# Active working states: a handoff into one of these must start a run, and a
+# card sitting here with no run/wakeup/ask is stalled. Side states (blocked,
+# wait_for_decision) and entry states (backlog/todo) are excluded on purpose.
+ACTIVE_FLOW_STATUSES = {"planing_2", "in_progress", "agent_review_deploy"}
+FLOW_HANDOFF_WINDOW_MIN = 5
+FLOW_STALL_MIN = 60
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+# Archived IDs that must never be targeted (M-925 root cause 2bd96ccd etc.).
+KNOWN_ARCHIVED_IDS = {"2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"}
+KNOWN_ARCHIVED_PREFIXES = {"2bd96ccd", "bd7b7aae", "9ecc1dde", "7895c8ca", "96a1cd5e"}
+SYSTEM_AP_HINTS = ("leader hourly", "orchestrat", "mmx curator", "daily rollover",
+                   "deep checkup")
+
 
 def ts(s):
     if not s:
@@ -327,6 +341,289 @@ def timeline(issue_id):
     return d or []
 
 
+# --- M-929: Flow-Liveness pure detectors (unit-tested, no network) -------------
+
+def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
+                              window_min=FLOW_HANDOFF_WINDOW_MIN):
+    """Handoffs that started no run: forward status_changed into an active
+    state, or an assignee change, with zero runs enqueued within `window_min`.
+
+    timelines: {issue_id: [timeline events]}; runs_by_issue: {issue_id: [runs
+    with created_at]}; since/until bound the handoff events. Pure: the live
+    `signals`/`snapshot_day` wrappers build these maps from CLI reads.
+    """
+    out = []
+    for iid, tl in (timelines or {}).items():
+        runs = runs_by_issue.get(iid, []) if runs_by_issue else []
+        run_times = [ts(r.get("created_at")) for r in runs]
+        run_times = [t for t in run_times if t is not None]
+        for e in tl or []:
+            if e.get("type") != "activity":
+                continue
+            action = (e.get("action") or "")
+            at = ts(e.get("created_at"))
+            if not at or not (since <= at < until):
+                continue
+            handoff = False
+            detail = ""
+            if action == "status_changed":
+                d = e.get("details") or {}
+                f, t = d.get("from"), d.get("to")
+                if t in ACTIVE_FLOW_STATUSES and f != t:
+                    handoff = True
+                    detail = f"{f}->{t}"
+            elif "assign" in action.lower():
+                handoff = True
+                detail = action
+            if not handoff:
+                continue
+            late = at + timedelta(minutes=window_min)
+            if not any(r is not None and at <= r < late for r in run_times):
+                out.append({"issue_id": iid, "at": e.get("created_at"),
+                            "kind": "untriggered_handoff", "detail": detail})
+    out.sort(key=lambda x: (x["issue_id"], x["at"] or ""))
+    return out
+
+
+def find_stalled_cards(issues, active_runs, open_asks, live_wakeups, now,
+                       idle_min=FLOW_STALL_MIN):
+    """Active cards idle >`idle_min` with no active run, no open ask/plan and
+    no live wakeup. All inputs are pre-fetched maps; pure for tests.
+
+    issues: [{id, identifier, title, status, updated_at}]; active_runs,
+    open_asks, live_wakeups: {issue_id: truthy-count}. Returns [{card,...}].
+    """
+    out = []
+    cutoff = now - timedelta(minutes=idle_min)
+    for i in issues or []:
+        if (i.get("status") or "") not in ACTIVE_FLOW_STATUSES:
+            continue
+        updated = ts(i.get("updated_at"))
+        if not updated or not (updated < cutoff):
+            continue
+        iid = i.get("id")
+        if active_runs.get(iid):
+            continue
+        if open_asks.get(iid):
+            continue
+        if live_wakeups.get(iid):
+            continue
+        idle_h = (now - updated).total_seconds() / 3600.0
+        out.append({"issue_id": iid, "card": i.get("identifier") or (iid or "")[:13],
+                    "title": (i.get("title") or "")[:80], "status": i.get("status"),
+                    "idle_hours": round(idle_h, 2),
+                    "detail": f"idle {round(idle_h, 1)}h, no run/wakeup/ask"})
+    out.sort(key=lambda x: x["idle_hours"], reverse=True)
+    return out
+
+
+def count_scheduler_errors(baseline=None, gate_tail=None, sweep_json=None):
+    """Count scheduler control-plane errors from orch-sweep/orch-gate state.
+
+    baseline: parsed M-86 `orch_baseline` dict (escalations + wakeup_write_perm_error);
+    gate_tail: list of parsed orch-gate gate.jsonl rows; sweep_json: parsed
+    orch-sweep.json. Pure: live wrapper fetches best-effort, unavailable when absent.
+    """
+    n = 0
+    details = []
+    try:
+        if isinstance(baseline, dict):
+            for esc in baseline.get("escalations") or []:
+                if str((esc or {}).get("reason") or "") in ("wakeup-create-failed", "no-live-leader",
+                                                            "control_plane_error"):
+                    n += 1
+                    details.append(f"{esc.get('card')}:{esc.get('reason')}")
+            wpe = baseline.get("wakeup_write_perm_error")
+            if isinstance(wpe, dict) and (wpe.get("blocked_cards") or wpe.get("note")):
+                blocked = wpe.get("blocked_cards") or []
+                n += len(blocked) if blocked else 1
+                details.append(f"wakeup_write_perm_error:{len(blocked) if blocked else 1}")
+    except Exception:
+        pass
+    try:
+        if isinstance(sweep_json, dict):
+            for key in ("escalation_target", "escalation_fallback", "INCOMPLETE_LEADER_ID"):
+                v = sweep_json.get(key)
+                if isinstance(v, str) and (v.lower() in KNOWN_ARCHIVED_IDS
+                                          or v.split("-")[0].lower() in KNOWN_ARCHIVED_PREFIXES):
+                    n += 1
+                    details.append(f"sweep_json:{key}=archived")
+    except Exception:
+        pass
+    return {"count": n, "details": details[:20]}
+
+
+def find_paused_autopilots(autopilots):
+    """Paused autopilots with pause reasons; flags likely-system ones."""
+    out = []
+    for ap in autopilots or []:
+        if not isinstance(ap, dict):
+            continue
+        if (ap.get("status") or "") != "paused":
+            continue
+        title = str(ap.get("title") or "")
+        out.append({"id": ap.get("id"), "title": title[:120],
+                    "assignee_id": ap.get("assignee_id"),
+                    "pause_reason": ap.get("pause_reason"),
+                    "system": any(h in title.lower() for h in SYSTEM_AP_HINTS)})
+    return sorted(out, key=lambda x: x["title"])
+
+
+def find_dangling_uuids(texts, agents):
+    """UUIDs referenced in harness text that are archived or missing.
+
+    texts: {source: text}; agents: [{id, archived_at}] or {id: {archived_at}}.
+    Returns [{uuid, sources, status}] where status is archived|missing.
+    """
+    if isinstance(agents, dict):
+        amap = agents
+    else:
+        amap = {}
+        for a in agents or []:
+            if isinstance(a, dict) and a.get("id"):
+                amap[str(a["id"]).lower()] = a
+    hits = {}
+    for src, text in (texts or {}).items():
+        if not isinstance(text, str):
+            continue
+        for m in UUID_RE.findall(text):
+            u = m.lower()
+            hits.setdefault(u, set()).add(src)
+    out = []
+    for u, srcs in hits.items():
+        rec = amap.get(u)
+        if rec is None:
+            # Unknown UUIDs are only interesting when they look like the known
+            # dead pool (avoids flagging every task/run id in prompts).
+            if u in KNOWN_ARCHIVED_IDS or u.split("-")[0] in KNOWN_ARCHIVED_PREFIXES:
+                out.append({"uuid": u, "sources": sorted(srcs), "status": "archived"})
+            continue
+        archived = rec.get("archived_at") if isinstance(rec, dict) else getattr(rec, "archived_at", None)
+        if archived:
+            out.append({"uuid": u, "sources": sorted(srcs), "status": "archived"})
+    return sorted(out, key=lambda x: x["uuid"])
+
+
+def _live_texts_for_lint():
+    """Best-effort harness texts for the dangling-UUID linter (live)."""
+    texts = {}
+    try:
+        ws, _ = cli(["workspace", "get", "--output", "json"], allow_fail=True)
+        if isinstance(ws, dict) and ws.get("context"):
+            texts["workspace/context"] = ws["context"]
+    except Exception:
+        pass
+    try:
+        lst, _ = cli(["agent", "list", "--output", "json"], allow_fail=True)
+        for a in (lst or [])[:50]:
+            try:
+                d, _ = cli(["agent", "get", a["id"], "--output", "json"], allow_fail=True)
+                if isinstance(d, dict) and d.get("instructions"):
+                    texts[f"agents/{a.get('name') or a['id']}"] = d["instructions"]
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        aps, _ = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
+        aps = aps if isinstance(aps, list) else (aps or {}).get("autopilots", [])
+        for ap in aps or []:
+            try:
+                d, _ = cli(["autopilot", "get", ap["id"], "--output", "json"], allow_fail=True)
+                p = (d or {}).get("autopilot", d) if isinstance(d, dict) else {}
+                if isinstance(p, dict) and p.get("description"):
+                    texts[f"autopilots/{p.get('title') or ap.get('id')}"] = p["description"]
+            except Exception:
+                continue
+    except Exception:
+        pass
+    for path in ("/mnt/workspace/bin/orch-sweep.json", "tools/orch-sweep/orch-sweep.json"):
+        try:
+            with open(path) as fh:
+                texts[path] = fh.read()
+        except Exception:
+            continue
+    return texts
+
+
+def _live_agents_map():
+    # `agent list` hides archived agents by default, so an archived target would
+    # look "unknown" and only the hardcoded dead pool would ever be flagged.
+    # `--include-archived` makes `find_dangling_uuids` flag any archived agent,
+    # including ones archived after this line was written (M-929 review fix).
+    try:
+        lst, _ = cli(["agent", "list", "--include-archived", "--output", "json"], allow_fail=True)
+        return {str(a["id"]).lower(): a for a in (lst or []) if isinstance(a, dict) and a.get("id")}
+    except Exception:
+        return {}
+
+
+def _live_paused_autopilots():
+    try:
+        aps, _ = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
+        aps = aps if isinstance(aps, list) else (aps or {}).get("autopilots", [])
+        return find_paused_autopilots(aps or [])
+    except Exception:
+        return {"unavailable": "autopilot list failed"}
+
+
+def _live_scheduler_errors():
+    """Best-effort scheduler error count (M-929: unavailable, never fatal)."""
+    baseline, sweep = None, None
+    try:
+        m86, _ = cli(["issue", "get", "01a172f2-440d-70ea-b1fd-b470b382a7bb",
+                       "--output", "json"], allow_fail=True)
+        if isinstance(m86, dict):
+            raw = (m86.get("metadata") or {}).get("orch_baseline")
+            baseline = json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
+    except Exception:
+        baseline = None
+    try:
+        with open("/mnt/workspace/bin/orch-sweep.json") as fh:
+            sweep = json.load(fh)
+    except Exception:
+        sweep = None
+    if baseline is None and sweep is None:
+        return {"unavailable": "no orch-sweep state readable"}
+    return count_scheduler_errors(baseline, None, sweep)
+
+
+def _live_orch_sweep_version():
+    """Best-effort orch-sweep version/hash for the incumbent export."""
+    info = {}
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = ["/mnt/workspace/bin/orch-sweep",
+                  os.path.join(here, "orch-sweep"),
+                  os.path.join(here, "..", "orch-sweep", "orch-sweep")]
+    for path in candidates:
+        try:
+            h = __import__("hashlib").sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            info["sha256_" + os.path.basename(path)] = h.hexdigest()[:16]
+            info["path_" + os.path.basename(path)] = path
+        except Exception as e:
+            info["error_" + os.path.basename(path)] = str(e)[:120]
+    for repo in (here, os.path.join(here, "..", "..")):
+        try:
+            p = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%H",
+                                "--", "tools/orch-sweep/orch-sweep"],
+                               capture_output=True, text=True)
+            if p.returncode == 0 and p.stdout.strip():
+                info["git_commit"] = p.stdout.strip()
+                info["git_repo"] = repo
+                break
+        except Exception:
+            continue
+    try:
+        with open("/mnt/workspace/bin/orch-sweep.json") as fh:
+            info["orch_sweep_json"] = json.load(fh)
+    except Exception as e:
+        info["orch_sweep_json_error"] = str(e)[:120]
+    return info
+
+
 def signals(a):
     until = datetime.now(timezone.utc)
     since = until - timedelta(hours=a.hours)
@@ -386,14 +683,115 @@ def signals(a):
         if n >= 2:
             iss = by_id.get(iid) or {"identifier": iid[:13], "title": ""}
             add(iss, "repeat_failure", None, None, f"{n} failed runs in window")
+    # --- M-929: Flow-Liveness telemetry (best-effort, never fatal) ---------------
+    runs_by_issue = {}
+    for t in runs:
+        if t.get("issue_id"):
+            runs_by_issue.setdefault(t["issue_id"], []).append(t)
+    try:
+        untriggered = find_untriggered_handoffs(tls, runs_by_issue, since, until)
+    except Exception as e:
+        untriggered = {"unavailable": str(e)[:200]}
+    try:
+        stalled = _live_stalled_cards(until)
+    except Exception as e:
+        stalled = {"unavailable": str(e)[:200]}
+    try:
+        scheduler = _live_scheduler_errors()
+    except Exception as e:
+        scheduler = {"unavailable": str(e)[:200]}
+    try:
+        paused = _live_paused_autopilots()
+    except Exception as e:
+        paused = {"unavailable": str(e)[:200]}
+    try:
+        dangling = find_dangling_uuids(_live_texts_for_lint(), _live_agents_map())
+    except Exception as e:
+        dangling = {"unavailable": str(e)[:200]}
+    if isinstance(untriggered, list):
+        for u in untriggered:
+            iss = by_id.get(u["issue_id"]) or {"identifier": u["issue_id"][:13], "title": ""}
+            add(iss, "untriggered_handoff", u["at"], None, u["detail"])
+    if isinstance(stalled, list):
+        for s in stalled:
+            add({"identifier": s["card"], "title": s["title"]}, "stalled_card",
+                None, None, s["detail"])
     items.sort(key=lambda x: (x["card"], x["at"] or ""))
+    flow_counts = dict(Counter(i["kind"] for i in items))
     out = {"at": until.isoformat(timespec="seconds"), "tool": "mmx-scan", "mode": "signals",
            "window": {"since": since.isoformat(timespec="seconds"),
                       "until": until.isoformat(timespec="seconds")},
-           "counts": dict(Counter(i["kind"] for i in items)),
+           "counts": flow_counts,
            "items": items,
-           "pending_memory": moct_records("pending", ["rule", "convention", "how_to_work", "decision"])}
+           "pending_memory": moct_records("pending", ["rule", "convention", "how_to_work", "decision"]),
+           # M-929 Flow-Liveness top-level signals (acceptance: these keys exist).
+           "untriggered_handoffs": untriggered,
+           "stalled_cards": stalled if isinstance(stalled, dict) else stalled,
+           "stalled_card_hours": (round(sum(s.get("idle_hours", 0) for s in stalled), 2)
+                                  if isinstance(stalled, list) else stalled),
+           "scheduler_errors": scheduler,
+           "paused_system_autopilots": paused,
+           "dangling_agent_uuids": dangling}
     print(render_signals(out) if a.markdown else json.dumps(out, indent=1, ensure_ascii=False))
+
+
+def _live_stalled_cards(now):
+    """Live stalled-card scan: active cards idle >60m with no run/wakeup/ask."""
+    active = []
+    for st in sorted(ACTIVE_FLOW_STATUSES):
+        page, _ = cli(["issue", "list", "--status", st, "--limit", "100",
+                       "--output", "json",
+                       "--fields", "id,identifier,title,status,updated_at,assignee_id"],
+                      allow_fail=True)
+        batch = page.get("issues", []) if isinstance(page, dict) else (page or [])
+        active += batch if isinstance(batch, list) else []
+    if not active:
+        return []
+
+    def live_wakeup(iid):
+        try:
+            lst, _ = cli(["issue", "wakeup", "list", iid, "--output", "json"], allow_fail=True)
+            if not isinstance(lst, list):
+                return 0
+            n = 0
+            for w in lst:
+                if not isinstance(w, dict):
+                    continue
+                if w.get("disabled_at"):
+                    continue
+                exp = ts(w.get("expires_at"))
+                if exp and exp < now:
+                    continue
+                n += 1
+            return n
+        except Exception:
+            return 0
+
+    def active_run(iid):
+        try:
+            lst, _ = cli(["issue", "runs", iid, "--active", "--output", "json"], allow_fail=True)
+            return len(lst) if isinstance(lst, list) else 0
+        except Exception:
+            return 0
+
+    def open_ask(iid):
+        try:
+            lst, _ = cli(["question", "list", iid, "--status", "open", "--output", "json"],
+                         allow_fail=True)
+            if isinstance(lst, dict):
+                lst = lst.get("questions", lst.get("items", []))
+            return len(lst) if isinstance(lst, list) else 0
+        except Exception:
+            return 0
+
+    ids = [i["id"] for i in active if i.get("id")]
+    with ThreadPoolExecutor(8) as ex:
+        runs_m = dict(zip(ids, ex.map(active_run, ids)))
+    with ThreadPoolExecutor(8) as ex:
+        wakes_m = dict(zip(ids, ex.map(live_wakeup, ids)))
+    with ThreadPoolExecutor(8) as ex:
+        asks_m = dict(zip(ids, ex.map(open_ask, ids)))
+    return find_stalled_cards(active, runs_m, asks_m, wakes_m, now)
 
 
 def render_signals(o):
@@ -407,6 +805,39 @@ def render_signals(o):
                                              else str(len(pm)))]
     if not isinstance(pm, dict):
         lines += [f"- `{r['id']}` {r['type']}/{r['home']}: {r['title']}" for r in pm]
+    # M-929 Flow-Liveness summary (always printed so the curator sees stalls).
+    lines += ["", "Flow-Liveness:"]
+    uh = o.get("untriggered_handoffs")
+    lines.append(f"- untriggered_handoffs: " + (f"unavailable ({uh['unavailable']})" if isinstance(uh, dict)
+                                                else str(len(uh))))
+    sc = o.get("stalled_cards")
+    sch = o.get("stalled_card_hours")
+    if isinstance(sc, dict):
+        lines.append(f"- stalled_cards: unavailable ({sc.get('unavailable')})")
+    else:
+        lines.append(f"- stalled_cards: {len(sc)} ({sch}h)")
+    se = o.get("scheduler_errors")
+    # count_scheduler_errors returns {"count", "details"}; only a failed live read
+    # is the {"unavailable": ...} dict (M-929 review fix: this used to KeyError).
+    if isinstance(se, dict) and "count" in se:
+        _detail = ", ".join(se.get("details") or [])
+        lines.append(f"- scheduler_errors: {se.get('count')}" + (f" ({_detail})" if _detail else ""))
+    elif isinstance(se, dict):
+        lines.append(f"- scheduler_errors: unavailable ({se.get('unavailable')})")
+    else:
+        lines.append(f"- scheduler_errors: {se}")
+    pa = o.get("paused_system_autopilots")
+    lines.append("- paused_system_autopilots: " + (f"unavailable ({pa['unavailable']})" if isinstance(pa, dict)
+                                                  else f"{len(pa)}"))
+    if isinstance(pa, list):
+        for p in pa[:10]:
+            lines.append(f"  - `{p['id'][:8] if p.get('id') else '?'}` {p['title']}: {p.get('pause_reason')}")
+    dg = o.get("dangling_agent_uuids")
+    lines.append("- dangling_agent_uuids: " + (f"unavailable ({dg['unavailable']})" if isinstance(dg, dict)
+                                               else f"{len(dg)}"))
+    if isinstance(dg, list):
+        for d in dg[:10]:
+            lines.append(f"  - `{d['uuid'][:8]}` {d['status']}: {', '.join(d['sources'][:3])}")
     return "\n".join(lines)
 
 
@@ -438,6 +869,10 @@ COUNT_KEYS = (
     "runs", "completed", "failed", "blocked", "cancelled", "resumes", "curator_runs",
     "mmx_runs", "memory_search", "memory_get", "memory_note", "harness_edit", "asks",
     "unreadable_runs",
+    # M-929: Flow-Liveness daily counts (workspace-level; agent rows carry 0 and
+    # the _workspace row carries the day total so `pooled` stays exact).
+    "untriggered_handoffs", "stalled_cards", "stalled_card_hours",
+    "scheduler_errors", "paused_autopilots", "dangling_uuids",
 )
 # Secret-shaped strings are redacted before anything is written to disk.
 SECRET_RE = re.compile(
@@ -596,6 +1031,57 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
         rows[b]["corrected_cards"] += len(cards)
     for b, n in prs_opened(day, {slug(v): k for k, v in names.items()}).items():
         rows[b]["prs_opened"] += n
+    # --- M-929: Flow-Liveness daily counts ---------------------------------
+    # Untriggered handoffs are historical (timelines + runs for the day).
+    # Stalled/scheduler/paused/dangling are point-in-time (best-effort live);
+    # for past days they record today's config so the gate never silently
+    # passes on missing data — absent sources stay 0, never None.
+    try:
+        runs_by_issue_day = {}
+        for t in runs:
+            if t.get("issue_id"):
+                runs_by_issue_day.setdefault(t["issue_id"], []).append(t)
+        untriggered_day = find_untriggered_handoffs(tls, runs_by_issue_day, since, until)
+    except Exception:
+        untriggered_day = []
+    try:
+        # Stalled as of day-end: active cards updated >60m before `until` with
+        # no runs that day (live wakeup/ask checks only for today).
+        day_end = until
+        cutoff = day_end - timedelta(minutes=FLOW_STALL_MIN)
+        stalled_day_n, stalled_day_h = 0, 0.0
+        for i in issues:
+            if (i.get("status") or "") not in ACTIVE_FLOW_STATUSES:
+                continue
+            upd = ts(i.get("updated_at"))
+            if not upd or not (upd < cutoff and upd >= since - timedelta(days=30)):
+                continue
+            if runs_by_issue_day.get(i["id"]):
+                continue
+            stalled_day_n += 1
+            stalled_day_h += (day_end - upd).total_seconds() / 3600.0
+        stalled_day_h = round(stalled_day_h, 2)
+    except Exception:
+        stalled_day_n, stalled_day_h = 0, 0.0
+    try:
+        sched = _live_scheduler_errors()
+        sched_day_n = sched.get("count", 0) if isinstance(sched, dict) and "count" in sched else 0
+    except Exception:
+        sched_day_n = 0
+    try:
+        paused_live = _live_paused_autopilots()
+        paused_day_n = len(paused_live) if isinstance(paused_live, list) else 0
+    except Exception:
+        paused_day_n = 0
+    try:
+        dang_live = find_dangling_uuids(_live_texts_for_lint(), _live_agents_map())
+        dang_day_n = len(dang_live) if isinstance(dang_live, list) else 0
+    except Exception:
+        dang_day_n = 0
+    flow_day = {"untriggered_handoffs": len(untriggered_day) if isinstance(untriggered_day, list) else 0,
+                "stalled_cards": stalled_day_n, "stalled_card_hours": stalled_day_h,
+                "scheduler_errors": sched_day_n, "paused_autopilots": paused_day_n,
+                "dangling_uuids": dang_day_n}
     team = moct_records("active", ["convention", "rule"], ["team"])
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     base = {"schema": SCHEMA, "date": day, "harness_commit": harness_commit, "measured_at": now}
@@ -606,9 +1092,12 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
         tot.update(c)
         out.append({**base, "agent_id": aid, "agent": names.get(aid, aid[:8]),
                     **{k: c.get(k, 0) for k in COUNT_KEYS}})
-    out.append({**base, "agent_id": None, "agent": WORKSPACE_ROW, **{k: tot.get(k, 0) for k in COUNT_KEYS},
-                "active_team_rules": None if isinstance(team, dict) else len(team),
-                "active_team_rules_as_of": now})
+    ws_row = {**base, "agent_id": None, "agent": WORKSPACE_ROW, **{k: tot.get(k, 0) for k in COUNT_KEYS},
+              "active_team_rules": None if isinstance(team, dict) else len(team),
+              "active_team_rules_as_of": now}
+    # Workspace-level flow totals overwrite the summed zeros (see COUNT_KEYS note).
+    ws_row.update(flow_day)
+    out.append(ws_row)
     return out
 
 
@@ -692,6 +1181,43 @@ def export(a):
              "status": p.get("status"), "execution_mode": p.get("execution_mode"),
              "triggers": [{k: t.get(k) for k in ("kind", "cron_expression", "timezone", "enabled")}
                           for t in d.get("triggers") or []]}, indent=1, sort_keys=True))
+    # --- M-929: scheduler version + harness referential-integrity lint --------
+    # SIM must see scheduler changes alongside L1/L3/L4 harness edits, and a
+    # dangling archived UUID or paused system autopilot must be a visible
+    # lint signal (M-925 root cause: 2bd96ccd everywhere, zero alerts).
+    try:
+        _write(root, "scheduler/version.json",
+               json.dumps(_live_orch_sweep_version(), indent=1, sort_keys=True))
+    except Exception as e:
+        _write(root, "scheduler/version.json",
+               json.dumps({"unavailable": str(e)[:200]}, indent=1))
+    try:
+        texts = {}
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if not fn.endswith((".md", ".json")):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                try:
+                    with open(fp) as fh:
+                        texts[os.path.relpath(fp, root)] = fh.read()
+                except Exception:
+                    continue
+        try:
+            with open("/mnt/workspace/bin/orch-sweep.json") as fh:
+                texts["scheduler/orch-sweep.json"] = fh.read()
+        except Exception:
+            pass
+        agents_map = _live_agents_map()
+        lint = {"dangling_agent_uuids": find_dangling_uuids(texts, agents_map),
+                "paused_autopilots": find_paused_autopilots(aps or [])}
+        _write(root, "scheduler/lint.json", json.dumps(lint, indent=1, sort_keys=True))
+        if lint["dangling_agent_uuids"] or lint["paused_autopilots"]:
+            print(f"mmx-scan: lint: {len(lint['dangling_agent_uuids'])} dangling UUIDs, "
+                  f"{len(lint['paused_autopilots'])} paused autopilots (see scheduler/lint.json)",
+                  file=sys.stderr)
+    except Exception as e:
+        _write(root, "scheduler/lint.json", json.dumps({"unavailable": str(e)[:200]}, indent=1))
     print(f"mmx-scan: exported harness to {root}", file=sys.stderr)
 
 
@@ -778,7 +1304,16 @@ METRICS = {
     "mmx_share": (("mmx_runs",), ("completed",), False),
     "memory_calls_per_run": (("memory_search", "memory_get", "memory_note"), ("completed",), False),
     "harness_edit_per_run": (("harness_edit",), ("completed",), False),
+    # M-929: Flow-Liveness guardrail — stall-hours per delivered card. When
+    # throughput silently stalls, cards_in_review falls (survivorship bias) so
+    # correction_rate looks good while this metric spikes.
+    "stalled_hours_per_card": (("stalled_card_hours",), ("cards_in_review",), True),
+    "untriggered_handoff_rate": (("untriggered_handoffs",), ("runs",), True),
 }
+
+# Metrics whose counts live only on the `_workspace` snapshot row (board-level,
+# not agent-attributable). See `metric_rows`.
+WORKSPACE_ONLY_METRICS = {"stalled_hours_per_card", "untriggered_handoff_rate"}
 
 
 def load_metrics(d):
@@ -797,6 +1332,18 @@ def pooled(rows, metric):
     return (n / dd) if dd else None
 
 
+def metric_rows(rows, metric):
+    """The rows a metric is pooled over.
+
+    Flow-Liveness counts are board-level: `snapshot_day` records them on the
+    `_workspace` row (agent rows keep 0), so pooling agent rows would always
+    read 0 and the gate could never see a stall (M-929 review fix). Every other
+    metric is per-agent and skips the `_workspace` total row.
+    """
+    workspace_scoped = metric in WORKSPACE_ONLY_METRICS
+    return [r for r in rows if (r.get("agent") == WORKSPACE_ROW) == workspace_scoped]
+
+
 def evaluate(rows, metric, canary, start, before_days=14, after_end=None, iters=2000, seed=7):
     """Effect of an edit started on `start` and its noise band δ.
 
@@ -807,7 +1354,7 @@ def evaluate(rows, metric, canary, start, before_days=14, after_end=None, iters=
     it exceeds what baseline noise alone produces.
     """
     import random
-    agent_rows = [r for r in rows if r["agent"] != WORKSPACE_ROW]
+    agent_rows = metric_rows(rows, metric)
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=before_days)).isoformat()
     before = [r for r in agent_rows if b0 <= r["date"] < start]
@@ -950,11 +1497,14 @@ def chart(a):
 # ---------------------------------------------------------------------------
 
 SIM_SCHEMA = 1
-SIM_COMPONENTS = ("owner_corrections_per_card", "tokens_per_card", "days_in_review")
+SIM_COMPONENTS = ("owner_corrections_per_card", "tokens_per_card", "days_in_review", "flow_liveness")
 # Mapping from the gate's abstract components to snapshot derived metrics.
 GATE_METRICS = {"owner_corrections_per_card": "correction_rate",
                 "tokens_per_card": "tokens_per_card",
-                "days_in_review": "days_in_review"}
+                "days_in_review": "days_in_review",
+                # M-929: Flow-Liveness guardrail. An edit that stalls throughput
+                # cannot pass as `kept` when fewer cards reach in_review.
+                "flow_liveness": "stalled_hours_per_card"}
 SIM_PROBLEM_RE = re.compile(r"^P-(\d+)\.json$")
 SIM_ATTEMPT_RE = re.compile(r"^A-(\d+)-(\d+)\.json$")
 
@@ -1234,9 +1784,7 @@ def gate_series(rows, metric, start, end):
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=14)).isoformat()
     per_day = defaultdict(list)
-    for r in rows:
-        if r["agent"] == WORKSPACE_ROW:
-            continue
+    for r in metric_rows(rows, metric):
         per_day[r["date"]].append(r)
     def val(day_rows):
         return pooled(day_rows, metric)
@@ -1279,15 +1827,18 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     comp_band = statistics.fmean([w for w in wobble.values() if w is not None]) \
         if any(w is not None for w in wobble.values()) else None
     per_agent_gain = {}
+    # Board-level components (Flow-Liveness) cannot be attributed to one agent;
+    # per-agent gains average the attributable components only (M-929).
+    per_agent_comps = [c for c in components if GATE_METRICS[c] not in WORKSPACE_ONLY_METRICS]
     for agent, rs in sorted(per_agent.items()):
         gs = []
-        for comp in components:
+        for comp in per_agent_comps:
             before, after = gate_series(rs, GATE_METRICS[comp], start, end)
             after_val = statistics.fmean(after) if after else None
             z = gate_z(before, after_val)
             gs.append(None if z is None else -z)
         per_agent_gain[agent] = statistics.fmean(gs) \
-            if all(g is not None and math.isfinite(g) for g in gs) else None
+            if gs and all(g is not None and math.isfinite(g) for g in gs) else None
     # `pending` is not a verdict: the windows cannot judge the edit yet, so `--write`
     # refuses to store it and the edit stays live for a later round (M-692, SIM P-10).
     short = []
@@ -1996,7 +2547,8 @@ def retro_bundle(a):
 # model or executor changes (metrics are no longer comparable with the old baseline).
 
 ROUND_GAPS = (1, 1, 3)  # days after round 2, 3, 4+ respectively
-ROUND_AGENT = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"  # Lead (successor to archived Claude Architect, M-721) runs the rounds
+# M-929: live Lead Role (M-925: 2bd96ccd archived 2026-12-09, never target it).
+ROUND_AGENT = "71e495e4-e51b-4700-a689-7a28ffd00edb"  # Lead Role runs the rounds
 
 
 def rounds_schedule(n_runs, first_round_date=None, now=None):

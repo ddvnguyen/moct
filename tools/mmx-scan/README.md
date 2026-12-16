@@ -8,6 +8,10 @@ It never changes issues, comments, memory or agents.
   moves to `blocked`, `plan_verdict` runs, REQUEST_CHANGES / rejected-plan
   comments, Owner comments (candidates; the curator decides which are
   corrections), cards with ≥2 failed runs, and pending MOCT records.
+  M-929 Flow-Liveness: `untriggered_handoffs` (active-status entry with no run
+  in 5m), `stalled_cards`/`stalled_card_hours` (active idle >60m, no run/wakeup/
+  ask), `scheduler_errors` (no-live-leader / wakeup-create-failed /
+  control-plane), `paused_system_autopilots`, `dangling_agent_uuids`.
 - `mmx-scan baseline [--days 7] [--markdown]` — weekly usage baseline over
   `multica issue run-messages`: share of completed runs that loaded `mmx`,
   `memory_search` / `memory_get` / `memory_note` calls, "Harness edit:"
@@ -17,6 +21,8 @@ It never changes issues, comments, memory or agents.
   counts, one JSON line per agent per UTC day plus a `_workspace` row (below).
 - `mmx-scan export --out DIR` — the incumbent harness as plain files: skills,
   agent/Role instructions + meta, Workspace Context, autopilot prompts.
+  M-929: also `scheduler/version.json` (orch-sweep hash/commit, best-effort) and
+  `scheduler/lint.json` (dangling archived UUIDs + paused system autopilots).
 - `mmx-scan nightly --repo CHECKOUT [--push BRANCH]` — export, commit if
   changed, then snapshot every complete day without a file against that
   commit, commit, push. Idempotent: a second run the same day commits nothing.
@@ -51,6 +57,7 @@ measured (for back-filled days it postdates the day).
 | `resumes` | Orchestrator stall resumes (orch-sweep "Resume the task now" wakeups) |
 | `mmx_runs` `memory_*` `harness_edit` `asks` | loop usage from run messages (curator autopilot runs excluded, counted in `curator_runs`) |
 | `active_team_rules` | `_workspace` row only: active team `convention`/`rule` records at measurement time |
+| `untriggered_handoffs` `stalled_cards` `stalled_card_hours` `scheduler_errors` `paused_autopilots` `dangling_uuids` | M-929 Flow-Liveness daily counts (`_workspace` row carries the day total; agent rows carry 0 so `pooled` stays exact) |
 
 Known limits (accepted in review): `corrected_cards` is counted on the day of
 the correction, not the delivery day, so a single day's ratio mixes cohorts
@@ -62,7 +69,12 @@ verdict) is not counted.
 Derived metrics (`compare`, `chart`): `correction_rate` = corrected/cards,
 `request_changes_per_pr`, `tokens_per_card` (input+output+cache write),
 `days_in_review`, `failed_run_rate` = (failed+blocked)/runs, `resume_rate`,
-`asks_per_run`, `mmx_share`, `memory_calls_per_run`, `harness_edit_per_run`.
+`asks_per_run`, `mmx_share`, `memory_calls_per_run`, `harness_edit_per_run`,
+M-929 `stalled_hours_per_card` = stalled hours/cards and
+`untriggered_handoff_rate` = untriggered/runs. The composite gate scores four
+components (`owner_corrections_per_card`, `tokens_per_card`, `days_in_review`,
+`flow_liveness` → `stalled_hours_per_card`): a throughput win that regresses
+stalls cannot pass as `kept` (survivorship-bias guard).
 
 ## SIM ledger, composite gate and rounds (M-612)
 
