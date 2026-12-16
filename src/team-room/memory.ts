@@ -646,12 +646,22 @@ export class TeamMemoryStore {
 
   /**
    * The status a write lands in. A worker's rule, decision and how_to_work wait
-   * for approval (when expert_approval is required); a team-scoped rule from
-   * anyone but the human always waits for the human.
+   * for approval (when expert_approval is required); a team or channel rule or
+   * convention from anyone but the human always waits for approval.
+   *
+   * M-929: a team or channel rule or convention always loads into every future
+   * run, so it is held as `pending` for any non-human writer — an orchestrator
+   * included, which is why this check sits before the orchestrator branch
+   * below. Before this, an orchestrator's convention auto-activated unreviewed
+   * (`mem_c1ed6457`: one misdiagnosed tick silenced every later tick); that is
+   * the memory-poisoning path this closes. Architect approval 2026-12-16:
+   * gate `(rule || convention) && (team || channel)` before the orchestrator
+   * branch; `approve()` stays HUMAN_ONLY for rule/team only so orchestrators
+   * (Curator/Architect) can release conventions.
    */
   private async statusFor(type: MemoryType, home: HomeKind, role: Role): Promise<MemoryStatus> {
     if (role === "human") return "active";
-    if (type === "rule" && home === "team") return "pending";
+    if ((type === "rule" || type === "convention") && (home === "team" || home === "channel")) return "pending";
     if (role === "orchestrator") return "active";
     if (type === "rule" || type === "decision" || type === "how_to_work") {
       return (await this.settings()).expertApproval === "required" ? "pending" : "active";
@@ -1349,8 +1359,9 @@ export class TeamMemoryStore {
    * Promote: widen a record's home in place (task -> channel, channel -> team).
    * Orchestrators and the human only. Narrower visibility tags are dropped and the
    * wider one added, in one version row with the tags snapshot. A widened record
-   * follows its new home's budget and expiry. A rule widened into the team home
-   * by anyone but the human goes back to pending for the human.
+   * follows its new home's budget and expiry. A record widened into a home that
+   * `statusFor` gates to pending (M-929: any team/channel rule or convention
+   * from a non-human) goes back to pending for review.
    */
   async widen(id: string, input: { to: { kind: unknown; ref: unknown }; baseVersion: number; actor: MemoryActor; reason?: string }): Promise<MemoryRecord> {
     const role = await this.requireOrchestrator(input.actor, "widen");
@@ -1372,7 +1383,7 @@ export class TeamMemoryStore {
       );
       if (!tags.some((t) => t.kind === home.kind && t.ref === home.ref)) tags.unshift({ kind: home.kind, ref: home.ref });
       let status = record.status;
-      if (record.type === "rule" && to === "team" && role !== "human") status = "pending";
+      if ((await this.statusFor(record.type, to, role)) === "pending") status = "pending";
       if (status === "active" && alwaysLoads(record)) await this.assertBudget(record.workspaceId, home, record.tokens, null);
       const next: MemoryRecord = { ...record, home, tags, status, version: record.version + 1, updatedAt: this.iso() };
       await this.writeTags(next);

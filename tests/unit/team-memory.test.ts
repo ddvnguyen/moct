@@ -273,13 +273,72 @@ describe("team memory — roles", () => {
 });
 
 describe("team memory — approval", () => {
-  it("holds a worker's rule, decision and how_to_work as pending; conventions go live", async () => {
+  it("holds a worker's rule, decision and how_to_work as pending", async () => {
     const { memory } = await makeWorld();
     expect((await write(memory, rule("worker rule"), ALICE)).status).toBe("pending");
     expect((await write(memory, decision("worker decision"), ALICE)).status).toBe("pending");
     expect((await write(memory, howTo("worker habit", ALICE), ALICE)).status).toBe("pending");
-    expect((await write(memory, convention("worker convention"), ALICE)).status).toBe("active");
-    expect((await write(memory, rule("lead channel policy"), LEAD)).status).toBe("active");
+    // M-929 hardening (Architect approval 2026-12-16): a channel rule always
+    // loads, so even an orchestrator's channel rule waits for review.
+    expect((await write(memory, rule("lead channel policy", homes.channel, { confirmNew: true }), LEAD)).status).toBe("pending");
+  });
+
+  // M-929: a team/channel rule or convention always loads into every future run,
+  // so it is reviewed before it can speak for the team — an orchestrator's
+  // included (mem_c1ed6457 auto-activated and silenced every later tick).
+  it("holds a team or channel convention as pending for any non-human writer", async () => {
+    const { memory } = await makeWorld();
+    expect((await write(memory, convention("sunrise gate ritual", homes.team, { confirmNew: true }), ALICE)).status).toBe("pending");
+    expect((await write(memory, convention("harbor lantern drill", homes.channel, { confirmNew: true }), ALICE)).status).toBe("pending");
+    expect((await write(memory, convention("granite ledger review", homes.team, { confirmNew: true }), LEAD)).status).toBe("pending");
+    expect((await write(memory, convention("cedar signal practice", homes.channel, { confirmNew: true }), LEAD)).status).toBe("pending");
+    // The human is the review.
+    expect((await write(memory, convention("owner team convention", homes.team, { confirmNew: true }), HUMAN)).status).toBe("active");
+    expect((await write(memory, convention("owner channel convention", homes.channel, { confirmNew: true }), HUMAN)).status).toBe("active");
+  });
+
+  it("keeps a pending convention out of search and inject until it is approved", async () => {
+    const { memory } = await makeWorld();
+    const pending = await note(memory, convention("never trust a green gate alone", homes.team, { confirmNew: true }), LEAD);
+    const record = pending.record!;
+    expect(record.status).toBe("pending");
+    expect(pending.notice).toMatch(/pending/);
+    const found = await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"] });
+    expect(found.results.map((r) => r.id)).not.toContain(record.id);
+    expect((await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"], status: "pending" }))
+      .results.map((r) => r.id)).toContain(record.id);
+    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).not.toContain(record.id);
+    // Self-approval is refused; another orchestrator releases it.
+    expect((await refusal(memory.approve(record.id, { baseVersion: 1, actor: LEAD }))).code).toBe("SELF_APPROVAL");
+    expect((await memory.approve(record.id, { baseVersion: 1, actor: ARCH })).status).toBe("active");
+    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).toContain(record.id);
+  });
+
+  // Acceptance: a worker's team convention is pending and invisible to
+  // active search / pre-run inject until approved.
+  it("holds a worker's team convention pending and invisible until approved", async () => {
+    const { memory } = await makeWorld();
+    const pending = await note(memory, convention("harbor light code review", homes.team, { confirmNew: true }), ALICE);
+    const record = pending.record!;
+    expect(record.status).toBe("pending");
+    expect(pending.notice).toMatch(/pending/);
+    expect((await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"] }))
+      .results.map((r) => r.id)).not.toContain(record.id);
+    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).not.toContain(record.id);
+    expect((await memory.approve(record.id, { baseVersion: 1, actor: LEAD })).status).toBe("active");
+    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).toContain(record.id);
+  });
+
+  it("does not retire a superseded record until the pending replacement is approved", async () => {
+    const { memory } = await makeWorld();
+    const old = await write(memory, convention("review with two eyes", homes.channel), HUMAN);
+    const next = await write(memory, convention("review with two eyes, always", homes.channel, {
+      supersedes: old.id, supersedesVersion: 1, confirmNew: true,
+    }), LEAD);
+    expect(next.status).toBe("pending");
+    expect(await memory.get(old.id)).toMatchObject({ status: "active" });
+    await memory.approve(next.id, { baseVersion: 1, actor: ARCH });
+    expect(await memory.get(old.id)).toMatchObject({ status: "superseded", supersededBy: next.id });
   });
 
   it("lets an orchestrator or the human approve, never a worker", async () => {
@@ -324,11 +383,14 @@ describe("team memory — approval", () => {
 
   it("goes live when approval is off, and a worker edit re-gates an approved rule", async () => {
     const { memory } = await makeWorld();
-    const r = await write(memory, rule("alice rule"), ALICE);
+    const r = await write(memory, rule("alice rule", homes.channel, { confirmNew: true }), ALICE);
     const live = await memory.approve(r.id, { baseVersion: 1, actor: LEAD });
     expect((await memory.patch(r.id, { baseVersion: live.version, actor: ALICE, body: "changed" })).status).toBe("pending");
     await memory.updateSettings({ expertApproval: "off", actor: HUMAN });
-    expect((await write(memory, rule("another worker policy"), ALICE)).status).toBe("active");
+    // M-929: team/channel rules and conventions always load, so they stay gated
+    // even when expert approval is off; a task-homed decision still respects it.
+    expect((await write(memory, rule("another worker policy", homes.channel, { confirmNew: true }), ALICE)).status).toBe("pending");
+    expect((await write(memory, decision("another worker choice", homes.task, { confirmNew: true }), ALICE)).status).toBe("active");
   });
 });
 
@@ -407,7 +469,7 @@ describe("team memory — near matches, supersede and conflicts", () => {
   it("supersedes the named record, retires it, and lets a worker supersede only its own", async () => {
     const { memory } = await makeWorld();
     const old = await write(memory, convention("review before merge"), HUMAN);
-    const next = await write(memory, convention("review before merge, two eyes", homes.channel, { supersedes: old.id, supersedesVersion: 1 }), LEAD);
+    const next = await write(memory, convention("review before merge, two eyes", homes.channel, { supersedes: old.id, supersedesVersion: 1 }), HUMAN);
     expect(next).toMatchObject({ supersedes: old.id, conflictsWith: [old.id], status: "active" });
     expect(await memory.get(old.id)).toMatchObject({ status: "superseded", supersededBy: next.id, version: 2 });
     expect((await refusal(note(memory, convention("bob takeover", homes.channel, { supersedes: next.id }), BOB))).code).toBe("NOT_OWNER");
@@ -653,20 +715,27 @@ describe("team memory — HTTP surface", () => {
 
   it("notes, searches, gets, patches, widens and lists versions", async () => {
     const h = await startHarness();
-    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [LEAD.id], actor: HUMAN }));
-    const created = await h.request("/team/v1/memory", json("POST", { ...convention("http convention"), actor: ALICE }));
+    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [LEAD.id, ARCH.id], actor: HUMAN }));
+    const created = await h.request("/team/v1/memory", json("POST", { ...convention("http convention", homes.channel, { confirmNew: true }), actor: ALICE }));
     expect(created.status).toBe(201);
     const { record } = (await created.json()) as { record: MemoryRecord };
+    expect(record.status).toBe("pending");
+    // M-929: a pending channel convention is invisible to the default (active)
+    // search until an orchestrator who did not write it approves it.
+    const searchPending = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${ALICE.id}&channels=${CH}`);
+    expect(((await searchPending.json()) as { total: number }).total).toBe(0);
+    const approved = await h.request(`/team/v1/memory/${record.id}/approve`, json("POST", { baseVersion: 1, actor: LEAD }));
+    expect(approved.status).toBe(200);
     const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${ALICE.id}&channels=${CH}`);
     expect(((await search.json()) as { total: number }).total).toBe(1);
     const got = await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${BOB.id}`, json("POST", { ids: [record.id] }));
     expect(await got.json()).toMatchObject({ records: [], missing: [record.id] });
-    const patched = await h.request(`/team/v1/memory/${record.id}`, json("PATCH", { baseVersion: 1, body: "revised", actor: ALICE }));
+    const patched = await h.request(`/team/v1/memory/${record.id}`, json("PATCH", { baseVersion: 2, body: "revised", actor: ALICE }));
     expect(patched.status).toBe(200);
-    const widened = await h.request(`/team/v1/memory/${record.id}/widen`, json("POST", { to: homes.team, baseVersion: 2, actor: LEAD }));
-    expect(await widened.json()).toMatchObject({ home: homes.team, version: 3 });
+    const widened = await h.request(`/team/v1/memory/${record.id}/widen`, json("POST", { to: homes.team, baseVersion: 3, actor: LEAD }));
+    expect(await widened.json()).toMatchObject({ home: homes.team, version: 4 });
     const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions`)).json()) as { versions: unknown[] };
-    expect(versions.versions).toHaveLength(3);
+    expect(versions.versions).toHaveLength(4);
   });
 
   it("maps refusals to their status, stable code and details", async () => {
