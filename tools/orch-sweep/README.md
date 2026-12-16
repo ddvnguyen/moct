@@ -22,10 +22,11 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   `<role> needed` with no trigger, `next:`/`next step` to nobody,
   `someone should`, `to-do for` nobody). The full result also includes the
   M-393 `incomplete_turns` report; `--apply-incomplete-turns` persists its
-  run-ID ledger.
+  run-ID ledger (see the M-927 section for live Role resolution, parked waits,
+  recovery arming and control-plane diagnostics).
 - `orch-sweep-gate` — the 10-minute host gate wrapper (M-705 Phase 3). Runs `orch-sweep --gate` read-only and POSTs to the `Orchestrating` webhook only when `should_wake` is true, with a 60-minute floor between posts (`ORCH_GATE_MIN_INTERVAL_MIN`, reason churn bypasses the same-reasons dedupe), a 30-minute same-reasons dedupe, and `provider_429_cooldown` / `autopilot_running` guards. `orch-sweep-gate.test.sh` stubs the sweep/curl CLIs and asserts the floor plus idle-tick state handling.
 - `orch-sweep-gate.{service,timer}` — user systemd units (10-minute timer); `orch-sweep-gate.mode.env.example` — gate config template (defaults `log_only`; the host `mode.env` overrides).
-- `orch-sweep.test.sh` — seeded verification for the stuck-list mode
+- `orch-sweep.test.sh` — seeded verification (123 cases) for the stuck-list mode
   (M-268 acceptance: fires once on a seeded case, silent on the same hash),
   the M-328 matcher/exemption cases (trailing `?`, Owner-decision phrases,
   WAKEUP/evidence/fenced-code exclusions, ask-card exemption), the M-393
@@ -44,8 +45,49 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   cases use an in-memory source and a scratch ledger: dry run, unset cards
   only, existing values untouched, cap, failed write, missing script, rollback
   by the real `tier-difficulty --unset`, and unchanged board/routing.
+- `test_orch_sweep_m927.py` — M-927 regression tests (26 cases): live Role
+  resolution (archived IDs rejected), parked_owner_waits superseding and
+  native-ask handling, incomplete_turns persistence (dry run / failed arm mark
+  nothing), and `control_plane_errors` diagnostics. Run:
+  `python3 tools/orch-sweep/test_orch_sweep_m927.py`.
 - `tick-prompt-delta.md` — the Orchestrator prompt text to apply with the
   deploy; without it the tick still carries the hash gate and v2 is inert.
+
+
+## M-927: live Roles, parked waits, incomplete turns, self-diagnostics
+
+- **Live Role resolution:** `resolve_live_roles()` reads `multica agent list`
+  (`subtype == role`, `archived_at is None`) for Lead/Engineer/Architect, and
+  `GITHUB_REPOS` refreshes from `multica repo list` with a fallback. `LEAD_POOL`,
+  `ARCHITECT_POOL`, `REVIEWERS_ORDER` and `ENGINEERS_ORDER` remain legacy
+  fallbacks filtered by `is_live_agent()`; the runtime pools
+  (`live_lead_pool()`, `live_engineer_pool()`, `live_reviewer_pool()`) contain
+  only live IDs. `pick_escalation_agent` returns the live Lead Role
+  `71e495e4-e51b-4700-a689-7a28ffd00edb` or `None` (`no-live-leader`);
+  `arm_wake` redirects archived targets to the live Lead and never auto-wakes
+  the Architect Role (Owner decisions 01a24ee3/01a24ee6). `orch-sweep.json`
+  targets the live Lead Role.
+- **Parked owner waits:** a `blocked` run is an Owner wait only when no newer
+  run supersedes it — a `question_answer`/`plan_verdict` run for the same ref,
+  or any newer completed/active run. Native ask cards have no CLI
+  list-by-issue (`multica question list` sees only legacy structured
+  questions), so a parked native ask's open state is the run itself; the
+  legacy count is never used to reap it. A parked `question_answer`,
+  `question_card` or `plan_verdict` still suppresses D2 violators and keeps
+  the card out of `leader_queue` until answered, expired or withdrawn.
+- **Incomplete turns:** `classify_incomplete_turns` surfaces actions without
+  advancing state. `arm_incomplete_turns_recovery` arms one one-shot recovery
+  wake per action in apply mode and records `processed_run_ids` / counts only
+  on verified `wakeup create` exit 0. Dry runs and failed arms leave the ledger
+  untouched so the next tick retries.
+- **Self-diagnostics:** top-level `control_plane_errors[]` plus `anomalies`
+  flag `no-live-leader`, `archived-target`, `wakeup-create-failed`,
+  `resumable_hidden_by_ask` (resumable cards hidden from `v2.violators`, with
+  card list) and paused system autopilots (`Leader hourly deep checkup`,
+  `Orchestrating`, `MMX curator`, `Orchestrator daily rollover`). `--gate`
+  always wakes on control-plane errors; apply mode arms an Orchestrator wake
+  with a 60-minute cooldown from M-86 metadata (never suppressed indefinitely
+  by hash dedupe).
 
 ## Stale wakes: the 3-day rule (M-704, Owner 2026-12-02)
 
@@ -371,12 +413,15 @@ Orchestrator applies `requeue_same_agent` by posting the action's reminder
 once, then calling `multica issue rerun-task <run-id>` on occurrence 1. The
 CLI's `rerun-task --help` has no reminder/instruction flag, so the comment is
 a separate action. Occurrence 2 posts one reminder and calls
-`multica issue assign <issue-id> --to-id 2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe`
-(Lead). It takes no further action at occurrence 3. If Lead is already the
+`multica issue assign <issue-id> --to-id 71e495e4-e51b-4700-a689-7a28ffd00edb`
+(Lead Role). It takes no further action at occurrence 3. If Lead is already the
 agent, the action is `leader_noop`; do not assign it to itself. Use
 `--apply-incomplete-turns` only on a tick that consumes the emitted actions.
-A changed run resets the `(issue, agent)` count. The normal sweep remains
-read-only.
+The classifier is pure: actions are surfaced without changing counts.
+`--apply-incomplete-turns` (or `--apply`) arms one recovery wake per action and
+persists `processed_run_ids`/counts only when the wake actually armed (exit 0);
+a dry run or failed wake leaves the ledger untouched for retry. A changed run
+resets the `(issue, agent)` count. The normal sweep remains read-only.
 
 ### Task-completion hook finding
 
@@ -449,7 +494,7 @@ payload, request leak, state facts).
 
 ## Delegated waits, retired-model guard, and `--gate` (M-705)
 
-- **Delegated `wait` metadata:** Agents waiting on external facts set card metadata `wait` (`gh-run:<owner/repo>:<run_id>`, `health:<url>#<sha>`, or free text) plus optional `wait_timeout_min` (default `60` from `orch-sweep.json`, overridable via `--config` / `--wait-timeout-min`). A live `wait` satisfies D2 (`satisfied_by.wait`). When met, `--apply` arms a `wait-met` wakeup for the assignee (respecting quota cooling and the 3-day rule) and deletes `wait`. When unmet past `wait_timeout_min` (also applied to unfired native `--until-*` condition wakeups), it enters `leader_queue.overdue_waits` and escalates **once per wait** (`wait_escalated` metadata) to `Architect Role` (`ce07ea4f`) when ready, falling back to `Lead` (`2bd96ccd`). Owner waits (`open_asks`, `wait_for_decision`) and stale >=72 h cards are never escalated.
+- **Delegated `wait` metadata:** Agents waiting on external facts set card metadata `wait` (`gh-run:<owner/repo>:<run_id>`, `health:<url>#<sha>`, or free text) plus optional `wait_timeout_min` (default `60` from `orch-sweep.json`, overridable via `--config` / `--wait-timeout-min`). A live `wait` satisfies D2 (`satisfied_by.wait`). When met, `--apply` arms a `wait-met` wakeup for the assignee (respecting quota cooling and the 3-day rule) and deletes `wait`. When unmet past `wait_timeout_min` (also applied to unfired native `--until-*` condition wakeups), it enters `leader_queue.overdue_waits` and escalates **once per wait** (`wait_escalated` metadata) to the live `Lead` Role (`71e495e4`); never auto-wakes the Architect Role (Owner decisions 01a24ee3/01a24ee6). Owner waits (`open_asks`, `wait_for_decision`) and stale >=72 h cards are never escalated.
 - **`model_not_found` guard:** `classify_failure` classifies retired/missing model errors as `model_not_found`; `propose_driver` routes them to `leader_queue.model_errors` once per `(agent, model)` (`model_error_escalated` on M-86) instead of arming 1-minute retries.
 - **`--gate` (read-only) & Jev handover:** `orch-sweep --gate` runs read-only and prints `{should_wake, reasons[], actions[{card, facts, allowed_actions}], counts{}}` with strictly non-prose facts and `allowed_actions` drawn from `["wake", "reassign", "escalate", "noop"]`. A 10-minute host systemd timer runs `--gate` and triggers the `Orchestrating` webhook only when `should_wake` is true.
 
@@ -457,17 +502,24 @@ payload, request leak, state facts).
 
 This repo copy is the source of truth. The tick runs the deployed copy at
 `/mnt/workspace/bin/orch-sweep` — copy it there after review, together with the
-prompt text from `tick-prompt-delta.md`:
+gate wrapper, config and the prompt text from `tick-prompt-delta.md`:
 
 ```sh
+# from repo root ddvnguyen/moct:
+python3 tools/orch-sweep/test_orch_sweep_m927.py
+bash tools/orch-sweep/orch-sweep.test.sh
 cp tools/orch-sweep/orch-sweep /mnt/workspace/bin/orch-sweep
 cp tools/orch-sweep/orch-sweep-gate /mnt/workspace/bin/orch-sweep-gate
+cp tools/orch-sweep/orch-sweep.json /mnt/workspace/bin/orch-sweep.json
+/mnt/workspace/bin/orch-sweep --apply --dry-run | python3 -c "import json,sys; d=json.load(sys.stdin); print('leader_ping:', d['v2']['leader_ping']); print('control_plane_errors:', d.get('control_plane_errors'))"
 ```
 
-Both files must be installed **side by side** — the sweep imports the script
-next to itself. Do not install them or edit the autopilot from a build PR: the
-Leader does that after review.
+`orch-sweep` and `orch-sweep-gate` must be installed **side by side** — the
+sweep imports the script next to itself. Do not install them or edit the
+autopilot from a build PR: the Leader does that after review. No `.bak-*`
+hotfixes; git-first flow.
 
+Rollback: `git checkout <prev> -- tools/orch-sweep/orch-sweep` and reinstall.
 Rollback for M-268: remove the trigger paragraph from the Orchestrator
 instructions + tick autopilot; the committee stops because no wakeups arrive.
 Rollback for M-392: restore the previous script and prompt text; the only v2

@@ -213,23 +213,32 @@ issue = {"id": "issue-1", "identifier": "M-1", "status": "in_progress", "assigne
 def run(rid, start, end, aid=agent, status="completed"):
     return {"id": rid, "agent_id": aid, "status": status, "started_at": start,
             "completed_at": end, "result": {"output": "standing by"}}
-def detect(i=issue, r=None, state=None, acts=None, comms=None, wakes=None, t="2026-11-17T01:00:00Z"):
+def detect(i=issue, r=None, state=None, acts=None, comms=None, wakes=None,
+           t="2026-11-17T01:00:00Z", recovery_armed=False):
     return s.classify_incomplete_turns([i], {i["id"]: [r] if r else []},
         {i["id"]: acts or []}, {i["id"]: comms or []}, {i["id"]: wakes or []},
-        state or s.incomplete_turns_default_state(), t=s.parse_ts(t))
+        state or s.incomplete_turns_default_state(), t=s.parse_ts(t),
+        recovery_armed=recovery_armed)
 r1 = run("run-1", "2026-11-17T00:01:00Z", "2026-11-17T00:02:00Z")
+# M-927: classify surfaces the action but advances nothing until recovery is armed.
 a = detect(r=r1, t="2026-11-17T00:02:30Z")
 assert a["actions"][0]["action"] == "requeue_same_agent" and a["actions"][0]["occurrence"] == 1
+assert a["state"]["processed_run_ids"] == [] and a["state"]["counts"] == {}, a["state"]
+a_armed = detect(r=r1, recovery_armed=True, t="2026-11-17T00:02:30Z")
+assert a_armed["actions"][0]["action"] == "requeue_same_agent" and a_armed["actions"][0]["occurrence"] == 1
+assert a_armed["state"]["processed_run_ids"] == ["run-1"]
+assert a_armed["state"]["counts"] == {"M-1:agent-1": 1}, a_armed["state"]
 r2 = run("run-2", "2026-11-17T00:03:00Z", "2026-11-17T00:04:00Z")
-b = detect(r=r2, state=a["state"], t="2026-11-17T00:04:30Z")
+b = detect(r=r2, state=a_armed["state"], recovery_armed=True, t="2026-11-17T00:04:30Z")
 assert b["actions"][0]["action"] == "assign_leader" and b["actions"][0]["occurrence"] == 2
+assert "run-2" in b["state"]["processed_run_ids"] and b["state"]["counts"]["M-1:agent-1"] == 2
 assert detect(r=r2, state=b["state"], t="2026-11-17T00:05:00Z")["actions"] == []
 r3 = run("run-3", "2026-11-17T00:05:00Z", "2026-11-17T00:06:00Z")
-assert detect(r=r3, state=b["state"], t="2026-11-17T00:06:30Z")["actions"] == []
-progress = detect(r=r2, state=a["state"], comms=[{"author_id": agent,
+assert detect(r=r3, state=b["state"], recovery_armed=True, t="2026-11-17T00:06:30Z")["actions"] == []
+progress = detect(r=r2, state=a_armed["state"], recovery_armed=True, comms=[{"author_id": agent,
     "created_at": "2026-11-17T00:03:30Z"}], t="2026-11-17T01:04:00Z")
 assert progress["actions"] == [] and "M-1:agent-1" not in progress["state"]["counts"]
-assert detect(i=dict(issue, status="in_review"), r=r2, state=a["state"])["actions"] == []
+assert detect(i=dict(issue, status="in_review"), r=r2, state=a_armed["state"], recovery_armed=True)["actions"] == []
 f = s.classify_incomplete_turns([issue], {"issue-1": {"__error__": "unavailable"}},
     {}, {}, {}, a["state"], t=s.parse_ts("2026-11-17T01:05:00Z"))
 assert f["actions"] == [] and f["skipped"][0]["reason"] == "runs_unreadable"
@@ -240,10 +249,10 @@ f2 = s.classify_incomplete_turns([issue], {"issue-1": [r2]}, {"issue-1": []},
 assert f2["actions"] == [] and f2["skipped"][0]["reason"] == "ambiguous_history_timestamp"
 assert f2["state"]["last_sweep_at"] == a["state"]["last_sweep_at"]
 g = detect(i=dict(issue, assignee_id=leader), r=run("leader-run",
-    "2026-11-17T00:01:00Z", "2026-11-17T00:02:00Z", aid=leader))
+    "2026-11-17T00:01:00Z", "2026-11-17T00:02:00Z", aid=leader), recovery_armed=True)
 assert g["actions"][0]["action"] == "leader_noop"
 assert detect(r=run("failed", "2026-11-17T00:01:00Z", "2026-11-17T00:02:00Z", status="failed"))["actions"] == []
-print("PASS M-393: retry, Leader route, dedupe, reset, terminal, fail-closed, Leader self-route, failed run")
+print("PASS M-393: retry, Leader route, dedupe, reset, terminal, fail-closed, Leader self-route, failed run, arm-gated state")
 EOF
   npass=$((npass+1)); echo "ok - incomplete-turn-cases"
 else
@@ -255,7 +264,7 @@ fi
 # or assign. This verifies one detected run produces one handoff action and a
 # second no-delta run routes to the Leader without replaying the first action.
 if python3 - <<'EOF'; then
-import importlib.machinery, importlib.util
+import importlib.machinery, importlib.util, json
 loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
 spec = importlib.util.spec_from_loader("s", loader)
 s = importlib.util.module_from_spec(spec); loader.exec_module(s)
@@ -278,13 +287,32 @@ def seeded_cli(args, timeout=90):
 s.sh_json = seeded_cli
 s.load_incomplete_turns_state = lambda: (state, None)
 s.now = lambda: s.parse_ts("2026-11-17T00:03:00Z")
+def arm(result, apply=True):
+    def fake_sh(args, timeout=90):
+        if args[0:4] == ["multica", "issue", "wakeup", "create"]:
+            return 0, json.dumps({"id": "w1"}), ""
+        if args[0:4] == ["multica", "issue", "metadata", "set"]:
+            return 0, "", ""
+        raise AssertionError("unexpected CLI call: " + repr(args))
+    s.sh = fake_sh
+    s.wake_refusal = lambda cid: None
+    s.read_wake_budget = lambda cid: ({}, "absent")
+    s.write_wake_budget = lambda cid, b: (True, None)
+    return s.arm_incomplete_turns_recovery(result, {"issue-1": issue}, apply, 6,
+                                           s.parse_ts("2026-11-17T00:03:00Z"))
 first = s.collect_incomplete_turns([issue])
 assert len(first["actions"]) == 1
 assert first["actions"][0]["action"] == "requeue_same_agent"
 assert first["actions"][0]["run_id"] == "run-1"
 assert first["actions"][0]["target_agent_id"] == agent
 assert first["actions"][0]["reminder"] == s.INCOMPLETE_REMINDER
-state = first["state"]
+# M-927: collect alone marks nothing; the state advances only once the
+# recovery wake is actually armed with a verified exit 0.
+assert first["state"]["processed_run_ids"] == [] and first["state"]["counts"] == {}
+first_armed = arm(first)
+assert first_armed["actions"][0]["recovery_wake"]["armed"] is True
+assert first_armed["state"]["processed_run_ids"] == ["run-1"]
+state = first_armed["state"]
 runs.append({"id": "run-2", "agent_id": agent, "status": "completed",
               "started_at": "2026-11-17T00:04:00Z", "completed_at": "2026-11-17T00:05:00Z"})
 s.now = lambda: s.parse_ts("2026-11-17T00:06:00Z")
@@ -293,10 +321,13 @@ assert len(second["actions"]) == 1
 assert second["actions"][0]["action"] == "assign_leader"
 assert second["actions"][0]["target_agent_id"] == leader
 assert "run-1" in second["state"]["processed_run_ids"]
-state = second["state"]
+second_armed = arm(second)
+assert second_armed["actions"][0]["recovery_wake"]["armed"] is True
+assert "run-2" in second_armed["state"]["processed_run_ids"]
+state = second_armed["state"]
 third = s.collect_incomplete_turns([issue])
 assert third["actions"] == []
-print("PASS M-393 collector: one same-agent retry action, second-run Leader action, no duplicate action")
+print("PASS M-393 collector: one same-agent retry action, second-run Leader action, state advances only after recovery wakes arm")
 EOF
   npass=$((npass+1)); echo "ok - incomplete-turn-collector"
 else
@@ -309,7 +340,7 @@ import importlib.machinery, importlib.util
 loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
 spec = importlib.util.spec_from_loader("s", loader)
 s = importlib.util.module_from_spec(spec); loader.exec_module(s)
-assert s.INCOMPLETE_LEADER_ID == "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"
+assert s.INCOMPLETE_LEADER_ID == "71e495e4-e51b-4700-a689-7a28ffd00edb"
 agent = "agent-1"
 issue = {"id": "issue-1", "identifier": "M-1", "status": "in_progress",
          "assignee_id": agent, "last_activity_at": "2026-11-17T00:02:00Z"}
@@ -2490,7 +2521,7 @@ v2 = s.sweep_v2(issues, T, {}, [], True, 6, 60, {}, [], {},
 ow_cards = {x["card"] for x in v2["overdue_waits"]}
 assert ow_cards == {"M-10", "M-11"}, v2["overdue_waits"]
 assert v2["leader_ping"]["arm"] is True, v2["leader_ping"]
-assert v2["leader_ping"]["agent"] == s.ARCHITECT_ROLE_ID, v2["leader_ping"]
+assert v2["leader_ping"]["agent"] == s.LIVE_LEAD_ROLE_ID, v2["leader_ping"]
 assert ("i-over", "wait_escalated") in meta_store and ("i-cond", "wait_escalated") in meta_store, meta_store
 
 # Second pass with wait_escalated persisted on the cards: must NOT re-escalate the same waits!
@@ -2702,7 +2733,7 @@ active_roster = {
 }
 q_owner = {"owner_asks": [{"cluster": "c1", "cards": ["M-694"]}],
            "overdue_waits": [], "model_errors": [], "items": 1}
-assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=ready_route, names=active_roster) == s.ARCHITECT_ROLE_ID
+assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=ready_route, names=active_roster) == s.INCOMPLETE_LEADER_ID
 assert s.pick_escalation_agent(q_owner, T, {}, escalation_route_fn=unready_route, names=active_roster) == s.INCOMPLETE_LEADER_ID
 print("PASS M-705 --gate guards: baseline prefix, budget-exhausted dedupe, active leader fallback")
 EOF

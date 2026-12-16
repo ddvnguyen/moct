@@ -1,0 +1,5 @@
+{
+  "default_wait_timeout_min": 60,
+  "escalation_target": "71e495e4-e51b-4700-a689-7a28ffd00edb",
+  "escalation_fallback": "71e495e4-e51b-4700-a689-7a28ffd00edb"
+}
