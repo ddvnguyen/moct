@@ -20,17 +20,18 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   comments_flagged, offenders[]}` for the daily ticket: agent comments with
   illegal turn-ending language (`standing by`, `waiting for review`,
   `<role> needed` with no trigger, `next:`/`next step` to nobody,
-  `someone should`, `to-do for` nobody). The full result also includes the
-  M-393 `incomplete_turns` report; `--apply-incomplete-turns` persists its
-  run-ID ledger (see the M-927 section for live Role resolution, parked waits,
-  recovery arming and control-plane diagnostics).
+  `someone should`, `to-do for` nobody). (M-973: the M-393 `incomplete_turns`
+  report and `--apply-incomplete-turns` were removed — the server-side
+  turn_end_router, now workspace mode `on`, owns unfinished-turn continuation.
+  See the M-927 section for live Role resolution, parked waits and
+  control-plane diagnostics.)
 - `orch-sweep-gate` — the 10-minute host gate wrapper (M-705 Phase 3). Runs `orch-sweep --gate` read-only and POSTs to the `Orchestrating` webhook only when `should_wake` is true, with a 60-minute floor between posts (`ORCH_GATE_MIN_INTERVAL_MIN`, reason churn bypasses the same-reasons dedupe), a 30-minute same-reasons dedupe, and `provider_429_cooldown` / `autopilot_running` guards. `orch-sweep-gate.test.sh` stubs the sweep/curl CLIs and asserts the floor plus idle-tick state handling.
 - `orch-sweep-gate.{service,timer}` — user systemd units (10-minute timer); `orch-sweep-gate.mode.env.example` — gate config template (defaults `log_only`; the host `mode.env` overrides).
-- `orch-sweep.test.sh` — seeded verification (123 cases) for the stuck-list mode
+- `orch-sweep.test.sh` — seeded verification (120 cases) for the stuck-list mode
   (M-268 acceptance: fires once on a seeded case, silent on the same hash),
   the M-328 matcher/exemption cases (trailing `?`, Owner-decision phrases,
-  WAKEUP/evidence/fenced-code exclusions, ask-card exemption), the M-393
-  incomplete-turn cases, the M-391 illegal-endings cases (signals, exclusions,
+  WAKEUP/evidence/fenced-code exclusions, ask-card exemption), the M-391
+  illegal-endings cases (signals, exclusions,
   same-run driver exemption), and the M-392 v2 cases (invariant satisfiers, blocked
   kinds, wake budget, dry-run zero writes, batched Leader ping), plus the
   M-588 B1b role-split cases (arm stability, 30 % ±1.5 over 10k uuids, pct=0,
@@ -45,16 +46,16 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   cases use an in-memory source and a scratch ledger: dry run, unset cards
   only, existing values untouched, cap, failed write, missing script, rollback
   by the real `tier-difficulty --unset`, and unchanged board/routing.
-- `test_orch_sweep_m927.py` — M-927 regression tests (26 cases): live Role
+- `test_orch_sweep_m927.py` — M-927 regression tests (24 cases): live Role
   resolution (archived IDs rejected), parked_owner_waits superseding and
-  native-ask handling, incomplete_turns persistence (dry run / failed arm mark
-  nothing), and `control_plane_errors` diagnostics. Run:
+  native-ask handling, ledger persistence (raw-string and wrapped metadata
+  shapes), and `control_plane_errors` diagnostics. Run:
   `python3 tools/orch-sweep/test_orch_sweep_m927.py`.
 - `tick-prompt-delta.md` — the Orchestrator prompt text to apply with the
   deploy; without it the tick still carries the hash gate and v2 is inert.
 
 
-## M-927: live Roles, parked waits, incomplete turns, self-diagnostics
+## M-927: live Roles, parked waits, self-diagnostics
 
 - **Live Role resolution:** `resolve_live_roles()` reads `multica agent list`
   (`subtype == role`, `archived_at is None`) for Lead/Engineer/Architect, and
@@ -75,11 +76,12 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   legacy count is never used to reap it. A parked `question_answer`,
   `question_card` or `plan_verdict` still suppresses D2 violators and keeps
   the card out of `leader_queue` until answered, expired or withdrawn.
-- **Incomplete turns:** `classify_incomplete_turns` surfaces actions without
-  advancing state. `arm_incomplete_turns_recovery` arms one one-shot recovery
-  wake per action in apply mode and records `processed_run_ids` / counts only
-  on verified `wakeup create` exit 0. Dry runs and failed arms leave the ledger
-  untouched so the next tick retries.
+- **M-973 removal:** the M-393 incomplete-turn detector (`classify_incomplete_turns`,
+  `arm_incomplete_turns_recovery`, `--apply-incomplete-turns`) is gone. The
+  server-side turn_end_router (workspace mode `on`) owns unfinished-turn
+  continuation; the sweep stays read-only on that axis. `INCOMPLETE_LEADER_ID`
+  remains only because the wake-redirect/roster code shares its value with the
+  live Lead Role.
 - **Self-diagnostics:** top-level `control_plane_errors[]` plus `anomalies`
   flag `no-live-leader`, `archived-target`, `wakeup-create-failed`,
   `resumable_hidden_by_ask` (resumable cards hidden from `v2.violators`, with
@@ -361,9 +363,9 @@ board slice, FP rate 0/9 on all unique flagged comments).
 
 ## Illegal-endings check (M-391, heuristic, no LLM call)
 
-Text-pattern complement to the M-393 state-delta incomplete-turn detector
-(M-393 looks at run/status/wakeup deltas, never at comment wording; this
-check looks only at wording, never at deltas). Flags agent comments that
+Text-pattern check over comment wording only. (The M-393 state-delta
+incomplete-turn detector it complemented was removed in M-973; the server-side
+turn_end_router owns unfinished-turn continuation.) Flags agent comments that
 end a turn with language the turn-end contract forbids: the run stops
 without handing off, advancing the issue, asking, or arming a wakeup.
 Same one-`--since`-pass-per-issue architecture as M-328, read-only: no
@@ -391,39 +393,18 @@ naming someone IS a trigger.
 Output `offenders[]` are `{card, comment, agent, created_at, signal}`,
 sorted by `(card, created_at)`: the daily-ticket paste, once per comment.
 
-## Incomplete-turn detector (M-393, D6)
+## Incomplete-turn detection (removed in M-973)
 
-The full sweep examines at most 40 `in_progress` / `planing_2` issues per
-pass, rotating the issue cursor when the board is larger. It considers only
-completed runs newer than the saved sweep boundary. A run is a no-delta
-candidate only while its issue remains in a working status and assigned to the
-run's agent, and only when its run window has no status/assignee activity,
-agent-authored comment, or created wakeup. M-720: a run that checked in
-(`multica issue checkin` or `wakeup checkin`, a `wakeup_checkin` activity naming
-the run) also ends cleanly if the card has an unexpired wakeup that passes the
-board's liveness rules at sweep time, or a wakeup fired after the run ended and
-started a run. A live wakeup without a check-in, or a check-in without such a
-wait, still counts as incomplete. Failed/cancelled runs and terminal
-issue states are ignored. Unreadable or ambiguous history yields a `skipped`
-entry and does not advance the boundary.
+The M-393 state-delta incomplete-turn detector (`classify_incomplete_turns`,
+`arm_incomplete_turns_recovery`, `--apply-incomplete-turns`) was removed after
+the server-side turn_end_router gaps were fixed (PR #583) and the workspace
+setting `turn_end_router_mode` moved shadow → `on`. The router now owns
+unfinished-turn continuation on its own; the sweep's duplicate detector is
+deleted, including its `incomplete_turns` result key, gate reason and the
+control-plane wake gate it drove. The sweep remains read-only: it emits
+`board`, `counts` and `gate_waiting` only.
 
-`incomplete_turns.actions[]` is deduplicated by run ID and contains the action,
-issue/run/agent IDs, occurrence number, target agent, and reminder text. The
-Orchestrator applies `requeue_same_agent` by posting the action's reminder
-once, then calling `multica issue rerun-task <run-id>` on occurrence 1. The
-CLI's `rerun-task --help` has no reminder/instruction flag, so the comment is
-a separate action. Occurrence 2 posts one reminder and calls
-`multica issue assign <issue-id> --to-id 71e495e4-e51b-4700-a689-7a28ffd00edb`
-(Lead Role). It takes no further action at occurrence 3. If Lead is already the
-agent, the action is `leader_noop`; do not assign it to itself. Use
-`--apply-incomplete-turns` only on a tick that consumes the emitted actions.
-The classifier is pure: actions are surfaced without changing counts.
-`--apply-incomplete-turns` (or `--apply`) arms one recovery wake per action and
-persists `processed_run_ids`/counts only when the wake actually armed (exit 0);
-a dry run or failed wake leaves the ledger untouched for retry. A changed run
-resets the `(issue, agent)` count. The normal sweep remains read-only.
-
-### Task-completion hook finding
+### Task-completion hook finding (kept as background)
 
 Verified with Multica CLI `multica main-0.9.0-4190621-20261115-054651Z`:
 `multica issue --help` exposes `rerun-task`, `timeline`, and `runs`, but no

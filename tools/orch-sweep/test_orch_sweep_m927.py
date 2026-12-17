@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """M-927 regression tests for orch-sweep live Role resolution, parked_owner_waits,
-incomplete_turns persistence, and control_plane_errors self-diagnostics.
+ledger persistence, and control_plane_errors self-diagnostics.
 
 Run: python3 test_orch_sweep_m927.py  (exit 0 = all pass, TAP output)
 No network, no board: all I/O fns are stubbed or use pure helpers with
@@ -8,6 +8,7 @@ injected rosters/histories.
 """
 import importlib.machinery
 import importlib.util
+import json
 import os
 import sys
 from datetime import datetime, timezone
@@ -138,49 +139,23 @@ check("a-m920-newer-completed-supersedes",
       s.parked_owner_waits(runs_m920, open_questions=None) == [],
       str(s.parked_owner_waits(runs_m920, open_questions=None)))
 
-# (c) incomplete_turns does not mark failed/unexecuted reruns as processed
-state = {"last_sweep_at": "2026-12-15T00:00:00Z",
-         "processed_run_ids": [], "counts": {}}
-issues = [{"id": "iid1", "identifier": "M-1",
-           "status": "in_progress", "assignee_id": "aid1"}]
-hist = [{"id": "r1", "status": "completed",
-         "started_at": "2026-12-15T01:00:00Z",
-         "completed_at": "2026-12-15T02:00:00Z", "agent_id": "aid1"}]
-res = s.classify_incomplete_turns(
-    issues, {"iid1": hist}, {"iid1": []}, {"iid1": []}, {"iid1": []},
-    dict(state), t=T, live_waits={})
-check("c-dry-run-surfaces-action", len(res["actions"]) == 1,
-      str(res["actions"]))
-check("c-dry-run-marks-nothing",
-      res["state"]["processed_run_ids"] == [] and res["state"]["counts"] == {},
-      f"processed={res['state']['processed_run_ids']} counts={res['state']['counts']}")
-# arm path: dry-run (apply=False) still marks nothing
-s.sh = lambda args, timeout=90: (0, "{\"id\": \"w1\"}", "")
-s.wake_refusal = lambda cid: None
-s.read_wake_budget = lambda cid: ({}, "absent")
-s.write_wake_budget = lambda cid, b: (True, None)
-res2 = s.classify_incomplete_turns(
-    issues, {"iid1": hist}, {"iid1": []}, {"iid1": []}, {"iid1": []},
-    dict(state), t=T, live_waits={}, recovery_armed=False)
-armed = s.arm_incomplete_turns_recovery(
-    {"actions": list(res2["actions"]), "state": dict(res2["state"])},
-    {"iid1": issues[0]}, apply=False, limit=6, t=T)
-check("c-arm-dry-run-marks-nothing",
-      armed["state"]["processed_run_ids"] == [],
-      str(armed["state"]["processed_run_ids"]))
-# arm path: a failed wakeup create (rc != 0) leaves processed/counts untouched
-res3 = s.classify_incomplete_turns(
-    issues, {"iid1": hist}, {"iid1": []}, {"iid1": []}, {"iid1": []},
-    dict(state), t=T, live_waits={}, recovery_armed=False)
-s.sh = lambda args, timeout=90: (3, "", "permission denied")
-failed_arm = s.arm_incomplete_turns_recovery(
-    {"actions": list(res3["actions"]), "state": dict(res3["state"])},
-    {"iid1": issues[0]}, apply=True, limit=6, t=T)
-check("c-failed-arm-marks-nothing",
-      failed_arm["state"]["processed_run_ids"] == []
-      and failed_arm["state"]["counts"] == {}
-      and failed_arm["actions"][0].get("recovery_wake", {}).get("armed") is False,
-      str(failed_arm["actions"]))
+# (c) ledger persistence boundary: read_ledger parses both the raw-string and
+# the {"value": ...} metadata shapes. (M-973: the incomplete_turns detector was
+# removed — the server-side turn_end_router owns unfinished-turn continuation;
+# these two checks keep the raw-string CLI-boundary coverage.)
+LEDGER_ROWS = {"rows": [{"agent_id": "aid1", "agents": ["aid1"]}]}
+# raw-string shape: the CLI prints the stored value as a JSON string
+s.sh = lambda args, timeout=90: (0, json.dumps(json.dumps(LEDGER_ROWS)), "")
+led_raw, led_err = s.read_ledger()
+check("c-ledger-raw-string-parsed",
+      led_err is None and led_raw == LEDGER_ROWS,
+      f"state={led_raw} err={led_err}")
+# legacy {"value": ...} wrapper shape
+s.sh = lambda args, timeout=90: (0, json.dumps({"value": json.dumps(LEDGER_ROWS)}), "")
+led_wrap, led_err2 = s.read_ledger()
+check("c-ledger-wrapped-value-parsed",
+      led_err2 is None and led_wrap == LEDGER_ROWS,
+      f"state={led_wrap} err={led_err2}")
 
 # (d) control_plane_errors flags no-live-leader, wakeup-create-failed, paused autopilots
 errs_nolead = s.build_control_plane_errors(
