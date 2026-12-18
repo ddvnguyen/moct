@@ -300,7 +300,11 @@ for bdir in /mnt/workspace/backups /mnt/workspace/multica-main-backups; do
     | sort -rn \
     | awk '{full=$2"/"$3; grp=$3;
             tmp=grp; sub(/-[0-9a-f]{7,}(-20[0-9]{6}T.*)?(\.dump|\.sql)$/, "", tmp); sub(/-20[0-9]{6}T.*(\.dump|\.sql)$/, "", tmp);
-            if (tmp=="database.dump" || tmp=="database.sql") grp=$2; else grp=tmp;
+            if (tmp=="database.dump" || tmp=="database.sql") {
+              # Per-deploy dirs (multica-main-backups/<timestamp>.<rand>/database.dump):
+              # group by the parent of the timestamp dir, not by each timestamp dir.
+              grp=$2; sub(/\/20[0-9]{6}T[0-9]{6}Z(\.[A-Za-z0-9]+)?$/, "", grp);
+            } else grp=tmp;
             n[grp]++; if (n[grp]<=2) keep[grp]=keep[grp]" "full; else old[grp]++}
            END {for (g in n) printf "  group %s: %d files, keep newest two%s\n", g, n[g], (old[g]>0?"; "old[g]" older candidate(s) need Owner sign-off":"")}' \
     | sort | head -15 | while IFS= read -r line; do log "$line"; done
