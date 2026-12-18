@@ -653,9 +653,11 @@ def _tl_status(h, f, t):
             "details": {"from": f, "to": t}}
 
 
-def _run(h, iid="i1"):
+def _run(h, iid="i1", completed_at=None):
     return {"id": f"r{h}", "issue_id": iid,
-            "created_at": (_T0 + timedelta(hours=h)).isoformat()}
+            "created_at": (_T0 + timedelta(hours=h)).isoformat(),
+            "completed_at": None if completed_at is None
+            else (_T0 + timedelta(hours=completed_at)).isoformat()}
 
 
 # untriggered: status change into in_progress with no run in 5m.
@@ -678,6 +680,46 @@ u = mod.find_untriggered_handoffs(tls2, {"i2": []}, _T0 - timedelta(hours=1), _T
 ok = len(u) == 0
 fail += not ok
 print(("ok  " if ok else "FAIL"), "flow: move to blocked is not a handoff")
+
+# active-run filter: a self-start during a covering run is not a handoff.
+def _untriggered(events, runs):
+    return mod.find_untriggered_handoffs({"i1": events}, {"i1": runs},
+                                         _T0 - timedelta(hours=1), _T0 + timedelta(hours=1))
+
+
+for label, run in (("running", _run(-0.5)), ("later-completed", _run(-0.5, completed_at=0.5))):
+    u = _untriggered([_tl_status(0, "todo", "in_progress")], [run])
+    ok = len(u) == 0
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), f"flow: status change during a {label} run is skipped", u if not ok else "")
+
+u = _untriggered([_tl_status(0, "todo", "in_progress")], [_run(-0.5, completed_at=-0.25)])
+ok = len(u) == 1
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: status change after the run completed is untriggered", u if not ok else "")
+
+assign = {"type": "activity", "action": "assignee_changed", "created_at": _T0.isoformat()}
+u = _untriggered([assign], [_run(-0.5)])
+ok = len(u) == 1 and u[0]["detail"] == "assignee_changed"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: assignee change during a run is still checked", u if not ok else "")
+
+# lint self-scan: the lint's own output is not an input.
+_DEAD = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"
+_lroot = tempfile.mkdtemp(prefix="mmx-lint-test-", dir=HERE)
+try:
+    for rel in ("scheduler/lint.json", "agents/x/instructions.md"):
+        os.makedirs(os.path.dirname(os.path.join(_lroot, rel)), exist_ok=True)
+        with open(os.path.join(_lroot, rel), "w") as fh:
+            fh.write(f"hand off to {_DEAD}")
+    lt = mod.collect_lint_texts(_lroot)
+    d = mod.find_dangling_uuids(lt, [{"id": _DEAD, "archived_at": "2026-12-01T00:00:00Z"}])
+    ok = list(lt) == ["agents/x/instructions.md"] and len(d) == 1 \
+        and d[0]["sources"] == ["agents/x/instructions.md"]
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "lint: own lint.json is not scanned", d if not ok else "")
+finally:
+    shutil.rmtree(_lroot, ignore_errors=True)
 
 # stalled: active idle >60m with no run/wakeup/ask.
 issues = [{"id": "i1", "identifier": "M-1", "title": "t", "status": "in_progress",
