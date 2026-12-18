@@ -347,16 +347,18 @@ def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
                               window_min=FLOW_HANDOFF_WINDOW_MIN):
     """Handoffs that started no run: forward status_changed into an active
     state, or an assignee change, with zero runs enqueued within `window_min`.
+    A status change made while a run on the issue is active is not a handoff
+    (agent self-start), so it is skipped.
 
     timelines: {issue_id: [timeline events]}; runs_by_issue: {issue_id: [runs
-    with created_at]}; since/until bound the handoff events. Pure: the live
+    with created_at, completed_at]}; since/until bound the handoff events. Pure: the live
     `signals`/`snapshot_day` wrappers build these maps from CLI reads.
     """
     out = []
     for iid, tl in (timelines or {}).items():
         runs = runs_by_issue.get(iid, []) if runs_by_issue else []
-        run_times = [ts(r.get("created_at")) for r in runs]
-        run_times = [t for t in run_times if t is not None]
+        spans = [(ts(r.get("created_at")), ts(r.get("completed_at"))) for r in runs]
+        spans = [(start, end) for start, end in spans if start is not None]
         for e in tl or []:
             if e.get("type") != "activity":
                 continue
@@ -369,7 +371,9 @@ def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
             if action == "status_changed":
                 d = e.get("details") or {}
                 f, t = d.get("from"), d.get("to")
-                if t in ACTIVE_FLOW_STATUSES and f != t:
+                active_run = any(start <= at and (end is None or end > at)
+                                 for start, end in spans)
+                if t in ACTIVE_FLOW_STATUSES and f != t and not active_run:
                     handoff = True
                     detail = f"{f}->{t}"
             elif "assign" in action.lower():
@@ -378,7 +382,7 @@ def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
             if not handoff:
                 continue
             late = at + timedelta(minutes=window_min)
-            if not any(r is not None and at <= r < late for r in run_times):
+            if not any(at <= start < late for start, _ in spans):
                 out.append({"issue_id": iid, "at": e.get("created_at"),
                             "kind": "untriggered_handoff", "detail": detail})
     out.sort(key=lambda x: (x["issue_id"], x["at"] or ""))
@@ -1132,6 +1136,25 @@ def _write(root, rel, text):
         f.write(redact(text).rstrip("\n") + "\n")
 
 
+def collect_lint_texts(root):
+    """Exported .md/.json texts for the UUID linter, keyed by relative path."""
+    texts = {}
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fn in filenames:
+            if not fn.endswith((".md", ".json")):
+                continue
+            fp = os.path.join(dirpath, fn)
+            rel = os.path.relpath(fp, root)
+            if rel == "scheduler/lint.json":  # the lint's own output
+                continue
+            try:
+                with open(fp) as fh:
+                    texts[rel] = fh.read()
+            except Exception:
+                continue
+    return texts
+
+
 def export(a):
     """Write the portable harness (L1, L3, L4 + autopilot prompts) as plain files.
 
@@ -1192,17 +1215,7 @@ def export(a):
         _write(root, "scheduler/version.json",
                json.dumps({"unavailable": str(e)[:200]}, indent=1))
     try:
-        texts = {}
-        for dirpath, _dirnames, filenames in os.walk(root):
-            for fn in filenames:
-                if not fn.endswith((".md", ".json")):
-                    continue
-                fp = os.path.join(dirpath, fn)
-                try:
-                    with open(fp) as fh:
-                        texts[os.path.relpath(fp, root)] = fh.read()
-                except Exception:
-                    continue
+        texts = collect_lint_texts(root)
         try:
             with open("/mnt/workspace/bin/orch-sweep.json") as fh:
                 texts["scheduler/orch-sweep.json"] = fh.read()

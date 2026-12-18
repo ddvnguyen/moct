@@ -8,7 +8,7 @@ It never changes issues, comments, memory or agents.
   moves to `blocked`, `plan_verdict` runs, REQUEST_CHANGES / rejected-plan
   comments, Owner comments (candidates; the curator decides which are
   corrections), cards with ≥2 failed runs, and pending MOCT records.
-  M-929 Flow-Liveness: `untriggered_handoffs` (active-status entry with no run
+  M-929 Flow-Liveness: `untriggered_handoffs` (active-status entry, outside an active run, with no run
   in 5m), `stalled_cards`/`stalled_card_hours` (active idle >60m, no run/wakeup/
   ask), `scheduler_errors` (no-live-leader / wakeup-create-failed /
   control-plane), `paused_system_autopilots`, `dangling_agent_uuids`.
