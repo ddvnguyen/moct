@@ -7,6 +7,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import sqlite3
+import tempfile
 import sys
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the repo
@@ -846,5 +849,47 @@ ok = ev["effect"] is not None and ev["effect"] > 0 and ev["lower_is_better"] is 
 fail += not ok
 print(("ok  " if ok else "FAIL"), "compare: workspace stall rows score the guard",
       ev["effect"] if not ok else "")
+
+# dsh-telemetry reads the central sessions.sqlite views over a UTC window.
+tmp = tempfile.mkdtemp(prefix="mmx-scan-dsh-", dir=HERE)
+try:
+    dbpath = os.path.join(tmp, "sessions.sqlite")
+    db = sqlite3.connect(dbpath)
+    db.executescript("""
+        CREATE VIEW session_summary AS SELECT * FROM v_summary;
+        CREATE VIEW session_llm_calls AS SELECT * FROM v_llm;
+        CREATE VIEW session_tools AS SELECT * FROM v_tools;
+        CREATE VIEW session_compactions AS SELECT * FROM v_compactions;
+        CREATE TABLE v_summary (session_id TEXT, created_at INTEGER, cwd TEXT,
+                                parent_session TEXT, origin TEXT, agent_preset TEXT,
+                                inherited_count INTEGER, event_count INTEGER, last_event_time INTEGER);
+        CREATE TABLE v_llm (session_id TEXT, seq INTEGER, time INTEGER, provider TEXT, model TEXT,
+                            turn INTEGER, step INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                            cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER);
+        CREATE TABLE v_tools (session_id TEXT, seq INTEGER, time INTEGER, tool TEXT, turn INTEGER,
+                              step INTEGER, result_seq INTEGER, is_error INTEGER, error_code TEXT,
+                              duration_ms INTEGER);
+        CREATE TABLE v_compactions (session_id TEXT, seq INTEGER, time INTEGER, kind TEXT,
+                                    shadowed_tokens INTEGER, shadowed_start INTEGER, shadowed_end INTEGER);
+        INSERT INTO v_summary VALUES ('s1', 2000, '/w', NULL, NULL, NULL, 0, 10, 9000);
+        INSERT INTO v_summary VALUES ('s2', 100, '/w', NULL, NULL, NULL, 0, 2, 500);
+        INSERT INTO v_llm VALUES ('s1', 1, 3000, 'p', 'm', 1, 1, 100, 20, 5, 6, 7);
+        INSERT INTO v_llm VALUES ('s1', 2, 50, 'p', 'm', 1, 2, 9, 1, 0, 0, 0);
+        INSERT INTO v_tools VALUES ('s1', 3, 4000, 'bash', 1, 1, 3, 1, 'E', 12);
+        INSERT INTO v_tools VALUES ('s1', 4, 5000, 'read', 1, 2, NULL, 0, NULL, 3);
+        INSERT INTO v_compactions VALUES ('s1', 5, 6000, 'prune', 500, 1, 2);
+    """)
+    db.commit()
+    db.close()
+    result = mod.dsh_session_telemetry(dbpath, 1000, 10000)
+    ok = (result["sessions"] == {"count": 1, "events": 10, "with_cwd": 1}
+          and result["llm_calls"]["count"] == 1 and result["llm_calls"]["input_tokens"] == 100
+          and result["tools"] == {"count": 2, "errors": 1, "distinct_tools": 2}
+          and result["compactions"] == {"count": 1, "shadowed_tokens": 500})
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "dsh-telemetry: aggregates views in the UTC window",
+          result if not ok else "")
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
 
 sys.exit(1 if fail else 0)

@@ -47,12 +47,14 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 CLI = os.environ.get("MULTICA_CLI_PATH") or "multica"
 CURATOR_AGENT = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"  # Architect Role (verified UUID)
@@ -2620,6 +2622,81 @@ def rounds_next_cli(a):
                       "reset": a.reset}))
 
 
+# --- dsh-telemetry: read the central DSH session store ----------------------
+
+DSH_TELEMETRY_VIEWS = ("session_summary", "session_llm_calls", "session_tools", "session_compactions")
+
+
+def dsh_session_telemetry(path, since_ms, until_ms):
+    """Aggregate the central DSH session store's views over a UTC millisecond window.
+
+    The database is opened read-only while DSH runs. Views return each fork's
+    inherited history, so fleet-wide session totals include inherited events
+    by design; use the base tables for totals that must count an event once.
+    """
+    if not path:
+        raise ValueError("no sessions.sqlite path configured")
+    uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        present = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'view'")}
+        missing = [v for v in DSH_TELEMETRY_VIEWS if v not in present]
+        if missing:
+            raise ValueError("missing DSH session views: " + ", ".join(missing))
+
+        summary = db.execute(
+            "SELECT count(*), coalesce(sum(event_count), 0), "
+            "coalesce(sum(CASE WHEN cwd IS NOT NULL AND cwd <> '' THEN 1 ELSE 0 END), 0) "
+            "FROM session_summary WHERE created_at >= ? AND created_at < ?",
+            (since_ms, until_ms)).fetchone()
+        llm = db.execute(
+            "SELECT count(*), coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0), "
+            "coalesce(sum(cache_read_tokens), 0), coalesce(sum(cache_write_tokens), 0), "
+            "coalesce(sum(reasoning_tokens), 0) "
+            "FROM session_llm_calls WHERE time >= ? AND time < ?",
+            (since_ms, until_ms)).fetchone()
+        tools = db.execute(
+            "SELECT count(*), coalesce(sum(is_error), 0), count(DISTINCT tool) "
+            "FROM session_tools WHERE time >= ? AND time < ?",
+            (since_ms, until_ms)).fetchone()
+        compactions = db.execute(
+            "SELECT count(*), coalesce(sum(shadowed_tokens), 0) "
+            "FROM session_compactions WHERE time >= ? AND time < ?",
+            (since_ms, until_ms)).fetchone()
+
+        return {
+            "source": os.path.abspath(path),
+            "window_ms": [since_ms, until_ms],
+            "sessions": {"count": summary[0], "events": summary[1], "with_cwd": summary[2]},
+            "llm_calls": {"count": llm[0], "input_tokens": llm[1], "output_tokens": llm[2],
+                          "cache_read_tokens": llm[3], "cache_write_tokens": llm[4],
+                          "reasoning_tokens": llm[5]},
+            "tools": {"count": tools[0], "errors": tools[1], "distinct_tools": tools[2]},
+            "compactions": {"count": compactions[0], "shadowed_tokens": compactions[1]},
+            "note": "session_* views include forked inheritance; use base tables for once-per-event totals",
+        }
+    finally:
+        db.close()
+
+
+def dsh_telemetry_cli(a):
+    path = a.sqlite or os.environ.get("DSH_SESSIONS_SQLITE", "")
+    try:
+        since = datetime.fromisoformat(a.since.replace("Z", "+00:00"))
+        until = datetime.fromisoformat(a.until.replace("Z", "+00:00"))
+        if since.tzinfo is None or until.tzinfo is None:
+            raise ValueError("--since and --until need a UTC offset, e.g. 2026-12-20T00:00:00Z")
+        since_ms = int(since.timestamp() * 1000)
+        until_ms = int(until.timestamp() * 1000)
+        if until_ms <= since_ms:
+            raise ValueError("--until must be after --since")
+        result = dsh_session_telemetry(path, since_ms, until_ms)
+    except (ValueError, sqlite3.Error) as exc:
+        sys.exit(f"mmx-scan dsh-telemetry: {exc}")
+    print(json.dumps(result, sort_keys=True))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -2638,6 +2715,10 @@ def main():
     n.add_argument("--out", help="metrics dir; writes <dir>/<date>.jsonl (default: stdout)")
     n.add_argument("--harness-commit", help="incumbent export commit the day ran on")
     n.add_argument("--curator-agent", default=CURATOR_AGENT)
+    t = sub.add_parser("dsh-telemetry", help="aggregate the central DSH sessions.sqlite views over a UTC window")
+    t.add_argument("--sqlite", help="path to <root>/.segments/sessions.sqlite (default: DSH_SESSIONS_SQLITE)")
+    t.add_argument("--since", required=True, help="window start, UTC ISO 8601 (e.g. 2026-12-20T00:00:00Z)")
+    t.add_argument("--until", required=True, help="window end (exclusive), UTC ISO 8601")
     e = sub.add_parser("export", help="write skills, agent/Role instructions, Workspace Context, autopilot prompts")
     e.add_argument("--out", required=True, help="incumbent dir (rebuilt from scratch)")
     g = sub.add_parser("nightly", help="export + commit, then snapshot missing days against that commit")
@@ -2792,6 +2873,8 @@ def main():
         if a.op == "arm" and not a.last_round_date:
             ap.error("rounds arm needs --last-round-date")
         (rounds_arm if a.op == "arm" else rounds_next_cli)(a)
+    elif a.mode == "dsh-telemetry":
+        dsh_telemetry_cli(a)
     else:
         {"baseline": baseline, "signals": signals, "snapshot": snapshot, "export": export,
          "nightly": nightly, "compare": compare, "chart": chart}[a.mode](a)

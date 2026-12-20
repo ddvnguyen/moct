@@ -19,6 +19,13 @@ It never changes issues, comments, memory or agents.
   autopilot runs are excluded (`--curator-agent`).
 - `mmx-scan snapshot [--date YYYY-MM-DD] [--out DIR]` — M-608 daily metric
   counts, one JSON line per agent per UTC day plus a `_workspace` row (below).
+- `mmx-scan dsh-telemetry --since ISO --until ISO [--sqlite PATH]` — fleet
+  telemetry from the central DSH server's `sessions.sqlite`, aggregated over a
+  UTC window: sessions and event counts, LLM-call token totals, tool calls and
+  errors, and compactions. `PATH` defaults to `DSH_SESSIONS_SQLITE`. The database
+  is opened read-only while DSH runs; a missing path or missing views is a
+  clear error. The `session_*` views include forked inheritance, so a session
+  count is not a once-per-event fleet total (use the base tables for that).
 - `mmx-scan export --out DIR` — the incumbent harness as plain files: skills,
   agent/Role instructions + meta, Workspace Context, autopilot prompts.
   M-929: also `scheduler/version.json` (orch-sweep hash/commit, best-effort) and
