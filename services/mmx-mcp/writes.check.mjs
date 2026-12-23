@@ -1,4 +1,4 @@
-// node --test: write tools send the mag_ agent token, never the owner token.
+// Run: npm test (node --test; named .check so the repo vitest run skips it). write tools send the mag_ agent token, never the owner token.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
