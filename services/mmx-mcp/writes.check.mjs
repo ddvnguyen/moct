@@ -61,8 +61,8 @@ test("identity check refuses missing, non-mag_ and owner tokens", async () => {
       env: { PATH: process.env.PATH, MULTICA_URL: process.env.MULTICA_URL, MULTICA_TOKEN: "mul_owner_pat", MULTICA_WORKSPACE_ID: "ws-1", MULTICA_AGENT_TOKEN: agent },
     }).toString();
   calls.length = 0;
-  assert.match(probe(""), /MULTICA_AGENT_TOKEN .* not configured/);
-  assert.match(probe("mul_owner_pat"), /not a mag_ agent token/);
+  assert.match(probe(""), /no mag_ agent token is configured/);
+  assert.match(probe("mul_owner_pat"), /is not a mag_ agent token/);
   assert.equal(calls.length, 0); // nothing was sent with any token
 });
 

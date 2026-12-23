@@ -1,12 +1,13 @@
 // Status tools: compact summaries built from Multica's read API (GET only,
-// allowlisted paths).
+// allowlisted paths). The workspace comes from the call context (workspaces.mjs).
+import { currentWorkspaceId } from "./workspaces.mjs";
 export const cfg = {
   url: (process.env.MULTICA_URL || "").replace(/\/+$/, ""),
   token: process.env.MULTICA_TOKEN || "",
   workspace: process.env.MULTICA_WORKSPACE_ID || "",
   timeoutMs: Number(process.env.MULTICA_TIMEOUT_MS || 10000),
 };
-const MULTICA_URL = cfg.url, MULTICA_TOKEN = cfg.token, WORKSPACE_ID = cfg.workspace, TIMEOUT_MS = cfg.timeoutMs;
+const MULTICA_URL = cfg.url, MULTICA_TOKEN = cfg.token, TIMEOUT_MS = cfg.timeoutMs;
 
 // ---- Multica read client (GET only, allowlisted paths) ----------------------
 
@@ -38,7 +39,7 @@ async function mmxGet(path, query = {}) {
       method: "GET",
       headers: {
         Authorization: `Bearer ${MULTICA_TOKEN}`,
-        "X-Workspace-ID": WORKSPACE_ID,
+        "X-Workspace-ID": currentWorkspaceId(),
         Accept: "application/json",
       },
       signal: AbortSignal.timeout(TIMEOUT_MS),

@@ -21,6 +21,8 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
 import * as writes from "./writes.mjs";
 import * as threads from "./threads.mjs";
+import * as wsTools from "./workspace-tools.mjs";
+import { withWorkspace, resolveWorkspace, WorkspaceError } from "./workspaces.mjs";
 
 const { cfg } = status;
 const HOST = process.env.HOST || "127.0.0.1";
@@ -203,19 +205,41 @@ if (MOCT_ENABLED) {
 }
 
 // tool name -> handler; status tools win name clashes, then upstream order.
+const WS_ARG = {
+  type: "string",
+  description: "Workspace slug, id or name (see the `workspaces` tool). Default: the server's home workspace.",
+};
+// Status, write and thread tools act on one workspace per call.
+const withWsArg = (t) => ({ ...t, def: { ...t.def, inputSchema: { ...t.def.inputSchema, properties: { ...t.def.inputSchema.properties, workspace: WS_ARG } } } });
+
 async function toolTable() {
   const table = new Map();
-  for (const t of STATUS_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  for (const t of wsTools.WORKSPACE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  for (const t0 of STATUS_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
-  for (const t of writes.WRITE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
-  for (const t of threads.THREAD_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  for (const t0 of writes.WRITE_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
       // Fail closed: the owner-token Multica gateway only serves reads. A write it
       // adds later stays hidden until it gets an agent-token implementation.
       if (u.name === "multica" && def.annotations?.readOnlyHint !== true) continue;
-      table.set(def.name, { def, call: (a) => u.callTool(def.name, a, def.annotations?.readOnlyHint === true) });
+      const wsAware = u.name === "multica" && def.inputSchema?.properties?.workspace;
+      table.set(def.name, {
+        def,
+        // Multica gateway reads take a workspace slug; default to the home one so
+        // a call without it keeps working now the owner PAT sees several.
+        call: async (a) => {
+          if (!wsAware) return u.callTool(def.name, a, def.annotations?.readOnlyHint === true);
+          try {
+            const ws = await resolveWorkspace(typeof a.workspace === "string" ? a.workspace : "");
+            return u.callTool(def.name, { ...a, workspace: ws.slug || ws.id }, true);
+          } catch (err) {
+            return { content: [{ type: "text", text: err.message }], isError: true };
+          }
+        },
+      });
     }
   }
   return table;
@@ -223,10 +247,11 @@ async function toolTable() {
 
 async function runLocal(t, args) {
   try {
-    const data = await t.run(args || {});
+    const { workspace, ...rest } = args || {};
+    const data = t.def.name === "workspaces" ? await t.run(rest) : await withWorkspace(workspace, () => t.run(rest));
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
   } catch (err) {
-    const msg = err instanceof status.MulticaError || err instanceof writes.WriteError ? err.message : `internal error: ${err.message}`;
+    const msg = err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError ? err.message : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
   }
 }
@@ -237,7 +262,7 @@ function buildServer() {
     {
       capabilities: { tools: {} },
       instructions:
-        "MMX (Multica) for Claude Duet. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
+        "MMX (Multica) for Claude Duet, across all of the owner's workspaces: call `workspaces` to list them (with include_status for a summary of each), then pass `workspace` (slug) to any status, Multica, write or thread tool; without it the home workspace is used. Writes in a workspace with no agent identity (write_identity: none) fail; they never fall back to the owner. MOCT memory tools stay on the home workspace. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
         "Multica tools (list_issues, get_issue, search, create_issue, update_issue, add_comment, docs, ...) and MOCT memory tools (memory_*) are passed through. " +
         "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
     },
