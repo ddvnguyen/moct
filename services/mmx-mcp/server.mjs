@@ -3,8 +3,10 @@
 //   2. every tool of Multica's public MCP gateway (issues, comments, docs, ...),
 //   3. every tool of the MOCT memory MCP (`multica moct-mcp`: memory_*).
 // Upstream tool lists are read live, so new upstream tools appear here without
-// a code change. Write tools act as the token's owner and CAN wake agents
-// (e.g. add_comment on an agent-assigned issue): that is intended.
+// a code change. Multica write tools (create_issue, update_issue, add_comment,
+// create_doc, edit_doc) are served locally with a mag_ agent token, so they show
+// as the Claude Arc agent (M-1124); the gateway's own write tools, which would act
+// as the Owner's PAT, are never exposed. They CAN wake agents: that is intended.
 //
 // Transport: stateless streamable HTTP on POST /mcp. Access to the public
 // hostname is gated by Cloudflare Access (Managed OAuth) in front of it.
@@ -17,6 +19,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ListToolsRequestSchema, CallToolRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
+import * as writes from "./writes.mjs";
 
 const { cfg } = status;
 const HOST = process.env.HOST || "127.0.0.1";
@@ -43,6 +46,7 @@ if (Boolean(ACCESS_ISSUER) !== Boolean(ACCESS_AUDS.length) || (!ACCESS_ON && !["
   console.error("ACCESS_TEAM_DOMAIN and ACCESS_AUD must both be set (required unless HOST is loopback)");
   process.exit(1);
 }
+if (writes.writeIdentityProblem()) console.error(`warning: ${writes.writeIdentityProblem()} (reads still work; writes will fail, never fall back to the owner token)`);
 if (MOCT_ENABLED && !process.env.MOCT_EXPERT_ID) {
   console.error("MOCT_EXPERT_ID (multica:agent:<uuid>) must be set when MOCT_BASE_URL is set");
   process.exit(1);
@@ -202,9 +206,13 @@ async function toolTable() {
   const table = new Map();
   for (const t of STATUS_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
+  for (const t of writes.WRITE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
+      // Fail closed: the owner-token Multica gateway only serves reads. A write it
+      // adds later stays hidden until it gets an agent-token implementation.
+      if (u.name === "multica" && def.annotations?.readOnlyHint !== true) continue;
       table.set(def.name, { def, call: (a) => u.callTool(def.name, a, def.annotations?.readOnlyHint === true) });
     }
   }
@@ -216,7 +224,7 @@ async function runLocal(t, args) {
     const data = await t.run(args || {});
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
   } catch (err) {
-    const msg = err instanceof status.MulticaError ? err.message : `internal error: ${err.message}`;
+    const msg = err instanceof status.MulticaError || err instanceof writes.WriteError ? err.message : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
   }
 }
@@ -229,7 +237,7 @@ function buildServer() {
       instructions:
         "MMX (Multica) for Claude Duet. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
         "Multica tools (list_issues, get_issue, search, create_issue, update_issue, add_comment, docs, ...) and MOCT memory tools (memory_*) are passed through. " +
-        "Write tools act as the owner: commenting on, assigning or moving an agent's issue can start an agent run. Start with status_summary.",
+        "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Start with status_summary.",
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...(await toolTable()).values()].map((t) => t.def) }));

@@ -1,0 +1,235 @@
+// Write tools for mmx-mcp (M-1124). Every write is sent to Multica's REST API
+// with a `mag_` agent token (M-983), so the author shows as that agent (Claude
+// Arc), never as the Owner. The Owner's PAT (MULTICA_TOKEN) is only used for
+// reads and is never sent on a write: with no valid agent token a write fails
+// with a clear error instead of falling back.
+//
+// The five tools mirror the write tools of Multica's `/mcp` gateway (same names
+// and arguments, minus `workspace`: an agent token is bound to one workspace).
+import { cfg } from "./status.mjs";
+
+export const agentToken = process.env.MULTICA_AGENT_TOKEN || "";
+export const agentId = process.env.MULTICA_AGENT_ID || "";
+const WRITE_TIMEOUT_MS = Number(process.env.MULTICA_WRITE_TIMEOUT_MS || 30000);
+const WRITE_ANN = (idempotent) => ({ readOnlyHint: false, destructiveHint: false, idempotentHint: idempotent, openWorldHint: false });
+const str = (description) => ({ type: "string", description });
+const int = (description) => ({ type: "integer", description });
+const edits = (description) => ({
+  type: "array",
+  description,
+  items: { type: "object", properties: { old_text: { type: "string" }, new_text: { type: "string" } }, required: ["old_text", "new_text"], additionalProperties: false },
+});
+const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+const enc = encodeURIComponent;
+
+export class WriteError extends Error {}
+
+export function writeIdentityProblem() {
+  if (!agentToken) return "writes are disabled: MULTICA_AGENT_TOKEN (a mag_ agent token) is not configured";
+  if (!agentToken.startsWith("mag_")) return "writes are disabled: MULTICA_AGENT_TOKEN is not a mag_ agent token";
+  if (agentToken === cfg.token) return "writes are disabled: MULTICA_AGENT_TOKEN must not be the owner token";
+  return "";
+}
+
+async function api(method, path, body, extraHeaders = {}) {
+  const problem = writeIdentityProblem();
+  if (problem) throw new WriteError(problem);
+  let res;
+  try {
+    res = await fetch(cfg.url + path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${agentToken}`,
+        "X-Workspace-ID": cfg.workspace,
+        Accept: "application/json",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...extraHeaders,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new WriteError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+  }
+  const text = await res.text();
+  if (res.status === 401) {
+    throw new WriteError("write refused: the agent token is invalid, expired or revoked (HTTP 401). Mint a new mag_ token and update MULTICA_AGENT_TOKEN; the owner token is not used as a fallback.");
+  }
+  if (!res.ok) {
+    let msg = text.slice(0, 300);
+    try { msg = JSON.parse(text).error || JSON.parse(text).message || msg; } catch { /* not json */ }
+    throw new WriteError(`Multica returned HTTP ${res.status} for ${method} ${path}: ${msg}`);
+  }
+  return text.trim() ? JSON.parse(text) : {};
+}
+
+const need = (args, k) => {
+  const v = typeof args[k] === "string" ? args[k].trim() : "";
+  if (!v) throw new WriteError(`${k} is required`);
+  return v;
+};
+const copy = (args, payload, ...keys) => {
+  for (const k of keys) if (typeof args[k] === "string" && args[k] !== "") payload[k] = args[k];
+};
+const issueUrl = (ident) => (ident && process.env.MULTICA_PUBLIC_URL ? `${process.env.MULTICA_PUBLIC_URL.replace(/\/+$/, "")}/issues/${enc(ident)}` : undefined);
+const withUrl = (issue) => {
+  const u = issueUrl(issue?.identifier);
+  return u ? { ...issue, url: u } : issue;
+};
+
+export const WRITE_TOOLS = [
+  {
+    def: {
+      name: "create_issue",
+      title: "Create issue (as the agent)",
+      description: "Create a new Multica issue, recorded as the Claude Arc agent. Assigning an agent or squad (with an active status such as todo) dispatches work.",
+      annotations: WRITE_ANN(false),
+      inputSchema: schema(
+        {
+          title: str("Issue title."),
+          description: str("Markdown issue description."),
+          status: str("Status key (e.g. backlog, todo, in_progress). Defaults to workspace default."),
+          priority: str("Priority: urgent, high, medium, low, or none."),
+          project_id: str("Optional project UUID."),
+          parent_issue_id: str("Optional parent issue UUID."),
+          assignee_type: str("Assignee kind: member, agent, or squad (required when assignee_id is set)."),
+          assignee_id: str("Assignee UUID."),
+          due_date: str("Optional due date in YYYY-MM-DD format."),
+        },
+        ["title"],
+      ),
+    },
+    async run(a) {
+      const payload = { title: need(a, "title") };
+      copy(a, payload, "description", "status", "priority", "project_id", "parent_issue_id", "assignee_type", "assignee_id", "due_date");
+      return { issue: withUrl(await api("POST", "/api/issues", payload)) };
+    },
+  },
+  {
+    def: {
+      name: "update_issue",
+      title: "Update issue (as the agent)",
+      description: "Update an issue's fields (status, assignee, title, priority, project, description) or apply find-and-replace description_edits, recorded as the Claude Arc agent.",
+      annotations: WRITE_ANN(true),
+      inputSchema: schema(
+        {
+          issue: str("Issue identifier (e.g. M-123) or UUID."),
+          title: str("New issue title."),
+          status: str("New status key."),
+          priority: str("New priority (urgent, high, medium, low, none)."),
+          project_id: str("Project UUID (pass empty string to clear)."),
+          parent_issue_id: str("Parent issue UUID (pass empty string to clear)."),
+          assignee_type: str("Assignee kind: member, agent, or squad (pass empty string to unassign)."),
+          assignee_id: str("Assignee UUID (pass empty string to unassign)."),
+          description: str("Full replacement Markdown description (prefer description_edits)."),
+          description_base_revision: int("description_revision read from get_issue when replacing description."),
+          description_edits: edits("Targeted find-and-replace edits to the description."),
+          expected_revision: int("Optional optimistic-lock revision from get_issue."),
+        },
+        ["issue"],
+      ),
+    },
+    async run(a) {
+      const ref = enc(need(a, "issue"));
+      let updated;
+      if (Array.isArray(a.description_edits) && a.description_edits.length) {
+        updated = await api("POST", `/api/issues/${ref}/description/edits`, { edits: a.description_edits });
+      }
+      const payload = {};
+      const nullable = new Set(["project_id", "parent_issue_id", "assignee_type", "assignee_id"]);
+      for (const f of ["title", "status", "priority", "project_id", "parent_issue_id", "assignee_type", "assignee_id", "description"]) {
+        if (!(f in a)) continue;
+        payload[f] = nullable.has(f) && typeof a[f] === "string" && a[f].trim() === "" ? null : a[f];
+      }
+      if ("assignee_id" in payload && payload.assignee_id === null && !("assignee_type" in payload)) payload.assignee_type = null;
+      else if ("assignee_type" in payload && payload.assignee_type === null && !("assignee_id" in payload)) payload.assignee_id = null;
+      if ("description_base_revision" in a) payload.description_base_revision = Number(a.description_base_revision);
+      if ("expected_revision" in a) payload.expected_revision = Number(updated?.revision > 0 ? updated.revision : a.expected_revision);
+      if (!Object.keys(payload).length && !updated) throw new WriteError("at least one field or description_edits must be provided");
+      if (Object.keys(payload).length) updated = await api("PUT", `/api/issues/${ref}`, payload);
+      return { issue: withUrl(updated) };
+    },
+  },
+  {
+    def: {
+      name: "add_comment",
+      title: "Add comment (as the agent)",
+      description:
+        "Post a comment to a Multica issue (top-level, or a reply via parent_comment_id), recorded as the Claude Arc agent. Mentions like [@Name](mention://agent/<id>) trigger agents.",
+      annotations: WRITE_ANN(false),
+      inputSchema: schema(
+        {
+          issue: str("Issue identifier (e.g. M-123) or UUID."),
+          content: str("Markdown comment body."),
+          parent_comment_id: str("Optional parent comment UUID to reply inside a thread."),
+          idempotency_key: str("Optional unique key to make retries safe without duplicate comments."),
+        },
+        ["issue", "content"],
+      ),
+    },
+    async run(a) {
+      const ref = enc(need(a, "issue"));
+      const payload = { content: need(a, "content") };
+      if (typeof a.parent_comment_id === "string" && a.parent_comment_id.trim()) payload.parent_id = a.parent_comment_id.trim();
+      const headers = typeof a.idempotency_key === "string" && a.idempotency_key.trim() ? { "Idempotency-Key": a.idempotency_key.trim() } : {};
+      return { comment: await api("POST", `/api/issues/${ref}/comments`, payload, headers) };
+    },
+  },
+  {
+    def: {
+      name: "create_doc",
+      title: "Create doc (as the agent)",
+      description: "Create a new doc in the workspace knowledge base, recorded as the Claude Arc agent.",
+      annotations: WRITE_ANN(false),
+      inputSchema: schema(
+        {
+          title: str("Doc title."),
+          content: str("Markdown content."),
+          folder_id: str("Optional destination folder UUID."),
+          visibility: str("Visibility: workspace (default) or private."),
+          message: str("Optional version history commit message."),
+        },
+        ["title"],
+      ),
+    },
+    async run(a) {
+      const payload = { title: need(a, "title"), content: typeof a.content === "string" ? a.content : "" };
+      copy(a, payload, "folder_id", "visibility", "message");
+      return { doc: await api("POST", "/api/docs", payload) };
+    },
+  },
+  {
+    def: {
+      name: "edit_doc",
+      title: "Edit doc (as the agent)",
+      description: "Edit an existing doc via find-and-replace edits (preferred) or a base_revision-checked full update, recorded as the Claude Arc agent.",
+      annotations: WRITE_ANN(true),
+      inputSchema: schema(
+        {
+          doc_id: str("Doc UUID."),
+          edits: edits("Find-and-replace edits to apply to the current doc content."),
+          title: str("Updated title (used with base_revision)."),
+          content: str("Full replacement Markdown content (requires base_revision from get_doc)."),
+          base_revision: int("Current revision from get_doc; required when updating title/content without edits."),
+          message: str("Optional version history message."),
+        },
+        ["doc_id"],
+      ),
+    },
+    async run(a) {
+      const id = enc(need(a, "doc_id"));
+      if (Array.isArray(a.edits) && a.edits.length) {
+        const payload = { edits: a.edits };
+        copy(a, payload, "message");
+        return { doc: await api("POST", `/api/docs/${id}/edits`, payload) };
+      }
+      if (!("title" in a) && !("content" in a)) throw new WriteError("provide either edits or title/content with base_revision");
+      if (!("base_revision" in a)) throw new WriteError("base_revision (from get_doc) is required when updating title or content without edits");
+      const payload = { base_revision: Number(a.base_revision) };
+      if ("title" in a) payload.title = String(a.title);
+      if ("content" in a) payload.content = String(a.content);
+      copy(a, payload, "message");
+      return { doc: await api("PATCH", `/api/docs/${id}`, payload) };
+    },
+  },
+];
