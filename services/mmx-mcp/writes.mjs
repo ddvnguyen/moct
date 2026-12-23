@@ -31,7 +31,7 @@ export function writeIdentityProblem() {
   return "";
 }
 
-async function api(method, path, body, extraHeaders = {}) {
+export async function api(method, path, body, extraHeaders = {}) {
   const problem = writeIdentityProblem();
   if (problem) throw new WriteError(problem);
   let res;
@@ -63,7 +63,7 @@ async function api(method, path, body, extraHeaders = {}) {
   return text.trim() ? JSON.parse(text) : {};
 }
 
-const need = (args, k) => {
+export const need = (args, k) => {
   const v = typeof args[k] === "string" ? args[k].trim() : "";
   if (!v) throw new WriteError(`${k} is required`);
   return v;

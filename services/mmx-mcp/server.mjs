@@ -20,6 +20,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema, McpError } from "@modelc
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
 import * as writes from "./writes.mjs";
+import * as threads from "./threads.mjs";
 
 const { cfg } = status;
 const HOST = process.env.HOST || "127.0.0.1";
@@ -207,6 +208,7 @@ async function toolTable() {
   for (const t of STATUS_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
   for (const t of writes.WRITE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  for (const t of threads.THREAD_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
@@ -237,7 +239,7 @@ function buildServer() {
       instructions:
         "MMX (Multica) for Claude Duet. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
         "Multica tools (list_issues, get_issue, search, create_issue, update_issue, add_comment, docs, ...) and MOCT memory tools (memory_*) are passed through. " +
-        "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Start with status_summary.",
+        "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...(await toolTable()).values()].map((t) => t.def) }));
