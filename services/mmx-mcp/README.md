@@ -3,10 +3,11 @@
 One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable HTTP) for Claude Duet, Claude Code and Gemini CLI:
 
 - **Status** (read only, local): `status_summary`, `machines`, `agents`, `open_tasks`, `active_runs`, `task_usage`
-- **Multica**: every tool of Multica's `/mcp` gateway, passed through (issues, comments, docs, search, members)
+- **Multica reads**: the read-only tools of Multica's `/mcp` gateway, passed through with the owner PAT (search, list/get issues, docs, agents, members)
+- **Multica writes** (`create_issue`, `update_issue`, `add_comment`, `create_doc`, `edit_doc`): served here over the REST API with a `mag_` agent token (M-983), so they are recorded as the Claude Arc agent, not the Owner. The gateway's own write tools are never exposed, and a write never falls back to the owner PAT: with a missing, invalid, expired or revoked agent token it fails with a clear error
 - **MOCT**: every tool of `multica moct-mcp`, passed through (`memory_*`, `owner_presence`)
 
-Write tools act as the token's owner. Commenting on, assigning or moving an agent's issue can start an agent run. Status tools only read.
+Commenting on, assigning or moving an agent's issue can start an agent run. Status tools only read.
 
 Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a running Multica task.
 
@@ -15,9 +16,10 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 | Variable | Meaning |
 |---|---|
 | `MULTICA_URL`, `MULTICA_TOKEN`, `MULTICA_WORKSPACE_ID` | Required. The token needs full scope: `mcp:*` tokens cannot use the REST API the status tools read |
+| `MULTICA_AGENT_TOKEN` | A `mag_` token minted for the Claude Arc agent (`POST /api/agents/{id}/tokens`, human-only, 1-90 days, revocable). Without it reads work and writes fail. Optional `MULTICA_AGENT_ID` documents whose token it is |
 | `MULTICA_MCP_URL` | Gateway URL, default `$MULTICA_URL/mcp`. Use `/w/<slug>/mcp` to lock it to one workspace |
 | `MOCT_BASE_URL` | Turns on the MOCT tools. Needs the `multica` CLI (`MULTICA_BIN`) |
-| `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>` |
+| `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>`. Set it to the Claude Arc agent so memory notes match the Multica identity |
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Cloudflare Access issuer URL and application AUD tag(s). `<ACCESS_AUD>` may be comma-separated when more than one Access app fronts the process. Required unless `HOST` is loopback |
 | `HOST`, `PORT` | Default `127.0.0.1:8794` |
 
@@ -30,4 +32,7 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 - **Alias:** `https://mmx-mcp.ddvnguyen.com/mcp` (Access app `MMX MCP (server-01)`, AUD listed in `ACCESS_AUD`) stays live until the `/mmx` path is verified, then is removed.
 - **Upstreams:** Multica `100.127.245.31:3702` and the live MOCT `100.127.245.31:8310`, both on server-00. The `moct-be` container on server-01 is a stale shadow copy: don't point at it until its cutover.
 - **After a backend moves:** edit the env file and run `systemctl restart mmx-mcp`.
+- **Rotate the agent token:** an Owner mints a new `mag_` token for Claude Arc, replaces `MULTICA_AGENT_TOKEN` in the env file, `systemctl restart mmx-mcp`, then revokes the old token (`DELETE /api/agents/{id}/tokens/{tokenId}`). Tokens expire within 90 days.
 - **Turn off:** `systemctl disable --now mmx-mcp` in the container, and revoke the Multica token `mmx-mcp-claude-duet`.
+
+Tests: `npm test` (fake Multica server; checks the agent token is sent, the owner PAT never is, and there is no fallback).
