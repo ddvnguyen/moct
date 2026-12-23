@@ -5,10 +5,10 @@
 // with a clear error instead of falling back.
 //
 // The five tools mirror the write tools of Multica's `/mcp` gateway (same names
-// and arguments, minus `workspace`: an agent token is bound to one workspace).
+// and arguments, plus an optional `workspace` argument, added by the server: each workspace has its own agent token).
 import { cfg } from "./status.mjs";
+import { agentTokenFor, currentWorkspace, currentWorkspaceId } from "./workspaces.mjs";
 
-export const agentToken = process.env.MULTICA_AGENT_TOKEN || "";
 export const agentId = process.env.MULTICA_AGENT_ID || "";
 const WRITE_TIMEOUT_MS = Number(process.env.MULTICA_WRITE_TIMEOUT_MS || 30000);
 const WRITE_ANN = (idempotent) => ({ readOnlyHint: false, destructiveHint: false, idempotentHint: idempotent, openWorldHint: false });
@@ -24,23 +24,27 @@ const enc = encodeURIComponent;
 
 export class WriteError extends Error {}
 
-export function writeIdentityProblem() {
-  if (!agentToken) return "writes are disabled: MULTICA_AGENT_TOKEN (a mag_ agent token) is not configured";
-  if (!agentToken.startsWith("mag_")) return "writes are disabled: MULTICA_AGENT_TOKEN is not a mag_ agent token";
-  if (agentToken === cfg.token) return "writes are disabled: MULTICA_AGENT_TOKEN must not be the owner token";
+// Problem with the write identity of one workspace (default: the call's), or "".
+export function writeIdentityProblem(ws = currentWorkspace()) {
+  const label = ws.slug || ws.id || "this workspace";
+  const token = agentTokenFor(ws);
+  if (!token) return `writes are disabled in workspace ${label}: no mag_ agent token is configured for it (MULTICA_AGENT_TOKENS). The owner token is not used as a fallback.`;
+  if (!token.startsWith("mag_")) return `writes are disabled in workspace ${label}: its configured token is not a mag_ agent token`;
+  if (token === cfg.token) return `writes are disabled in workspace ${label}: the agent token must not be the owner token`;
   return "";
 }
 
 export async function api(method, path, body, extraHeaders = {}) {
   const problem = writeIdentityProblem();
   if (problem) throw new WriteError(problem);
+  const agentToken = agentTokenFor();
   let res;
   try {
     res = await fetch(cfg.url + path, {
       method,
       headers: {
         Authorization: `Bearer ${agentToken}`,
-        "X-Workspace-ID": cfg.workspace,
+        "X-Workspace-ID": currentWorkspaceId(),
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...extraHeaders,
@@ -53,7 +57,7 @@ export async function api(method, path, body, extraHeaders = {}) {
   }
   const text = await res.text();
   if (res.status === 401) {
-    throw new WriteError("write refused: the agent token is invalid, expired or revoked (HTTP 401). Mint a new mag_ token and update MULTICA_AGENT_TOKEN; the owner token is not used as a fallback.");
+    throw new WriteError("write refused: the agent token is invalid, expired or revoked (HTTP 401). Mint a new mag_ token and update MULTICA_AGENT_TOKENS; the owner token is not used as a fallback.");
   }
   if (!res.ok) {
     let msg = text.slice(0, 300);

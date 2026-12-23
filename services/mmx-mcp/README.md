@@ -10,14 +10,17 @@ One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable H
 
 Commenting on, assigning or moving an agent's issue can start an agent run. Status tools only read.
 
+**All workspaces (M-1130).** The server covers every workspace of the owner. `workspaces` lists them (id, slug, name, `write_identity`) and with `include_status` adds a status summary for each. Every status, write and thread tool, and the Multica read tools, take an optional `workspace` (slug, id or name); without it the home workspace (`MULTICA_WORKSPACE_ID`) is used. Each workspace writes with its own `mag_` token; a workspace without one has `write_identity: none` and its writes fail, they never use the owner PAT. MOCT memory tools stay on the home workspace.
+
 Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a running Multica task.
 
 ## Configuration
 
 | Variable | Meaning |
 |---|---|
-| `MULTICA_URL`, `MULTICA_TOKEN`, `MULTICA_WORKSPACE_ID` | Required. The token needs full scope: `mcp:*` tokens cannot use the REST API the status tools read |
-| `MULTICA_AGENT_TOKEN` | A `mag_` token minted for the Claude Arc agent (`POST /api/agents/{id}/tokens`, human-only, 1-90 days, revocable). Without it reads work and writes fail. Optional `MULTICA_AGENT_ID` documents whose token it is |
+| `MULTICA_URL`, `MULTICA_TOKEN`, `MULTICA_WORKSPACE_ID` | Required. The token needs full scope (`mcp:*` tokens cannot use the REST API the status tools read) and must NOT be bound to one workspace, or only that workspace is listed. `MULTICA_WORKSPACE_ID` is the home (default) workspace |
+| `MULTICA_AGENT_TOKENS` | JSON object, workspace slug or id -> `mag_` token, one per workspace that should accept writes, e.g. `{"hydrainfer":"mag_..."}`. Each token belongs to the Claude Arc agent of that workspace. A workspace not listed (and not the home one) rejects writes |
+| `MULTICA_AGENT_TOKEN` | A `mag_` token minted for the Claude Arc agent (`POST /api/agents/{id}/tokens`, human-only, 1-90 days, revocable). The token of the home workspace. Without it reads work and writes fail. Optional `MULTICA_AGENT_ID` documents whose token it is |
 | `MULTICA_MCP_URL` | Gateway URL, default `$MULTICA_URL/mcp`. Use `/w/<slug>/mcp` to lock it to one workspace |
 | `MOCT_BASE_URL` | Turns on the MOCT tools. Needs the `multica` CLI (`MULTICA_BIN`) |
 | `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>`. Set it to the Claude Arc agent so memory notes match the Multica identity |

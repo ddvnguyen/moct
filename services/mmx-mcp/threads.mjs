@@ -12,7 +12,7 @@
 // an owner/admin *member* trigger agents in a thread, and an agent author never
 // does (server/internal/handler/threads_mmx.go, applyMmxThreadTriggerGate).
 import { api, need, WriteError } from "./writes.mjs";
-import { cfg } from "./status.mjs";
+import { currentWorkspaceId } from "./workspaces.mjs";
 
 export class ThreadError extends WriteError {}
 
@@ -35,7 +35,7 @@ const projectOf = (a) => {
 async function resolveThread(projectId) {
   const q = projectId ? `?project_id=${enc(projectId)}` : "";
   try {
-    return await api("GET", `/api/workspaces/${enc(cfg.workspace)}/mmx/threads/resolve${q}`);
+    return await api("GET", `/api/workspaces/${enc(currentWorkspaceId())}/mmx/threads/resolve${q}`);
   } catch (err) {
     if (err instanceof WriteError && /HTTP 404/.test(err.message)) {
       throw new ThreadError(
