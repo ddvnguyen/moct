@@ -1,67 +1,105 @@
 # gh-mcp-proxy
 
-Reverse proxy for GitHub's hosted cloud MCP server, gated by Cloudflare Access.
+Reverse proxy for GitHub's hosted cloud MCP server, gated by Cloudflare
+Access and authenticated upstream with a scoped GitHub App installation
+token (bot auth — no PAT).
 
 ## Purpose
 
-Exposes the full GitHub MCP (read+write capabilities) at `https://gh-mcp.ddvnguyen.com/mcp` for use with Gemini CLI and other MCP clients. The proxy:
+Exposes the full GitHub MCP (read+write) at
+`https://gh-mcp.ddvnguyen.com/mcp` for the Gemini app. The proxy:
 
-1. Validates Cloudflare Access JWT on every request
-2. Injects a fine-grained PAT upstream (GitHub Copilot API)
-3. Strips `WWW-Authenticate` to prevent OAuth challenge leakage
-4. Streams SSE responses without buffering
+1. Validates the Cloudflare Access JWT on every request (team issuer +
+   this app's AUD), else `403`
+2. Mints (and caches) a GitHub App installation token scoped to
+   `GITHUB_MCP_REPOS` × `GITHUB_MCP_PERMISSIONS`, and injects it upstream
+3. Forwards only `/mcp` to `https://api.githubcopilot.com/mcp/x/all`, with
+   an allow-list of MCP headers only — the Access JWT, cookies, and any
+   client-supplied `Authorization` never reach GitHub
+4. Strips `WWW-Authenticate`, `Set-Cookie`, and hop-by-hop headers from
+   responses; streams SSE unbuffered
+5. On an upstream `401`, force-refreshes the token and retries once
 
-## Architecture
+## Upstream authentication (GitHub App bot auth)
 
-```
-Gemini → OAuth → Cloudflare Access (gh-mcp.ddvnguyen.com) → tunnel → gh-mcp-proxy (ctrl-mcp:8795) → PAT → api.githubcopilot.com/mcp/x/all
-```
+Same pattern as `multica-x`'s `githubapp.go`: RS256 App JWT
+(`iat=now-60`, `exp=now+540`, `iss=appId`) →
+`POST /app/installations/{id}/access_tokens` with explicit `repositories`
++ `permissions`. The minter (`github-app.mjs`):
+
+- refuses responses with no repositories or any unrequested repository
+- caches in memory, renewing 5 minutes before expiry, singleflight
+- never logs the private key, App JWT, token, or mint-failure body
+
+Currently verified live (2026-12-24): App `hydra-z` (ID `3906823`,
+installation `136596398`) mints a token scoped to `hydra_vortex` with
+`{contents, pull_requests, issues, actions, workflows: write}`; that
+token returns `200` on `initialize` and `tools/list` at
+`api.githubcopilot.com/mcp/x/all`. Swapping to a narrower App later is
+config-only. Repository/permission scoping in every mint is mandatory —
+do not drop it, the App's installation grant is broader than this proxy
+should ever hold.
 
 ## Configuration
 
-Environment variables (stored in `/etc/gh-mcp-proxy/env` on ctrl-mcp, root-only):
+`/etc/gh-mcp-proxy/env` on `ctrl-mcp` (root-only, mode `600`):
 
-- `GITHUB_MCP_PAT` — Fine-grained PAT for GitHub MCP (Contents, PRs, Issues, Actions, Workflows)
-- `ACCESS_TEAM_DOMAIN` — Cloudflare Access team domain (e.g., `https://ddvcloud.cloudflareaccess.com`)
-- `ACCESS_AUD` — Cloudflare Access application AUD tag (comma-separated for multiple)
-- `HOST` — Bind address (default: `127.0.0.1`, but `0.0.0.0` for container bridge)
-- `PORT` — Listen port (default: `8795`)
+```bash
+HOST=0.0.0.0
+PORT=8795
+ACCESS_TEAM_DOMAIN=https://ddvcloud.cloudflareaccess.com
+ACCESS_AUD=98c5eec4450de326e6ca966acc60531903e2d2971973178308a950180f636267
+GITHUB_APP_ID=3906823
+GITHUB_APP_INSTALLATION_ID=136596398
+GITHUB_MCP_REPOS=hydra_vortex
+GITHUB_MCP_PERMISSIONS={"contents":"write","pull_requests":"write","issues":"write","actions":"write","workflows":"write"}
+```
+
+- `ACCESS_TEAM_DOMAIN` must match `/etc/mmx-mcp/env` on `ctrl-mcp`.
+- `GITHUB_MCP_REPOS` (required): comma-separated repository names
+  (`owner/name` is also accepted and normalized). Add repos here — no
+  redeploy — to widen scope.
+- `GITHUB_MCP_PERMISSIONS` (optional): JSON of permission → `read`|`write`.
+  Omit the line for the default above; drop `workflows` (or set any
+  permission to `read`) to reduce write blast radius.
+- `GITHUB_API_BASE` (optional, default `https://api.github.com`).
+- The App private key is **not** in the env file: the systemd unit loads
+  it via `LoadCredential=github-app-key:/etc/gh-mcp-proxy/github-app.pem`
+  and sets `GITHUB_APP_PRIVATE_KEY_FILE=%d/github-app-key`. (For local
+  dev, `GITHUB_APP_PRIVATE_KEY_FILE`/`GITHUB_APP_PRIVATE_KEY` env vars in
+  `github-app.mjs` work too.)
 
 ## Deployment
 
-### 1. Create dedicated user (on ctrl-mcp)
+### Owner action: place the App private key (ctrl-mcp)
+
+Copy the `.pem` for the GitHub App onto `ctrl-mcp` yourself so it never
+passes through an agent, git, a comment, or a shell history you don't
+control:
+
+```bash
+# on server-01, file already in place at /etc/gh-mcp-proxy/github-app.pem
+chmod 600 /etc/gh-mcp-proxy/github-app.pem   # root:root; systemd reads it via LoadCredential
+```
+
+### 1. Install service files (ctrl-mcp)
 
 ```bash
 incus exec ctrl-mcp -- useradd -r -s /bin/false -d /var/lib/gh-mcp-proxy gh-mcp-proxy
 incus exec ctrl-mcp -- mkdir -p /var/lib/gh-mcp-proxy /opt/gh-mcp-proxy /etc/gh-mcp-proxy
-```
-
-### 2. Install service files
-
-```bash
-# Copy service code
 incus file push services/gh-mcp-proxy/server.mjs ctrl-mcp/opt/gh-mcp-proxy/
+incus file push services/gh-mcp-proxy/github-app.mjs ctrl-mcp/opt/gh-mcp-proxy/
 incus file push services/gh-mcp-proxy/package.json ctrl-mcp/opt/gh-mcp-proxy/
-
-# Install dependencies
-incus exec ctrl-mcp -- bash -c 'cd /opt/gh-mcp-proxy && npm install --production'
-
-# Copy systemd unit
+incus file push services/gh-mcp-proxy/package-lock.json ctrl-mcp/opt/gh-mcp-proxy/
+incus exec ctrl-mcp -- bash -c 'cd /opt/gh-mcp-proxy && npm ci --omit=dev'
 incus file push deploy/systemd/gh-mcp-proxy.service ctrl-mcp/etc/systemd/system/
-
-# Create env file (root-only, owner will populate PAT manually)
-incus exec ctrl-mcp -- bash -c 'cat > /etc/gh-mcp-proxy/env <<EOF
-HOST=0.0.0.0
-PORT=8795
-ACCESS_TEAM_DOMAIN=https://ddvcloud.cloudflareaccess.com
-ACCESS_AUD=<AUD_TAG_FROM_CLOUDFLARE>
-GITHUB_MCP_PAT=<OWNER_WILL_ADD_PAT_HERE>
-EOF
-chmod 600 /etc/gh-mcp-proxy/env
-chown root:root /etc/gh-mcp-proxy/env'
 ```
 
-### 3. Enable and start service
+Create `/etc/gh-mcp-proxy/env` from the Configuration block above
+(root-only `600`) — note there is no token line to append later; bot
+auth needs no per-token secret in the env file.
+
+### 2. Enable and start
 
 ```bash
 incus exec ctrl-mcp -- systemctl daemon-reload
@@ -69,61 +107,74 @@ incus exec ctrl-mcp -- systemctl enable gh-mcp-proxy
 incus exec ctrl-mcp -- systemctl start gh-mcp-proxy
 ```
 
-### 4. Configure Cloudflare tunnel
+The service fails fast (non-zero exit, generic message) if the Access
+config, App id/installation, repos, permissions, or key file are
+missing/invalid.
 
-Add public hostname route in Cloudflare Zero Trust dashboard:
-- Hostname: `gh-mcp.ddvnguyen.com`
-- Path: (leave empty, proxy handles `/mcp`)
-- Service: `http://10.10.10.60:8795` (ctrl-mcp container bridge IP)
+## Cloudflare (already configured 2026-12-24 — verify, don't recreate)
 
-### 5. Create Cloudflare Access application
+- **Access app:** `GH MCP Proxy (server-01)`, domain
+  `gh-mcp.ddvnguyen.com`, AUD
+  `98c5eec4450de326e6ca966acc60531903e2d2971973178308a950180f636267`
+- **Policy:** Owner-only (`ddvnguyen@gmail.com`)
+- **Managed OAuth:** enabled, Dynamic Client Registration on, with all
+  six Gemini redirect patterns allowed:
+  `https://{oauth-redirect,oauth-redirect-sandbox,oauth-redirect-test}.googleusercontent.com/{r,a}/*`
+  Update the app via `PUT` (not `PATCH`) and wait 20–60 s for the
+  allow-list to propagate before testing.
+- **Tunnel:** `Home-Server` tunnel ingress `gh-mcp.ddvnguyen.com` →
+  `http://10.10.10.60:8795` (inserted before the `*.ddvnguyen.com`
+  catch-all, `originRequest.access` bound to the AUD above). The
+  wildcard DNS CNAME already covers the host.
 
-- Application name: `GitHub MCP Proxy`
-- Session duration: 24 hours (or as preferred)
-- Policies: Allow specific emails (e.g., Gemini service account)
-- Note the AUD tag for the env file
+## Configure Gemini (app)
 
-### 6. Configure Gemini CLI
+1. Add a custom MCP connector: `https://gh-mcp.ddvnguyen.com/mcp`
+2. Leave Client ID and Client Secret empty
+3. Sign in through Cloudflare Access (Owner account only)
+4. Approve only a sign-in you started
 
-Add MCP server in Gemini settings:
-```json
-{
-  "mcpServers": {
-    "github": {
-      "url": "https://gh-mcp.ddvnguyen.com/mcp",
-      "transport": "http"
-    }
-  }
-}
-```
+## Verification
 
-## Security
+- [ ] `GET`/`POST https://gh-mcp.ddvnguyen.com/mcp` unauthenticated → `401`
+- [ ] Direct `http://10.10.10.60:8795/mcp` without a JWT → `403`
+- [ ] Registering the six Gemini redirects → `201`; a foreign redirect → `400`
+- [ ] Authenticated `initialize` → `200`, no `WWW-Authenticate` header
+- [ ] `tools/list` shows read and write tools
+- [ ] Gemini lists open PRs, reads a PR diff and Actions CI logs on
+      `hydra_vortex`, and performs one write (comment on a test issue)
+- [ ] No key/token material in git, comments, or the journal
+  (`journalctl -u gh-mcp-proxy` shows only generic errors)
 
-- **No secrets in git**: PAT stored only in root-only env file on ctrl-mcp
-- **JWT validation**: Every request validated against Cloudflare Access JWKS
-- **Header filtering**: Only allow-listed MCP headers forwarded upstream
-- **Response stripping**: `WWW-Authenticate` removed to prevent OAuth leakage
-- **Network isolation**: Service listens on container bridge, not exposed to host network
+## Tests
 
-## Testing
+Real HTTP tests against `server.mjs` (fake JWKS + fake GitHub App API +
+fake upstream MCP) plus minter unit tests — run by root CI (`ci` job,
+step "Test gh-mcp-proxy"):
 
 ```bash
-cd services/gh-mcp-proxy
-npm test
+cd services/gh-mcp-proxy && npm ci && npm test
 ```
 
-## Monitoring
+## Security notes
 
-Check service status:
-```bash
-incus exec ctrl-mcp -- systemctl status gh-mcp-proxy
-incus exec ctrl-mcp -- journalctl -u gh-mcp-proxy -f
-```
+- `DELETE /mcp` returns `405`: the hosted MCP is used stateless here,
+  there is no session to clean up.
+- Write access + untrusted repo text is prompt-injection surface: keep
+  `main` protected, and consider dropping `workflows: write` from
+  `GITHUB_MCP_PERMISSIONS` (workflow edits can run code on self-hosted
+  runners).
+- Rollback: `systemctl disable gh-mcp-proxy`, delete the tunnel ingress
+  rule and Access app, and remove `/etc/gh-mcp-proxy/github-app.pem`.
 
 ## Troubleshooting
 
-**403 Forbidden**: Check Cloudflare Access JWT validation, ensure `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are correct.
-
-**Upstream errors**: Verify PAT is valid and has required permissions (Contents, PRs, Issues, Actions, Workflows).
-
-**Connection refused**: Check Cloudflare tunnel configuration and that service is listening on `0.0.0.0:8795`.
+- **403**: Access JWT rejected — check `ACCESS_TEAM_DOMAIN`/`ACCESS_AUD`
+  match the live Access app, and JWKS is reachable from `ctrl-mcp`.
+- **502 Upstream authentication failed**: token mint failed or was
+  refused (scope mismatch, App not installed on the repo, permissions
+  not granted to the installation). Check App id + installation id,
+  that the key file is placed, and `GITHUB_MCP_REPOS`/`PERMISSIONS`.
+  The journal error carries only the GitHub status code.
+- **Connection refused**: tunnel route or service down — check
+  `systemctl status gh-mcp-proxy` and that it listens on `0.0.0.0:8795`.

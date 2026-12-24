@@ -1,12 +1,12 @@
 {
   "name": "gh-mcp-proxy",
   "version": "1.0.0",
-  "description": "Reverse proxy for GitHub's hosted cloud MCP, gated by Cloudflare Access",
+  "description": "Reverse proxy for GitHub's hosted cloud MCP, gated by Cloudflare Access, authenticated upstream with a scoped GitHub App installation token",
   "main": "server.mjs",
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test auth.check.mjs proxy.check.mjs"
+    "test": "node --test github-app.check.mjs server.check.mjs"
   },
   "dependencies": {
     "jose": "^6.3.1"
