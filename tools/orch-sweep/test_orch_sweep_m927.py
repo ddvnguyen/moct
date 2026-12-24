@@ -19,7 +19,7 @@ s = importlib.util.module_from_spec(spec)
 loader.exec_module(s)
 
 T = datetime(2026, 12, 16, 5, 0, 0, tzinfo=timezone.utc)
-LIVE_LEAD = "71e495e4-e51b-4700-a689-7a28ffd00edb"
+LIVE_LEAD = "3e67fb09-e6c5-49c3-9e63-14c3b2f14a32"
 LIVE_ENG = "01edc3a0-7079-460f-a300-6c979564c141"
 LIVE_ARCH = "ce07ea4f-d46b-4a5c-9c83-f08ab16b84a9"
 ARCHIVED_LEAD = "2bd96ccd-0e7a-48cb-96d4-4e90f334b6fe"
