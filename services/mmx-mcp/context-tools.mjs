@@ -2,9 +2,9 @@
 // digests (candidates, get, put, delete) through MMX MCP. Reads use the owner
 // PAT; writes use the mag_ agent token (fail closed, no owner fallback), same
 // as writes.mjs. Endpoints are feature-gated server-side (mmx_context_summary).
-import { cfg } from "./status.mjs";
+import { cfg, MulticaError } from "./status.mjs";
 import { currentWorkspaceId } from "./workspaces.mjs";
-import { api as writeApi, WriteError } from "./writes.mjs";
+import { api as writeApi } from "./writes.mjs";
 
 const CTX_TIMEOUT_MS = Number(process.env.MULTICA_WRITE_TIMEOUT_MS || 30000);
 const enc = encodeURIComponent;
@@ -19,13 +19,13 @@ async function ctxGet(path) {
       signal: AbortSignal.timeout(CTX_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new Error(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new MulticaError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
   }
   const text = await res.text();
   if (!res.ok) {
     let msg = text.slice(0, 300);
     try { msg = JSON.parse(text).error || JSON.parse(text).message || msg; } catch { /* not json */ }
-    throw new Error(`Multica returned HTTP ${res.status} for GET ${path}: ${msg}`);
+    throw new MulticaError(`Multica returned HTTP ${res.status} for GET ${path}: ${msg}`);
   }
   return text.trim() ? JSON.parse(text) : {};
 }
@@ -119,10 +119,8 @@ export const CONTEXT_TOOLS = [
     async run(a) {
       const scopeType = a?.scope_type || "issue";
       const ws = currentWorkspaceId();
-      const text = await writeApi("DELETE", `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`);
-      return text === "" ? { ok: true } : text;
+      await writeApi("DELETE", `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`);
+      return { ok: true };
     },
   },
 ];
-EOF
-echo done

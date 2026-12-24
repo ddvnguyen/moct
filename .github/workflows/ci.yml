@@ -61,3 +61,11 @@ jobs:
         run: |
           npm ci
           npm test
+
+      # services/mmx-mcp has its own node --test suite (writes, threads,
+      # workspaces, auth, context tools); root vitest does not run it.
+      - name: Test mmx-mcp
+        working-directory: services/mmx-mcp
+        run: |
+          npm ci
+          npm test
