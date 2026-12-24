@@ -391,13 +391,119 @@ def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
     return out
 
 
+def _parse_int_pos(v):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _wait_since_dt(s, now):
+    if not s:
+        return None
+    d = ts(s)
+    if d is None:
+        return None
+    if d.tzinfo is None and getattr(now, "tzinfo", None) is not None:
+        d = d.replace(tzinfo=now.tzinfo)
+    return d
+
+
+def _extract_wait_fields(value, issue):
+    """Return (has_wait, since_str, timeout_min, escalated) for a waits entry.
+
+    Accepts a raw metadata dict, a parsed wait_info dict, or a scalar."""
+    issue = issue or {}
+    if not isinstance(value, dict):
+        # scalar truthy => active wait with no overdue info determinable
+        return (bool(value), None, None, False)
+    md = value
+    has_wait_key = "wait" in md
+    raw = md.get("wait", None) if has_wait_key else None
+    parsed_mode = (not has_wait_key) and any(k in md for k in ("spec", "since", "timeout_min",
+                                                              "escalated_sig", "wait_since"))
+    if raw in (None, "") and not parsed_mode:
+        return (False, None, None, False)
+
+    since_str = md.get("wait_since") or md.get("since")
+    timeout = md.get("wait_timeout_min")
+    if timeout is None:
+        timeout = md.get("timeout_min")
+    escalated = md.get("wait_escalated") or md.get("wait_escalated_sig") or md.get("escalated_sig")
+
+    # dig into raw wait if dict/str JSON
+    if isinstance(raw, dict):
+        if since_str is None:
+            since_str = raw.get("since")
+        if timeout is None:
+            timeout = raw.get("timeout_min")
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{"):
+            try:
+                d = json.loads(s)
+                if isinstance(d, dict):
+                    if since_str is None:
+                        since_str = d.get("since")
+                    if timeout is None:
+                        timeout = d.get("timeout_min")
+            except Exception:
+                pass
+
+    if since_str is None:
+        since_str = issue.get("updated_at") or issue.get("last_activity_at")
+
+    t = _parse_int_pos(timeout)
+    if t is None:
+        t = 60
+
+    esc_truthy = bool(escalated)
+    if isinstance(escalated, str):
+        esc_truthy = escalated.strip() not in ("", "null", "None")
+    if isinstance(escalated, dict):
+        esc_truthy = bool(escalated.get("sig") or escalated.get("at"))
+
+    return (True, since_str, t, esc_truthy)
+
+
+def _is_wait_overdue(value, issue, now):
+    """True if the waits entry is an overdue/escalated metadata wait."""
+    has, since_str, timeout, escalated = _extract_wait_fields(value, issue)
+    if not has:
+        return False
+    if escalated:
+        return True
+    since_dt = _wait_since_dt(since_str, now)
+    if since_dt is None:
+        return False
+    age_min = (now - since_dt).total_seconds() / 60.0
+    return age_min > timeout
+
+
+def _active_metadata_wait(issue, now):
+    """Return the issue's metadata when it carries a non-overdue active wait,
+    else None. Used to build waits_m in the live scan."""
+    issue = issue or {}
+    md = issue.get("metadata") if isinstance(issue, dict) else None
+    md = md if isinstance(md, dict) else {}
+    raw = md.get("wait", None)
+    if raw in (None, ""):
+        return None
+    if _is_wait_overdue(md, issue, now):
+        return None
+    return md
+
+
 def find_stalled_cards(issues, active_runs, open_asks, live_wakeups, now,
-                       idle_min=FLOW_STALL_MIN):
+                       idle_min=FLOW_STALL_MIN, waits=None):
     """Active cards idle >`idle_min` with no active run, no open ask/plan and
-    no live wakeup. All inputs are pre-fetched maps; pure for tests.
+    no live wakeup (or non-overdue metadata wait). All inputs are pre-fetched
+    maps; pure for tests.
 
     issues: [{id, identifier, title, status, updated_at}]; active_runs,
-    open_asks, live_wakeups: {issue_id: truthy-count}. Returns [{card,...}].
+    open_asks, live_wakeups: {issue_id: truthy-count}; waits: {issue_id: wait}
+    (metadata or parsed wait_info, possibly None). Returns [{card,...}].
     """
     out = []
     cutoff = now - timedelta(minutes=idle_min)
@@ -414,6 +520,10 @@ def find_stalled_cards(issues, active_runs, open_asks, live_wakeups, now,
             continue
         if live_wakeups.get(iid):
             continue
+        if waits and iid in waits:
+            w = waits.get(iid)
+            if w and not _is_wait_overdue(w, i, now):
+                continue
         idle_h = (now - updated).total_seconds() / 3600.0
         out.append({"issue_id": iid, "card": i.get("identifier") or (iid or "")[:13],
                     "title": (i.get("title") or "")[:80], "status": i.get("status"),
@@ -747,7 +857,7 @@ def _live_stalled_cards(now):
     for st in sorted(ACTIVE_FLOW_STATUSES):
         page, _ = cli(["issue", "list", "--status", st, "--limit", "100",
                        "--output", "json",
-                       "--fields", "id,identifier,title,status,updated_at,assignee_id"],
+                       "--fields", "id,identifier,title,status,updated_at,assignee_id,metadata"],
                       allow_fail=True)
         batch = page.get("issues", []) if isinstance(page, dict) else (page or [])
         active += batch if isinstance(batch, list) else []
@@ -797,7 +907,8 @@ def _live_stalled_cards(now):
         wakes_m = dict(zip(ids, ex.map(live_wakeup, ids)))
     with ThreadPoolExecutor(8) as ex:
         asks_m = dict(zip(ids, ex.map(open_ask, ids)))
-    return find_stalled_cards(active, runs_m, asks_m, wakes_m, now)
+    waits_m = {i["id"]: _active_metadata_wait(i, now) for i in active if i.get("id")}
+    return find_stalled_cards(active, runs_m, asks_m, wakes_m, now, waits=waits_m)
 
 
 def render_signals(o):

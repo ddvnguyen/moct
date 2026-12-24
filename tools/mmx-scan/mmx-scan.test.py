@@ -744,6 +744,38 @@ ok = len(s) == 0
 fail += not ok
 print(("ok  " if ok else "FAIL"), "flow: live wakeup excuses the stall")
 
+# metadata.wait: non-overdue wait excuses the stall.
+_issues_w = [{"id": "i1", "identifier": "M-1", "title": "t", "status": "in_progress",
+             "updated_at": (_T0 - timedelta(hours=2)).isoformat()}]
+s = mod.find_stalled_cards(_issues_w, {}, {}, {}, _T0,
+                           waits={"i1": {"wait": "x", "wait_timeout_min": 1440}})
+ok = len(s) == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: non-overdue metadata.wait excuses stall", s if not ok else "")
+
+# metadata.wait: overdue (timeout exceeded) still reports.
+s = mod.find_stalled_cards(_issues_w, {}, {}, {}, _T0,
+                           waits={"i1": {"wait": "x", "wait_timeout_min": 60}})
+ok = len(s) == 1 and s[0]["card"] == "M-1"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: overdue metadata.wait still reports", s if not ok else "")
+
+# metadata.wait: escalated wait still reports.
+s = mod.find_stalled_cards(_issues_w, {}, {}, {}, _T0,
+                           waits={"i1": {"wait": "x", "wait_escalated": "sig123"}})
+ok = len(s) == 1 and s[0]["card"] == "M-1"
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: escalated metadata.wait still reports", s if not ok else "")
+
+# _active_metadata_wait helper.
+_okh = mod._active_metadata_wait({"metadata": {"wait": "x", "wait_timeout_min": 1440},
+                                 "updated_at": (_T0 - timedelta(hours=2)).isoformat()}, _T0)
+_okh2 = mod._active_metadata_wait({"metadata": {"wait": "x", "wait_timeout_min": 60},
+                                  "updated_at": (_T0 - timedelta(hours=2)).isoformat()}, _T0)
+ok = _okh is not None and _okh2 is None
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: _active_metadata_wait filters overdue", _okh, _okh2 if not ok else "")
+
 # scheduler errors: baseline escalations + blocked wakeup writes + archived sweep target.
 base = {"escalations": [{"card": "M-913", "reason": "wakeup-create-failed"}],
         "wakeup_write_perm_error": {"blocked_cards": ["M-913", "M-911"], "note": "rc=3"}}
