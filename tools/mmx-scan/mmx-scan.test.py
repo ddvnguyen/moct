@@ -892,4 +892,127 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
+# --- M-885: AC-evidence validator, Obscura/A2UI telemetry --------------------
+
+_AC_DESC = ("## Acceptance Criteria\n"
+            "- [ ] **AC1 (schema):** validator rejects functionCall\n"
+            "- [x] **AC2 (tests):** vitest passes\n")
+
+_r = scan([use("mcp__obscura__navigate", {"url": "http://x"}),
+           use("a2ui_render", {"messages": []}),
+           {"type": "text", "content": "```a2ui\n{\"messages\": []}\n```"}])
+ok = _r["obscura"] == 1 and _r["a2ui_render"] == 1 and _r["a2ui_surface"] == 1
+fail += not ok
+print(("ok  " if ok else "FAIL"), "telemetry: obscura/a2ui_render/a2ui_surface counted",
+      _r if not ok else "")
+
+ok = all(k in mod.COUNT_KEYS for k in ("obscura", "a2ui_render", "a2ui_surface",
+                                       "ac_evidence_cards", "ac_evidence_complete",
+                                       "ac_evidence_gaps"))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "telemetry: COUNT_KEYS carries Obscura/A2UI/AC keys")
+
+_r = mod.ac_evidence_eval({"identifier": "M-0", "description": "no criteria"}, [])
+ok = _r["skipped"] is True and _r["ok"] is True
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: zero-AC card skipped", _r if not ok else "")
+
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC},
+                          [{"content": "| AC | Evidence |\n|---|---|\n"
+                                       "| AC1 | `python3 -I mmx-scan.test.py` — all ok |\n"
+                                       "| AC-2 | `bun test contract.test.ts` — 3 pass |\n"}])
+ok = _r["ok"] is True and _r["missing"] == [] and _r["duplicate"] == [] and _r["empty"] == []
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: markdown table 1:1 accepted", _r if not ok else "")
+
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC},
+                          [{"content": "| AC | Evidence |\n|---|---|\n| AC1 | ok |\n"}])
+ok = _r["ok"] is False and _r["missing"] == ["AC2"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: missing AC fails", _r if not ok else "")
+
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC},
+                          [{"content": "| AC | Evidence |\n|---|---|\n"
+                                       "| AC1 | ok |\n| AC1 | more |\n| AC2 | ok |\n"}])
+ok = _r["ok"] is False and _r["duplicate"] == ["AC1"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: duplicate row fails", _r if not ok else "")
+
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC},
+                          [{"content": "| AC | Evidence |\n|---|---|\n| AC1 | ok |\n| AC2 | - |\n"}])
+ok = _r["ok"] is False and _r["empty"] == ["AC2"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: empty evidence cell fails", _r if not ok else "")
+
+_a2ui = ("```a2ui\n" + json.dumps({"version": "1.0", "messages": [
+    {"createSurface": {"surfaceId": "report"}},
+    {"updateComponents": {"surfaceId": "report", "components": [
+        {"id": "table", "component": "AcEvidenceReport", "items": [
+            {"id": "AC1", "status": "passed", "command": "pytest", "output": "ok"},
+            {"id": "AC-2", "status": "partial", "artifact": "shots/light.png"}]}]}}]}) + "\n```\n")
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC}, [{"content": _a2ui}])
+ok = _r["ok"] is True and {e["kind"] for e in _r["evidence"]} == {"a2ui"}
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: A2UI AcEvidenceReport accepted", _r if not ok else "")
+
+_a2ui_empty = ("```a2ui\n" + json.dumps({"messages": [{"updateComponents": {
+    "surfaceId": "r", "components": [
+        {"id": "t", "component": "AcEvidenceReport", "items": [
+            {"id": "AC1", "status": "passed"}, {"id": "AC2", "status": "pending"}]}]}}]})
+    + "\n```\n")
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": _AC_DESC},
+                          [{"content": _a2ui_empty}])
+ok = _r["ok"] is False and sorted(_r["empty"]) == ["AC1", "AC2"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: A2UI item without evidence is empty", _r if not ok else "")
+
+_r = mod.ac_evidence_eval({"identifier": "M-1", "description": "- [ ] **AC1**\n"},
+                          [{"content": "| AC9 | orphan |\n| AC1 | ok |\n"}])
+ok = _r["ok"] is True and _r["unknown"] == ["AC9"]
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: unknown id reported, not fatal", _r if not ok else "")
+
+# CLI fetch path with a stubbed `multica` CLI: pass, unavailable, reply threads included.
+_orig_cli = mod.cli
+mod.cli = lambda args, allow_fail=False: (
+    {"identifier": "M-1", "description": "- [ ] **AC1**\n"} if args[:2] == ["issue", "get"]
+    else [{"content": "| AC1 | ok |", "parent_comment_id": None}], "")
+_r = mod.ac_evidence("M-1")
+mod.cli = lambda args, allow_fail=False: (None, "boom")
+_r2 = mod.ac_evidence("M-1")
+mod.cli = _orig_cli
+ok = _r["ok"] is True and _r["issue"] == "M-1" and _r2["available"] is False and _r2["ok"] is False
+fail += not ok
+print(("ok  " if ok else "FAIL"), "ac-evidence: cli path resolves pass/unavailable", _r, _r2)
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _p = os.path.join(_d, "history.jsonl")
+    _row = mod.history_append(_p, {"id": "H-0-1", "signals": {"obscura": 2, "a2ui_surface": 1}})
+    _plain_row = mod.history_append(_p, {"id": "H-0-2"})
+    ok = (all(k in _row for k in mod.HISTORY_FIELDS)
+          and _row["signals"] == {"obscura": 2, "a2ui_surface": 1}
+          and "signals" not in _plain_row)
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "telemetry: history append additive signals", _row if not ok else "")
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    class _E:
+        domain, id, source_ref, cue, lesson, evidence = (
+            "mmx-office", "E-1", "M-885", "cue text", "lesson text", "evidence text")
+        type = "win"
+        outcome_metrics = harness_dir = None
+        signals = '{"obscura": 1, "a2ui_surface": 2}'
+    _E.repo, _E.dir = _d, "experiences"
+    _buf = _io.StringIO()
+    _stdout, sys.stdout = sys.stdout, _buf
+    try:
+        mod.experience_add(_E())
+    finally:
+        sys.stdout = _stdout
+    _root = mod.experience_root(_E)
+    _entries = mod._experience_entries(_root, "mmx-office")
+    ok = len(_entries) == 1 and _entries[0].get("signals") == _E.signals
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "telemetry: experience add carries Signals", _entries if not ok else "")
+
 sys.exit(1 if fail else 0)

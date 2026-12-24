@@ -26,6 +26,14 @@ It never changes issues, comments, memory or agents.
   is opened read-only while DSH runs; a missing path or missing views is a
   clear error. The `session_*` views include forked inheritance, so a session
   count is not a once-per-event fleet total (use the base tables for that).
+- `mmx-scan ac-evidence --issue ID [--json]` — M-885 AC-evidence validator for
+  the `agent_review_deploy → in_review` handoff. Extracts `ACn` ids from
+  `- [ ] **ACn ...**` description lines and requires a 1:1 mapping to non-empty
+  evidence, either a markdown table row naming the AC or an A2UI
+  `AcEvidenceReport` item (`command`/`output`/`artifact`) in a closed
+  ```` ```a2ui ```` fence. Missing, duplicate or empty evidence exits 1;
+  cards with zero AC lines are skipped (exit 0); `--json` for CI. Reply
+  comments are included.
 - `mmx-scan export --out DIR` — the incumbent harness as plain files: skills,
   agent/Role instructions + meta, Workspace Context, autopilot prompts.
   M-929: also `scheduler/version.json` (orch-sweep hash/commit, best-effort) and
@@ -40,6 +48,9 @@ It never changes issues, comments, memory or agents.
   curator triage card.
 - `mmx-scan.test.py` — seeded checks for the detection rules
   (`python3 -I tools/mmx-scan/mmx-scan.test.py`).
+- `ac-evidence.contract.bun.ts` — M-885 Bun contract test for
+  `ac-evidence --json` + additive telemetry
+  (`bun test ./tools/mmx-scan/ac-evidence.contract.bun.ts`).
 
 Detection rules and their known blind spots are in the script docstring.
 Baseline to beat (M-571, 2026-11-25..27): 1/429 completed runs loaded `mmx`.
@@ -65,6 +76,8 @@ measured (for back-filled days it postdates the day).
 | `mmx_runs` `memory_*` `harness_edit` `asks` | loop usage from run messages (curator autopilot runs excluded, counted in `curator_runs`) |
 | `active_team_rules` | `_workspace` row only: active team `convention`/`rule` records at measurement time |
 | `untriggered_handoffs` `stalled_cards` `stalled_card_hours` `scheduler_errors` `paused_autopilots` `dangling_uuids` | M-929 Flow-Liveness daily counts (`_workspace` row carries the day total; agent rows carry 0 so `pooled` stays exact) |
+| `obscura` `a2ui_render` `a2ui_surface` | M-885 RSI telemetry from run messages: Obscura browser tool/input calls, DSH `a2ui_render` tool calls, ```` ```a2ui ```` fences in text/comment writes |
+| `ac_evidence_cards` `ac_evidence_complete` `ac_evidence_gaps` | M-885 AC-evidence completeness on cards in `cards_in_review` that day: checked cards (≥1 declared AC), cards passing the 1:1 matrix, total missing/duplicate/empty gaps |
 
 Known limits (accepted in review): `corrected_cards` is counted on the day of
 the correction, not the delivery day, so a single day's ratio mixes cohorts
@@ -158,11 +171,15 @@ sparse-before-window fix.
 - `mmx-scan history append|read|stall-check [--plane ...]` — RRSI ledger over
   `sim/history.jsonl` (15 locked fields); `stall-check` reports untried `K`
   components and sets `stall_flag` after 2 consecutive non-accepting rounds.
+  M-885: optional `--signals '<json>'` writes an additive `signals` object
+  (Obscura/A2UI/AC-evidence counts) without touching the 15 locked fields.
 - `mmx-scan experience add|list|forget|retain|rebuild-index --repo DIR` —
   `experiences/<domain>/INDEX.md` + `entries/<id>/EXPERIENCE.md`
   (`type: win|failure`, `cue`, `lesson`, `evidence`, `source_ref`,
   `outcome_metrics`) plus full `harness/` snapshot; `add` requires non-empty
   `cue`/`lesson`/`evidence`; `retain --keep id,...` prunes the rest.
+  M-885: optional `--signals TEXT` appends an additive `## Signals` section
+  (parsed into `signals` on list).
 - `mmx-scan retro-bundle --issue ID|--epic ID|--pr owner/repo#n|--days N`
   — one bounded read (issue/epic/PR/date window, wins and failures) for
   `mmx-retro`.
