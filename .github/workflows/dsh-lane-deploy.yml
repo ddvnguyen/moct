@@ -187,6 +187,19 @@ jobs:
           path: plugins
           persist-credentials: false
 
+      - name: Enforce minimum DSH version required by lane profiles
+        working-directory: deepseek-harness
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          REQUIRED="0.3.0-rc.3"
+          echo "product version=$VERSION required>=$REQUIRED"
+          LOWEST="$(printf '%s\n%s\n' "$REQUIRED" "$VERSION" | sort -V | head -n 1)"
+          if [ "$LOWEST" != "$REQUIRED" ]; then
+            echo "refused: product DSH version $VERSION is older than the lane profiles require ($REQUIRED)" >&2
+            exit 1
+          fi
+
       - name: Build the product
         working-directory: deepseek-harness
         run: |
