@@ -6,11 +6,15 @@ One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable H
 - **Multica reads**: the read-only tools of Multica's `/mcp` gateway, passed through with the owner PAT (search, list/get issues, docs, agents, members)
 - **Multica writes** (`create_issue`, `update_issue`, `add_comment`, `create_doc`, `edit_doc`): served here over the REST API with a `mag_` agent token (M-983), so they are recorded as the Claude Arc agent, not the Owner. The gateway's own write tools are never exposed, and a write never falls back to the owner PAT: with a missing, invalid, expired or revoked agent token it fails with a clear error
 - **Threads** (`thread_list`, `thread_read`, `thread_post`, M-1125): the MMX Workspace thread and Project threads (M-1062). A thread is a hidden backing issue found through `GET /api/workspaces/{id}/mmx/threads/resolve` (404 while Multica's `mmx_threads` flag is off); reads and posts use the same `mag_` agent token, so a post shows as Claude Arc, never the owner. A post cannot start an agent run: Multica only lets an owner/admin member trigger agents in a thread.
-- **MOCT**: every tool of `multica moct-mcp`, passed through (`memory_*`, `owner_presence`)
+- **Run control** (M-1145): `cancel_run`, `cancel_agent_tasks` (dry-run preview unless `confirm:true`; filters agent/issue/kind/status), `get_run`, `run_logs`, `rerun_run`, `reassign_run`. Reads (`get_run`, `run_logs`, the preview) use the owner PAT; actions use the workspace's `mag_` agent token and fail closed. Every result carries the workspace, actor (`multica:agent:<id>`) and before/after state. `get_run` needs the multica-x `GET /api/tasks/{taskId}` endpoint (M-1145); an older server gets a clear "not available on this Multica server" error.
+- **Icon** (M-1145): `assets/icon.svg` / `assets/icon.png` (256×256) are served unauthenticated at `/icon.svg`, `/icon.png` (also under `/mmx/`), and advertised in `serverInfo.icons` as a `data:` URI plus `MMX_ICON_URL`.
+- **MOCT**: every tool of `multica moct-mcp`, passed through (`memory_*`, `owner_presence`). MOCT tools also take `workspace`: the call routes to a lazy per-workspace `multica moct-mcp` process started with `MOCT_WORKSPACE_ID=multica:ws:<id>` and that workspace's expert from `MOCT_EXPERT_IDS` (fallback `MOCT_EXPERT_ID`); the home workspace keeps the shared home process and its original env.
 
 Commenting on, assigning or moving an agent's issue can start an agent run. Status tools only read.
 
-**All workspaces (M-1130).** The server covers every workspace of the owner. `workspaces` lists them (id, slug, name, `write_identity`) and with `include_status` adds a status summary for each. Every status, write and thread tool, and the Multica read tools, take an optional `workspace` (slug, id or name); without it the home workspace (`MULTICA_WORKSPACE_ID`) is used. Each workspace writes with its own `mag_` token; a workspace without one has `write_identity: none` and its writes fail, they never use the owner PAT. MOCT memory tools stay on the home workspace.
+**All workspaces (M-1130).** The server covers every workspace of the owner. `workspaces` lists them (id, slug, name, `write_identity`) and with `include_status` adds a status summary for each. Every status, write, thread, run-control and MOCT tool, and the Multica read tools, take an optional `workspace` (slug, id or name); without it the home workspace (`MULTICA_WORKSPACE_ID`) is used. Each workspace writes with its own `mag_` token; a workspace without one has `write_identity: none` and its writes fail with the steps to enable them (mint a `mag_` token, add it to `MULTICA_AGENT_TOKENS`), never using the owner PAT.
+
+If `MULTICA_MCP_URL` contains `/w/<slug>/mcp` the server logs a startup warning: that gateway lock rejects every other workspace, so it must be the unbound `…/mcp` (M-1145).
 
 Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a running Multica task.
 
@@ -23,7 +27,9 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 | `MULTICA_AGENT_TOKEN` | A `mag_` token minted for the Claude Arc agent (`POST /api/agents/{id}/tokens`, human-only, 1-90 days, revocable). The token of the home workspace. Without it reads work and writes fail. Optional `MULTICA_AGENT_ID` documents whose token it is |
 | `MULTICA_MCP_URL` | Gateway URL, default `$MULTICA_URL/mcp`. Use `/w/<slug>/mcp` to lock it to one workspace |
 | `MOCT_BASE_URL` | Turns on the MOCT tools. Needs the `multica` CLI (`MULTICA_BIN`) |
-| `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>`. Set it to the Claude Arc agent so memory notes match the Multica identity |
+| `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>`. Set it to the Claude Arc agent so memory notes match the Multica identity. Also the fallback expert for workspaces missing from `MOCT_EXPERT_IDS` |
+| `MOCT_EXPERT_IDS` | Optional. JSON object, workspace slug or id -> expert for MOCT calls in that workspace (`multica:agent:<uuid>`, or a bare UUID which is prefixed). A workspace without an entry uses `MOCT_EXPERT_ID` |
+| `MMX_ICON_URL` | Public icon URL advertised in `serverInfo.icons` (default `https://multica.ddvnguyen.com/mmx/icon.png`; set empty to omit). The inline `data:` URI entry is always first unless `MMX_ICON_DATA_URI=0` |
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Cloudflare Access issuer URL and application AUD tag(s). `<ACCESS_AUD>` may be comma-separated when more than one Access app fronts the process. Required unless `HOST` is loopback |
 | `MMX_CLIENT_TOKENS` | Optional. JSON object, client name -> bearer token (32+ characters), e.g. `{"dsh":"..."}`. For tailnet clients that cannot do Access sign-in: dsh connects to `http://100.108.233.103:8794/mcp` with Authentication **Bearer token**. Such a client gets every tool, recorded as Claude Arc. Off when unset |
 | `HOST`, `PORT` | Default `127.0.0.1:8794` |
@@ -40,4 +46,4 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 - **Rotate the agent token:** an Owner mints a new `mag_` token for Claude Arc, replaces `MULTICA_AGENT_TOKEN` in the env file, `systemctl restart mmx-mcp`, then revokes the old token (`DELETE /api/agents/{id}/tokens/{tokenId}`). Tokens expire within 90 days.
 - **Turn off:** `systemctl disable --now mmx-mcp` in the container, and revoke the Multica token `mmx-mcp-claude-duet`.
 
-Tests: `npm test` (fake Multica server; checks the agent token is sent, the owner PAT never is, and there is no fallback).
+Tests: `npm test` (fake Multica server; checks the agent token is sent, the owner PAT never is, there is no fallback, run-control actions/audit, MOCT per-workspace routing, and the icon route + `serverInfo.icons`).

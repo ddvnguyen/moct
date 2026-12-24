@@ -28,7 +28,8 @@ export class WriteError extends Error {}
 export function writeIdentityProblem(ws = currentWorkspace()) {
   const label = ws.slug || ws.id || "this workspace";
   const token = agentTokenFor(ws);
-  if (!token) return `writes are disabled in workspace ${label}: no mag_ agent token is configured for it (MULTICA_AGENT_TOKENS). The owner token is not used as a fallback.`;
+  if (!token)
+    return `writes are disabled in workspace ${label}: no mag_ agent token is configured for it (MULTICA_AGENT_TOKENS). The owner token is not used as a fallback. To enable writes, a workspace owner mints a mag_ token for the agent (POST /api/agents/{id}/tokens, human-only), adds it to MULTICA_AGENT_TOKENS for this workspace, and restarts mmx-mcp.`;
   if (!token.startsWith("mag_")) return `writes are disabled in workspace ${label}: its configured token is not a mag_ agent token`;
   if (token === cfg.token) return `writes are disabled in workspace ${label}: the agent token must not be the owner token`;
   return "";

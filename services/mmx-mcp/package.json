@@ -4,7 +4,7 @@
   "description": "",
   "main": "server.mjs",
   "scripts": {
-    "test": "node --test writes.check.mjs threads.check.mjs workspaces.check.mjs auth.check.mjs context-tools.check.mjs",
+    "test": "node --test writes.check.mjs threads.check.mjs workspaces.check.mjs auth.check.mjs context-tools.check.mjs control.check.mjs icon.check.mjs moct-workspaces.check.mjs",
     "start": "node server.mjs"
   },
   "keywords": [],

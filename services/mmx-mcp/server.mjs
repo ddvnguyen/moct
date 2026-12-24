@@ -25,8 +25,11 @@ import * as writes from "./writes.mjs";
 import * as threads from "./threads.mjs";
 import * as wsTools from "./workspace-tools.mjs";
 import * as contextTools from "./context-tools.mjs";
-import { withWorkspace, resolveWorkspace, WorkspaceError } from "./workspaces.mjs";
+import * as control from "./control.mjs";
+import { iconFile, iconEntries } from "./icons.mjs";
+import { withWorkspace, resolveWorkspace, WorkspaceError, gatewayUrlProblem } from "./workspaces.mjs";
 
+const VERSION = "0.3.0";
 const { cfg } = status;
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8794);
@@ -45,6 +48,12 @@ const jwks = ACCESS_ON ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/ac
 const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
 const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
+const HOME_WS = process.env.MULTICA_WORKSPACE_ID || "";
+
+// A gateway URL of the form /w/<slug>/mcp pins every gateway read to one
+// workspace; multi-workspace needs the unbound /mcp gateway.
+const mcpUrlWarning = gatewayUrlProblem(MULTICA_MCP_URL);
+if (mcpUrlWarning) console.error(`warning: ${mcpUrlWarning}`);
 
 if (!cfg.url || !cfg.token || !cfg.workspace) {
   console.error("MULTICA_URL, MULTICA_TOKEN and MULTICA_WORKSPACE_ID must be set");
@@ -134,7 +143,7 @@ class Upstream {
     if (this.client) return this.client;
     if (!this.connecting) {
       this.connecting = (async () => {
-        const c = new Client({ name: "mmx-mcp", version: "0.2.0" });
+        const c = new Client({ name: "mmx-mcp", version: VERSION });
         c.onclose = () => { if (this.client === c) this.client = null; };
         await c.connect(this.makeTransport());
         this.client = c;
@@ -187,28 +196,63 @@ const upstreams = [
     () => new StreamableHTTPClientTransport(new URL(MULTICA_MCP_URL), { requestInit: { headers: { Authorization: `Bearer ${cfg.token}` } } }),
   ),
 ];
+// MOCT tools are served from one `multica moct-mcp` stdio process per workspace
+// (M-1145): the upstream reads its identity from env, so a call for another
+// workspace goes to that workspace's own process with MOCT_WORKSPACE_ID=multica:ws:<id>
+// and its expert (MOCT_EXPERT_IDS map, falling back to MOCT_EXPERT_ID). The home
+// process keeps the original env exactly.
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const expertRef = (v) => (UUID_RE.test(v) ? `multica:agent:${v}` : v);
+const MOCT_EXPERTS = (() => {
+  const raw = (process.env.MOCT_EXPERT_IDS || "").trim();
+  const map = new Map();
+  if (!raw) return map;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj)) if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), expertRef(v.trim()));
+      return map;
+    }
+  } catch { /* fall through to the warning */ }
+  console.error("warning: MOCT_EXPERT_IDS must be a JSON object (workspace slug|id -> multica:agent:<uuid>); ignored");
+  return map;
+})();
+
+function moctTransport(workspaceId, expertId) {
+  const home = !workspaceId;
+  const env = {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env.HOME || process.cwd(),
+    MOCT_BASE_URL: process.env.MOCT_BASE_URL,
+    MOCT_WORKSPACE_ID: workspaceId ? `multica:ws:${workspaceId}` : process.env.MOCT_WORKSPACE_ID || `multica:ws:${cfg.workspace}`,
+    MOCT_EXPERT_ID: expertId || process.env.MOCT_EXPERT_ID,
+    ...(home && process.env.MOCT_READ_EXPERT_ID ? { MOCT_READ_EXPERT_ID: process.env.MOCT_READ_EXPERT_ID } : {}),
+    ...(home && process.env.MOCT_TASK_REF ? { MOCT_TASK_REF: process.env.MOCT_TASK_REF } : {}),
+    ...(home && process.env.MOCT_CHANNEL_REF ? { MOCT_CHANNEL_REF: process.env.MOCT_CHANNEL_REF } : {}),
+  };
+  return new StdioClientTransport({ command: MULTICA_BIN, args: ["moct-mcp"], env, stderr: "inherit" });
+}
+
+let moctHome = null;
+const moctByWs = new Map();
 if (MOCT_ENABLED) {
-  upstreams.push(
-    new Upstream(
-      "moct",
-      () =>
-        new StdioClientTransport({
-          command: MULTICA_BIN,
-          args: ["moct-mcp"],
-          env: {
-            PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-            HOME: process.env.HOME || process.cwd(),
-            MOCT_BASE_URL: process.env.MOCT_BASE_URL,
-            MOCT_WORKSPACE_ID: process.env.MOCT_WORKSPACE_ID || `multica:ws:${cfg.workspace}`,
-            MOCT_EXPERT_ID: process.env.MOCT_EXPERT_ID,
-            ...(process.env.MOCT_READ_EXPERT_ID ? { MOCT_READ_EXPERT_ID: process.env.MOCT_READ_EXPERT_ID } : {}),
-            ...(process.env.MOCT_TASK_REF ? { MOCT_TASK_REF: process.env.MOCT_TASK_REF } : {}),
-            ...(process.env.MOCT_CHANNEL_REF ? { MOCT_CHANNEL_REF: process.env.MOCT_CHANNEL_REF } : {}),
-          },
-          stderr: "inherit",
-        }),
-    ),
-  );
+  moctHome = new Upstream("moct", () => moctTransport());
+  upstreams.push(moctHome);
+}
+
+// The MOCT upstream for a workspace: home keeps the shared home process; any
+// other workspace gets its own lazy process, isolated so one failure stays there.
+function moctFor(ws) {
+  if (!moctHome) return null;
+  const id = ws?.id || HOME_WS;
+  if (id === HOME_WS) return moctHome;
+  let u = moctByWs.get(id);
+  if (!u) {
+    const expert = MOCT_EXPERTS.get(String(id).toLowerCase()) || MOCT_EXPERTS.get(String(ws.slug || "").toLowerCase()) || process.env.MOCT_EXPERT_ID;
+    u = new Upstream(`moct:${ws.slug || id}`, () => moctTransport(id, expert));
+    moctByWs.set(id, u);
+  }
+  return u;
 }
 
 // tool name -> handler; status tools win name clashes, then upstream order.
@@ -227,12 +271,34 @@ async function toolTable() {
   for (const t0 of writes.WRITE_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of contextTools.CONTEXT_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of control.CONTROL_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
       // Fail closed: the owner-token Multica gateway only serves reads. A write it
       // adds later stays hidden until it gets an agent-token implementation.
       if (u.name === "multica" && def.annotations?.readOnlyHint !== true) continue;
+      if (u.name === "moct") {
+        // MOCT tools take the same `workspace` argument; the upstream for that
+        // workspace reads identity from its own process env, so never forward
+        // `workspace` to it.
+        const t = withWsArg({ def });
+        table.set(def.name, {
+          def: t.def,
+          call: async (a) => {
+            const { workspace, ...rest } = a || {};
+            try {
+              const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
+              const target = moctFor(ws);
+              if (!target) return { content: [{ type: "text", text: "MOCT tools are not configured on this server (MOCT_BASE_URL is unset)" }], isError: true };
+              return target.callTool(def.name, rest, def.annotations?.readOnlyHint === true);
+            } catch (err) {
+              return { content: [{ type: "text", text: err.message }], isError: true };
+            }
+          },
+        });
+        continue;
+      }
       const wsAware = u.name === "multica" && def.inputSchema?.properties?.workspace;
       table.set(def.name, {
         def,
@@ -259,20 +325,24 @@ async function runLocal(t, args) {
     const data = t.def.name === "workspaces" ? await t.run(rest) : await withWorkspace(workspace, () => t.run(rest));
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
   } catch (err) {
-    const msg = err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError ? err.message : `internal error: ${err.message}`;
+    const msg =
+      err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError || err instanceof control.ControlError
+        ? err.message
+        : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
   }
 }
 
 function buildServer() {
   const server = new Server(
-    { name: "mmx", version: "0.2.0" },
+    { name: "mmx", version: VERSION, icons: iconEntries() },
     {
       capabilities: { tools: {} },
       instructions:
-        "MMX (Multica) for Claude Duet, across all of the owner's workspaces: call `workspaces` to list them (with include_status for a summary of each), then pass `workspace` (slug) to any status, Multica, write or thread tool; without it the home workspace is used. Writes in a workspace with no agent identity (write_identity: none) fail; they never fall back to the owner. MOCT memory tools stay on the home workspace. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
+        "MMX (Multica) for Claude Duet, across all of the owner's workspaces: call `workspaces` to list them (with include_status for a summary of each), then pass `workspace` (slug) to any status, Multica, write, thread, run-control or MOCT tool; without it the home workspace is used. Writes in a workspace with no agent identity (write_identity: none) fail; they never fall back to the owner. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
         "Multica tools (list_issues, get_issue, search, create_issue, update_issue, add_comment, docs, ...) and MOCT memory tools (memory_*) are passed through. " +
-        "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
+        "Run control: cancel_run, cancel_agent_tasks (dry-run preview unless confirm:true), get_run, run_logs, rerun_run, reassign_run inspect and control agent runs by task id. " +
+        "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) and run-control actions are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...(await toolTable()).values()].map((t) => t.def) }));
@@ -307,6 +377,24 @@ const httpServer = http.createServer(async (req, res) => {
   const pathname = rawPath === "/mmx" || rawPath.startsWith("/mmx/") ? rawPath.slice(4) || "/" : rawPath;
   if (pathname === "/healthz") {
     res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+    return;
+  }
+  // The MMX icon is public (no Access sign-in): MCP clients fetch it by URL, and
+  // clients that cannot reach the Access-gated host use the data: URI instead.
+  const icon = iconFile(pathname);
+  if (icon) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.setHeader("allow", "GET, HEAD");
+      res.writeHead(405).end();
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": icon.type,
+      "content-length": icon.body.length,
+      "cache-control": "public, max-age=3600",
+      "access-control-allow-origin": "*",
+    });
+    res.end(req.method === "HEAD" ? undefined : icon.body);
     return;
   }
   if (pathname !== "/mcp") {
@@ -351,12 +439,15 @@ const httpServer = http.createServer(async (req, res) => {
 
 const shutdown = () => {
   for (const u of upstreams) u.reset();
+  for (const u of moctByWs.values()) u.reset();
   httpServer.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
-httpServer.listen(PORT, HOST, () =>
-  console.log(`mmx-mcp on http://${HOST}:${PORT}/mcp and /mmx/mcp (upstreams: ${upstreams.map((u) => u.name).join(", ")})`),
-);
+httpServer.listen(PORT, HOST, () => {
+  const addr = httpServer.address();
+  const port = addr && typeof addr === "object" ? addr.port : PORT;
+  console.log(`mmx-mcp ${VERSION} on http://${HOST}:${port}/mcp, /mmx/mcp, /icon.png (upstreams: ${upstreams.map((u) => u.name).join(", ")})`);
+});

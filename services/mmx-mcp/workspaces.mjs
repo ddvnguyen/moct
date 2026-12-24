@@ -14,6 +14,18 @@ const als = new AsyncLocalStorage();
 export const defaultWorkspaceId = () => process.env.MULTICA_WORKSPACE_ID || "";
 export class WorkspaceError extends Error {}
 
+/**
+ * Warning for a Multica gateway URL that pins the gateway to one workspace
+ * (/w/<slug>/mcp, M-1145): the status and write tools still work per workspace,
+ * but the passed-through gateway reads reject every other workspace. Returns
+ * "" for an unbound gateway URL.
+ */
+export function gatewayUrlProblem(url) {
+  const raw = String(url || "");
+  if (!/\/w\/[^/]+\/mcp\/?$/.test(raw)) return "";
+  return `MULTICA_MCP_URL (${raw}) is locked to one workspace; multi-workspace gateway reads need the unbound gateway (${raw.replace(/\/w\/[^/]+\/mcp\/?$/, "/mcp")})`;
+}
+
 /** Id of the workspace the current call targets (the default when none was chosen). */
 export const currentWorkspaceId = () => als.getStore()?.id || defaultWorkspaceId();
 export const currentWorkspace = () => als.getStore() || { id: defaultWorkspaceId(), slug: "", name: "" };
