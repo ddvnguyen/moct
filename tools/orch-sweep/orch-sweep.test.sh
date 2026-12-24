@@ -340,7 +340,7 @@ import importlib.machinery, importlib.util
 loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
 spec = importlib.util.spec_from_loader("s", loader)
 s = importlib.util.module_from_spec(spec); loader.exec_module(s)
-assert s.INCOMPLETE_LEADER_ID == "71e495e4-e51b-4700-a689-7a28ffd00edb"
+assert s.INCOMPLETE_LEADER_ID == "3e67fb09-e6c5-49c3-9e63-14c3b2f14a32"
 agent = "agent-1"
 issue = {"id": "issue-1", "identifier": "M-1", "status": "in_progress",
          "assignee_id": agent, "last_activity_at": "2026-11-17T00:02:00Z"}

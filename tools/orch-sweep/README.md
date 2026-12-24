@@ -63,7 +63,7 @@ live board (issues, runs, wakeups, PRs, quota ledger, committee seats, queues).
   fallbacks filtered by `is_live_agent()`; the runtime pools
   (`live_lead_pool()`, `live_engineer_pool()`, `live_reviewer_pool()`) contain
   only live IDs. `pick_escalation_agent` returns the live Lead Role
-  `71e495e4-e51b-4700-a689-7a28ffd00edb` or `None` (`no-live-leader`);
+  `3e67fb09-e6c5-49c3-9e63-14c3b2f14a32` or `None` (`no-live-leader`);
   `arm_wake` redirects archived targets to the live Lead and never auto-wakes
   the Architect Role (Owner decisions 01a24ee3/01a24ee6). `orch-sweep.json`
   targets the live Lead Role.
@@ -413,7 +413,7 @@ Orchestrator applies `requeue_same_agent` by posting the action's reminder
 once, then calling `multica issue rerun-task <run-id>` on occurrence 1. The
 CLI's `rerun-task --help` has no reminder/instruction flag, so the comment is
 a separate action. Occurrence 2 posts one reminder and calls
-`multica issue assign <issue-id> --to-id 71e495e4-e51b-4700-a689-7a28ffd00edb`
+`multica issue assign <issue-id> --to-id 3e67fb09-e6c5-49c3-9e63-14c3b2f14a32`
 (Lead Role). It takes no further action at occurrence 3. If Lead is already the
 agent, the action is `leader_noop`; do not assign it to itself. Use
 `--apply-incomplete-turns` only on a tick that consumes the emitted actions.
