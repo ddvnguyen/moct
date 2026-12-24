@@ -73,6 +73,9 @@ SHELL_TOOLS = {"bash", "shell", "exec_command", "run_shell_command", "powershell
 CURSOR_RE = re.compile(r'--before "([^"]+)"')
 # Native Owner question card (`ask` on the multica MCP server).
 ASK_RE = re.compile(r"(?:^|__)ask$")
+# M-885: RSI telemetry — A2UI fences in text/comment bodies, DSH a2ui_render
+# tool calls, Obscura browser usage and the AC-evidence validator (below).
+A2UI_FENCE_RE = re.compile(r"```a2ui\b")
 
 # --- M-929: Flow-Liveness telemetry (RSI survivorship-bias fix) -----------------
 # Active working states: a handoff into one of these must start a run, and a
@@ -163,7 +166,8 @@ def scan_messages(run_id):
     if isinstance(msgs, dict):
         msgs = msgs.get("messages", [])
     r = {"mmx": 0, "memory_search": 0, "memory_get": 0, "memory_note": 0,
-         "harness_edit": 0, "ask": 0, "notes": [], "ok": msgs is not None}
+         "harness_edit": 0, "ask": 0, "obscura": 0, "a2ui_render": 0,
+         "a2ui_surface": 0, "notes": [], "ok": msgs is not None}
     for m in msgs or []:
         t = m.get("type")
         tool = str(m.get("tool") or "")
@@ -181,14 +185,26 @@ def scan_messages(run_id):
             if ASK_RE.search(tl):
                 r["ask"] += 1
             shell = tl in SHELL_TOOLS
+            # M-885: Obscura browser usage (provider/tool name, or an obscura
+            # browser call) and DSH a2ui_render tool calls / ```a2ui fences.
+            if "obscura" in tl or ("obscura" in inp.lower() and "browser" in tl):
+                r["obscura"] += 1
+            if "a2ui_render" in tl:
+                r["a2ui_render"] += 1
+            if not shell and A2UI_FENCE_RE.search(_untext(m.get("input"))):
+                r["a2ui_surface"] += len(A2UI_FENCE_RE.findall(_untext(m.get("input"))))
             if (tl == "skill" and re.search(r"(?<![\w-])mmx(?![\w-])", inp)) or \
                     (shell and MMX_SHELL_RE.search(inp)) or \
                     (not shell and tl != "skill" and "mmx/SKILL.md" in inp):
                 r["mmx"] += 1
             if not shell and HE_RE.search(_untext(m.get("input"))):
                 r["harness_edit"] += 1
-        elif t == "text" and HE_RE.search(_text(m.get("content") or "")):
-            r["harness_edit"] += 1
+        elif t == "text":
+            content = _text(m.get("content") or "")
+            if A2UI_FENCE_RE.search(content):
+                r["a2ui_surface"] += len(A2UI_FENCE_RE.findall(content))
+            if HE_RE.search(content):
+                r["harness_edit"] += 1
     return r
 
 
@@ -990,6 +1006,11 @@ COUNT_KEYS = (
     # the _workspace row carries the day total so `pooled` stays exact).
     "untriggered_handoffs", "stalled_cards", "stalled_card_hours",
     "scheduler_errors", "paused_autopilots", "dangling_uuids",
+    # M-885: RSI telemetry — Obscura/A2UI usage (run-level) and AC-evidence
+    # completeness on cards delivered that day (card-level, attributed to the
+    # builder alongside cards_in_review).
+    "obscura", "a2ui_render", "a2ui_surface",
+    "ac_evidence_cards", "ac_evidence_complete", "ac_evidence_gaps",
 )
 # Secret-shaped strings are redacted before anything is written to disk.
 SECRET_RE = re.compile(
@@ -1064,6 +1085,178 @@ def card_events(tl, since, until, assignee):
                 yield "request_changes", at, b, None
 
 
+# --- M-885: AC-evidence validator & RSI telemetry -----------------------------
+# An AC-bearing card (description has `- [ ] **ACn ...**` lines) must map every
+# AC 1:1 to non-empty evidence before `agent_review_deploy` -> `in_review`.
+# Evidence is either a markdown table row whose cell names the AC id, or an
+# A2UI `AcEvidenceReport` item in a closed ```a2ui fence
+# (`{ component: "AcEvidenceReport", items: [{id, status, command?, output?,
+# artifact?}] }`). Cards with zero AC lines are skipped (exit 0).
+AC_LINE_RE = re.compile(r"^\s*[-*]\s*\[[ xX]\]\s*\*\*\s*(AC\d+)\b", re.M)
+AC_ID_RE = re.compile(r"\bAC[-\s_]?\d+\b", re.I)
+A2UI_FENCE_BLOCK_RE = re.compile(r"^[ \t]*```a2ui[^\n]*\n(.*?)^[ \t]*```[ \t]*$",
+                                 re.M | re.S)
+TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+EMPTY_EVIDENCE = {"", "-", "--", "—", "–", "n/a", "na", "none", "tbd", "todo", "pending"}
+
+
+def _norm_ac(raw):
+    return re.sub(r"[^A-Z0-9]", "", str(raw or "").upper())
+
+
+def extract_ac_ids(description):
+    """Ordered, de-duplicated AC ids declared in the description."""
+    out, seen = [], set()
+    for m in AC_LINE_RE.finditer(description or ""):
+        if m.group(1) not in seen:
+            seen.add(m.group(1))
+            out.append(m.group(1))
+    return out
+
+
+def _plain(text):
+    return re.sub(r"[`*_~]", "", text or "").strip()
+
+
+def _has_evidence(text):
+    return _plain(text).lower() not in EMPTY_EVIDENCE
+
+
+def _walk_json(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for value in obj.values():
+            yield from _walk_json(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _walk_json(value)
+
+
+def _table_evidence(text):
+    """(ac_id, evidence_text, kind) rows from markdown tables naming an AC id."""
+    out = []
+    for line in (text or "").splitlines():
+        if "|" not in line or TABLE_RULE_RE.match(line):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        for idx, cell in enumerate(cells):
+            m = AC_ID_RE.search(_plain(cell))
+            if not m:
+                continue
+            rest = " ".join(c for j, c in enumerate(cells) if j != idx).strip()
+            out.append((m.group(0), rest, "table"))
+            break
+    return out
+
+
+def _a2ui_evidence(text):
+    """(ac_id, evidence_text, kind) items from a2ui AcEvidenceReport components."""
+    out = []
+    for body in A2UI_FENCE_BLOCK_RE.findall(text or ""):
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for node in _walk_json(parsed):
+            if not isinstance(node, dict) or node.get("component") != "AcEvidenceReport":
+                continue
+            items = node.get("items")
+            if items is None and isinstance(node.get("props"), dict):
+                items = node["props"].get("items")
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                parts = [item.get(k) for k in ("command", "output", "artifact")
+                         if isinstance(item.get(k), str) and _has_evidence(item.get(k))]
+                out.append((item["id"].strip(), " ".join(parts), "a2ui"))
+    return out
+
+
+def ac_evidence_eval(issue, comments):
+    """Validate 1:1 AC evidence for one issue (pure, no I/O).
+
+    ok when every declared AC appears exactly once with non-empty evidence.
+    `missing` = no evidence row; `duplicate` = named by more than one row;
+    `empty` = named only with blank/placeholder evidence. `unknown` lists
+    evidence rows naming an id the description does not declare (reported,
+    not a failure on its own). `skipped` = card declares no AC lines.
+    """
+    description = issue.get("description") or ""
+    acs = extract_ac_ids(description)
+    result = {"issue": issue.get("identifier") or issue.get("id"), "available": True,
+              "skipped": not acs, "ok": True, "acs": acs, "evidence": [],
+              "missing": [], "duplicate": [], "empty": [], "unknown": []}
+    if not acs:
+        return result
+    bodies = [description] + [c.get("content") or "" for c in (comments or [])
+                              if isinstance(c, dict)]
+    declared = {_norm_ac(a): a for a in acs}
+    seen, filled = Counter(), set()
+    for text in bodies:
+        for raw_id, rest, kind in _table_evidence(text) + _a2ui_evidence(text):
+            key = _norm_ac(raw_id)
+            if key not in declared:
+                result["unknown"].append(raw_id)
+                continue
+            aid = declared[key]
+            seen[aid] += 1
+            result["evidence"].append({"id": aid, "kind": kind, "evidence": rest})
+            if _has_evidence(rest):
+                filled.add(aid)
+    result["missing"] = [a for a in acs if seen[a] == 0]
+    result["duplicate"] = [a for a in acs if seen[a] > 1]
+    result["empty"] = [a for a in acs if seen[a] > 0 and a not in filled]
+    result["ok"] = not (result["missing"] or result["duplicate"] or result["empty"])
+    return result
+
+
+def _comments_full(issue_id):
+    comments, _ = cli(["issue", "comment", "list", issue_id, "--output", "json"],
+                      allow_fail=True)
+    if isinstance(comments, dict):
+        comments = comments.get("comments") or []
+    return comments or []
+
+
+def ac_evidence(issue_id):
+    """Fetch one issue (+ comments) and validate its AC-evidence matrix."""
+    issue, err = cli(["issue", "get", issue_id, "--output", "json"], allow_fail=True)
+    if not issue:
+        return {"issue": issue_id, "available": False, "skipped": False, "ok": False,
+                "error": (err or "").strip()[:400], "acs": [], "evidence": [],
+                "missing": [], "duplicate": [], "empty": [], "unknown": []}
+    return ac_evidence_eval(issue, _comments_full(issue_id))
+
+
+def ac_evidence_for_cards(issue_ids):
+    """AC-evidence results for delivered cards (network; skips zero-AC cards)."""
+    out = []
+    for iid in sorted(issue_ids):
+        issue, _ = cli(["issue", "get", iid, "--output", "json"], allow_fail=True)
+        if not issue or not extract_ac_ids(issue.get("description") or ""):
+            continue
+        out.append(ac_evidence_eval(issue, _comments_full(iid)))
+    return out
+
+
+def ac_evidence_cli(a):
+    res = ac_evidence(a.issue)
+    if a.json:
+        print(json.dumps(res, indent=1, ensure_ascii=False, sort_keys=True))
+    elif not res["available"]:
+        print(f"mmx-scan ac-evidence: {res['issue']}: unavailable: {res.get('error')}")
+    elif res["skipped"]:
+        print(f"mmx-scan ac-evidence: {res['issue']}: no AC lines declared — skipped")
+    elif res["ok"]:
+        print(f"mmx-scan ac-evidence: {res['issue']}: OK ({len(res['acs'])} ACs with 1:1 evidence)")
+    else:
+        print(f"mmx-scan ac-evidence: {res['issue']}: FAIL missing={res['missing']} "
+              f"duplicate={res['duplicate']} empty={res['empty']}")
+    sys.exit(0 if res["ok"] else 1)
+
+
 def usage_tokens(issue_id):
     u, _ = cli(["issue", "usage", issue_id, "--output", "json"], allow_fail=True)
     u = u or {}
@@ -1113,7 +1306,8 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
             continue
         c["unreadable_runs"] += not r["ok"]
         c["mmx_runs"] += bool(r["mmx"]) and t["status"] == "completed"
-        for k in ("memory_search", "memory_get", "memory_note", "harness_edit"):
+        for k in ("memory_search", "memory_get", "memory_note", "harness_edit",
+                  "obscura", "a2ui_render", "a2ui_surface"):
             c[k] += r[k]
         c["asks"] += r["ask"]
     issues = issues_touched_since(since, datetime.now(timezone.utc))
@@ -1144,6 +1338,19 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
         with ThreadPoolExecutor(8) as ex:
             for u in ex.map(usage_tokens, list(cards)):
                 rows[b].update(u)
+        # M-885: AC-evidence completeness on cards delivered that day (skipped
+        # for cards that declare no AC lines; best-effort so a CLI hiccup never
+        # drops the snapshot).
+        try:
+            for res in ac_evidence_for_cards(cards):
+                if res.get("skipped") or not res.get("available", True):
+                    continue
+                rows[b]["ac_evidence_cards"] += 1
+                rows[b]["ac_evidence_complete"] += 1 if res["ok"] else 0
+                rows[b]["ac_evidence_gaps"] += (len(res["missing"]) + len(res["duplicate"])
+                                                + len(res["empty"]))
+        except Exception:
+            pass
     for b, cards in corrected.items():
         rows[b]["corrected_cards"] += len(cards)
     for b, n in prs_opened(day, {slug(v): k for k, v in names.items()}).items():
@@ -2309,9 +2516,15 @@ def _history_append_raw(path, obj):
 
 
 def history_append(path, row):
-    """Append one edit line with exactly the 15 locked fields (plus `type`)."""
+    """Append one edit line with exactly the 15 locked fields (plus `type`).
+
+    M-885: an optional additive `signals` object (Obscura/A2UI/AC-evidence
+    counts) is written when provided; the 15 locked fields are unchanged.
+    """
     out = {k: row.get(k) for k in HISTORY_FIELDS}
     out["type"] = "edit"
+    if row.get("signals") is not None:
+        out["signals"] = row["signals"]
     return _history_append_raw(path, out)
 
 
@@ -2351,6 +2564,14 @@ def history_append_cli(a):
     if a.component not in K_COMPONENTS[a.plane]:
         sys.exit(f"mmx-scan history: {a.component} is not a K component of plane {a.plane} "
                  f"({', '.join(K_COMPONENTS[a.plane])})")
+    signals = None
+    if getattr(a, "signals", None):
+        try:
+            signals = json.loads(a.signals)
+        except json.JSONDecodeError:
+            sys.exit("mmx-scan history: --signals must be a JSON object")
+        if not isinstance(signals, dict):
+            sys.exit("mmx-scan history: --signals must be a JSON object")
     path = history_path(a)
     row = history_append(path, {
         "id": a.id or f"H-{a.round or 0}-{len(history_rows(path)) + 1}",
@@ -2359,7 +2580,7 @@ def history_append_cli(a):
         "hypothesis": a.hypothesis, "diff_stat": a.diff_stat,
         "harness_commit": a.harness_commit, "critic_verdict": a.critic_verdict,
         "delta_S": a.delta_s, "delta_C": a.delta_c, "accepted": bool(a.accepted),
-        "outcome": a.outcome, "stall_flag": bool(a.stall_flag)})
+        "outcome": a.outcome, "stall_flag": bool(a.stall_flag), "signals": signals})
     print(json.dumps({"history": path, "row": row}, indent=1, ensure_ascii=False))
 
 
@@ -2428,9 +2649,10 @@ def _experience_parse(path):
                 meta[k.strip()] = v.strip()
         body = m.group(2)
     sections = {}
-    for name in ("Cue", "Lesson", "Evidence"):
+    for name in ("Cue", "Lesson", "Evidence", "Signals"):
         sm = re.search(rf"^##\s+{name}\s*\n(.*?)(?=^##\s|\Z)", body, re.S | re.M)
-        sections[name.lower()] = sm.group(1).strip() if sm else ""
+        if name != "Signals" or sm:  # Signals is additive (M-885), only when written
+            sections[name.lower()] = sm.group(1).strip() if sm else ""
     return {"meta": meta, "sections": sections}
 
 
@@ -2496,6 +2718,8 @@ def experience_add(a):
     text = (["---"] + [f"{k}: {v}" for k, v in meta.items()] + ["---", "", "# Experience", "",
             "## Cue", a.cue.strip(), "", "## Lesson", a.lesson.strip(), "",
             "## Evidence", a.evidence.strip(), ""])
+    if getattr(a, "signals", None):
+        text += ["## Signals", a.signals.strip(), ""]
     with open(os.path.join(dest, "EXPERIENCE.md"), "w") as f:
         f.write("\n".join(text))
     snapshot = None
@@ -2577,11 +2801,15 @@ def _bundle_issue(iid, a):
         msgs, _ = cli(["issue", "run-messages", rid, "--output", "json"], allow_fail=True)
         if msgs:
             messages[rid] = _bounded(msgs, a.max_messages)
+    ac = None
+    if extract_ac_ids(issue.get("description") or ""):
+        ac = ac_evidence_eval(issue, _comments_full(iid))
     return {"issue": iid, "available": True,
             "meta": {k: issue.get(k) for k in ("id", "identifier", "title", "status",
                                                "assignee_id", "assignee_type",
                                                "parent_issue_id", "created_at", "updated_at",
                                                "description")},
+            "ac_evidence": ac,
             "comments": _bounded(comments or [], a.max_comments),
             "timeline": _bounded(timeline or [], a.max_timeline),
             "runs": _bounded(runs, a.max_runs), "run_messages": messages, "usage": usage}
@@ -2913,6 +3141,7 @@ def main():
     hi.add_argument("--accepted", action="store_true")
     hi.add_argument("--outcome")
     hi.add_argument("--stall-flag", action="store_true")
+    hi.add_argument("--signals", help="additive JSON object of Obscura/A2UI/AC-evidence telemetry")
     hi.add_argument("--id")
     hi.add_argument("--ts")
     hi.add_argument("--limit", type=int, default=50, help="read: last N rows (0 = all)")
@@ -2929,8 +3158,12 @@ def main():
     ex.add_argument("--lesson")
     ex.add_argument("--evidence")
     ex.add_argument("--outcome-metrics")
+    ex.add_argument("--signals", help="additive Obscura/A2UI/AC-evidence telemetry text (M-885)")
     ex.add_argument("--harness-dir", help="adopted harness tree to snapshot into entries/<id>/harness/")
     ex.add_argument("--keep", help="retain: comma list of entry ids to keep")
+    ae = sub.add_parser("ac-evidence", help="validate a 1:1 AC evidence matrix on an issue (`--json` for CI)")
+    ae.add_argument("--issue", required=True, help="issue id or identifier (e.g. M-885)")
+    ae.add_argument("--json", action="store_true")
     rb = sub.add_parser("retro-bundle", help="one bounded read for mmx-retro: issue, epic, PR or date window")
     rb.add_argument("--issue", help="issue id")
     rb.add_argument("--epic", help="epic (parent) issue id")
@@ -2986,6 +3219,8 @@ def main():
         (rounds_arm if a.op == "arm" else rounds_next_cli)(a)
     elif a.mode == "dsh-telemetry":
         dsh_telemetry_cli(a)
+    elif a.mode == "ac-evidence":
+        ac_evidence_cli(a)
     else:
         {"baseline": baseline, "signals": signals, "snapshot": snapshot, "export": export,
          "nightly": nightly, "compare": compare, "chart": chart}[a.mode](a)
