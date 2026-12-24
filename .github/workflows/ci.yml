@@ -53,3 +53,11 @@ jobs:
 
       - name: Test
         run: pnpm run test
+
+      # services/gh-mcp-proxy has its own npm lockfile and node --test suite
+      # (real HTTP tests against server.mjs); root vitest does not run it.
+      - name: Test gh-mcp-proxy
+        working-directory: services/gh-mcp-proxy
+        run: |
+          npm ci
+          npm test
