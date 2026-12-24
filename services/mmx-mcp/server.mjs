@@ -26,6 +26,7 @@ import * as threads from "./threads.mjs";
 import * as wsTools from "./workspace-tools.mjs";
 import * as contextTools from "./context-tools.mjs";
 import * as control from "./control.mjs";
+import * as admin from "./admin.mjs";
 import { iconFile, iconEntries } from "./icons.mjs";
 import { withWorkspace, resolveWorkspace, WorkspaceError, gatewayUrlProblem } from "./workspaces.mjs";
 
@@ -272,6 +273,7 @@ async function toolTable() {
   for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of contextTools.CONTEXT_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of control.CONTROL_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of admin.ADMIN_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
@@ -326,7 +328,7 @@ async function runLocal(t, args) {
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
   } catch (err) {
     const msg =
-      err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError || err instanceof control.ControlError
+      err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError || err instanceof control.ControlError || err instanceof admin.AdminError
         ? err.message
         : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
@@ -342,6 +344,7 @@ function buildServer() {
         "MMX (Multica) for Claude Duet, across all of the owner's workspaces: call `workspaces` to list them (with include_status for a summary of each), then pass `workspace` (slug) to any status, Multica, write, thread, run-control or MOCT tool; without it the home workspace is used. Writes in a workspace with no agent identity (write_identity: none) fail; they never fall back to the owner. Status tools (status_summary, machines, agents, open_tasks, active_runs, task_usage) are read only. " +
         "Multica tools (list_issues, get_issue, search, create_issue, update_issue, add_comment, docs, ...) and MOCT memory tools (memory_*) are passed through. " +
         "Run control: cancel_run, cancel_agent_tasks (dry-run preview unless confirm:true), get_run, run_logs, rerun_run, reassign_run inspect and control agent runs by task id. " +
+        "Config admin: workspace_admin (metadata + settings), agents_admin, squads_admin, runtimes_admin (runtimes + profiles), tiers_admin, autopilots_admin, mcp_servers_admin (library + bindings), projects_admin, issue_catalog_admin (labels, statuses, workflows) — grouped action tools with `action` plus typed fields; read actions return read_only:true, mutations return before/after. They use the workspace mag_ token only; actions reserved for a person (workspace settings, MCP library, runtime profiles, mcp_config/custom_args, protected agents/squads/autopilots, project deletion) need an admin-scoped mag_ token minted by a workspace owner; never the owner PAT. " +
         "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) and run-control actions are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
     },
   );
