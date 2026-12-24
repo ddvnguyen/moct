@@ -9,7 +9,8 @@
 // as the Owner's PAT, are never exposed. They CAN wake agents: that is intended.
 //
 // Transport: stateless streamable HTTP on POST /mcp. Access to the public
-// hostname is gated by Cloudflare Access (Managed OAuth) in front of it.
+// hostname is gated by Cloudflare Access (Managed OAuth) in front of it; tailnet
+// clients may use a bearer token instead (auth.mjs).
 import http from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -19,6 +20,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ListToolsRequestSchema, CallToolRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
+import { parseClientTokens, bearerClient } from "./auth.mjs";
 import * as writes from "./writes.mjs";
 import * as threads from "./threads.mjs";
 import * as wsTools from "./workspace-tools.mjs";
@@ -37,6 +39,10 @@ const ACCESS_ISSUER = (process.env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "")
 const ACCESS_AUDS = (process.env.ACCESS_AUD || "").split(",").map((s) => s.trim()).filter(Boolean);
 const ACCESS_ON = Boolean(ACCESS_ISSUER && ACCESS_AUDS.length);
 const jwks = ACCESS_ON ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/access/certs`)) : null;
+// Tailnet clients that cannot do Access sign-in send their own bearer token. Public
+// requests never get this far without Access, which the edge enforces.
+const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
+const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
 
 if (!cfg.url || !cfg.token || !cfg.workspace) {
@@ -305,11 +311,12 @@ const httpServer = http.createServer(async (req, res) => {
     res.writeHead(404).end();
     return;
   }
-  if (ACCESS_ON) {
+  if (AUTH_ON && !bearerClient(req.headers.authorization, CLIENT_TOKENS)) {
     try {
+      if (!ACCESS_ON) throw new Error("Access is off");
       await jwtVerify(String(req.headers["cf-access-jwt-assertion"] || ""), jwks, { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS });
     } catch {
-      rpcError(res, 403, -32000, "Cloudflare Access sign-in required");
+      rpcError(res, 403, -32000, "Cloudflare Access sign-in or a client token required");
       return;
     }
   }

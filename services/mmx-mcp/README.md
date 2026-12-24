@@ -1,6 +1,6 @@
 # mmx-mcp
 
-One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable HTTP) for Claude Duet, Claude Code and Gemini CLI:
+One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable HTTP) for Claude Duet, Claude Code, Gemini CLI and dsh (DeepSeek Harness):
 
 - **Status** (read only, local): `status_summary`, `machines`, `agents`, `open_tasks`, `active_runs`, `task_usage`
 - **Multica reads**: the read-only tools of Multica's `/mcp` gateway, passed through with the owner PAT (search, list/get issues, docs, agents, members)
@@ -25,6 +25,7 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 | `MOCT_BASE_URL` | Turns on the MOCT tools. Needs the `multica` CLI (`MULTICA_BIN`) |
 | `MOCT_EXPERT_ID` | Required with MOCT: whose memory is read and written, `multica:agent:<uuid>`. Set it to the Claude Arc agent so memory notes match the Multica identity |
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Cloudflare Access issuer URL and application AUD tag(s). `<ACCESS_AUD>` may be comma-separated when more than one Access app fronts the process. Required unless `HOST` is loopback |
+| `MMX_CLIENT_TOKENS` | Optional. JSON object, client name -> bearer token (32+ characters), e.g. `{"dsh":"..."}`. For tailnet clients that cannot do Access sign-in: dsh connects to `http://100.108.233.103:8794/mcp` with Authentication **Bearer token**. Such a client gets every tool, recorded as Claude Arc. Off when unset |
 | `HOST`, `PORT` | Default `127.0.0.1:8794` |
 
 `GET /healthz` (also `/mmx/healthz`) is unauthenticated and only says the process is up.
