@@ -1,0 +1,16 @@
+[Unit]
+Description=GitHub MCP Reverse Proxy (gh-mcp-proxy, M-1150)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gh-mcp-proxy
+Environment=HOME=/var/lib/gh-mcp-proxy
+WorkingDirectory=/opt/gh-mcp-proxy
+EnvironmentFile=/etc/gh-mcp-proxy/env
+ExecStart=/usr/local/bin/node /opt/gh-mcp-proxy/server.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
