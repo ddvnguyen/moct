@@ -24,6 +24,7 @@ import { parseClientTokens, bearerClient } from "./auth.mjs";
 import * as writes from "./writes.mjs";
 import * as threads from "./threads.mjs";
 import * as wsTools from "./workspace-tools.mjs";
+import * as contextTools from "./context-tools.mjs";
 import { withWorkspace, resolveWorkspace, WorkspaceError } from "./workspaces.mjs";
 
 const { cfg } = status;
@@ -225,6 +226,7 @@ async function toolTable() {
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
   for (const t0 of writes.WRITE_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of contextTools.CONTEXT_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
