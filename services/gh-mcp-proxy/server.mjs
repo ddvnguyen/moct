@@ -189,6 +189,9 @@ export function createProxyServer({
                 ...forwardHeaders,
                 Authorization: `Bearer ${token}`,
                 Host: upstream.host,
+                // Buffered body: announce its length explicitly (the
+                // client's content-length is not allow-listed through).
+                ...(req.method === "POST" ? { "Content-Length": String(body.length) } : {}),
               },
             },
             resolve,

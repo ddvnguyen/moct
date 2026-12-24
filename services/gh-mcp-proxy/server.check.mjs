@@ -183,6 +183,7 @@ describe("Access JWT gate", () => {
     assert.equal(state.upstreamCalls.length, 1);
     assert.equal(state.upstreamCalls[0].url, "/mcp/x/all");
     assert.equal(state.upstreamCalls[0].headers.authorization, "Bearer ghs_test_1");
+    assert.equal(state.upstreamCalls[0].headers["content-length"], String(Buffer.byteLength(mcpBody)));
     assert.equal(state.upstreamCalls[0].body, mcpBody);
   });
 });

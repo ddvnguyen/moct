@@ -10,6 +10,7 @@ import {
   loadGitHubAppConfig,
   normalizeRepos,
   parsePermissions,
+  signAppJwt,
   DEFAULT_PERMISSIONS,
 } from "./github-app.mjs";
 
@@ -19,6 +20,15 @@ const { privateKey: ghPrivatePem, publicKey: ghPublicPem } = generateKeyPairSync
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
 const ghPublicKey = await importSPKI(ghPublicPem, "RS256");
+
+// GitHub's downloaded App private keys (and the live multica
+// github-app.pem) are PKCS#1 ("BEGIN RSA PRIVATE KEY"), not PKCS#8.
+const { privateKey: ghPrivatePkcs1Pem, publicKey: ghPublicPkcs1Pem } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs1", format: "pem" },
+});
+const ghPublicPkcs1Key = await importSPKI(ghPublicPkcs1Pem, "RS256");
 
 const state = {};
 let mintServer;
@@ -143,6 +153,39 @@ describe("token minter", () => {
     assert.equal(state.calls.length, 2);
   });
 
+  test("concurrent forceRefresh bursts coalesce into one mint", async () => {
+    reset(async (req, res, body) => {
+      await new Promise((r) => setTimeout(r, 30));
+      defaultMintResponder(req, res, body);
+    });
+    const minter = makeMinter();
+    assert.equal(await minter.getToken(), "ghs_test_1");
+    const tokens = await Promise.all([
+      minter.getToken({ forceRefresh: true }),
+      minter.getToken({ forceRefresh: true }),
+      minter.getToken({ forceRefresh: true }),
+      minter.getToken({ forceRefresh: true }),
+      minter.getToken({ forceRefresh: true }),
+    ]);
+    assert.deepEqual(tokens, Array(5).fill("ghs_test_2"));
+    assert.equal(state.calls.length, 2); // initial + one coalesced refresh
+  });
+
+  test("signs App JWTs with a PKCS#1 key (BEGIN RSA PRIVATE KEY)", async () => {
+    assert.match(ghPrivatePkcs1Pem, /^-----BEGIN RSA PRIVATE KEY-----/);
+    const jwt = await signAppJwt({ appId: "3906823", privateKeyPem: ghPrivatePkcs1Pem });
+    const { payload } = await jwtVerify(jwt, ghPublicPkcs1Key, { issuer: "3906823" });
+    assert.equal(payload.exp - payload.iat, 600);
+  });
+
+  test("mints tokens with a PKCS#1 key end to end", async () => {
+    reset();
+    const minter = makeMinter({ privateKeyPem: ghPrivatePkcs1Pem });
+    assert.equal(await minter.getToken(), "ghs_test_1");
+    const appJwt = state.calls[0].headers.authorization.replace(/^Bearer /, "");
+    await jwtVerify(appJwt, ghPublicPkcs1Key, { issuer: "3906823" });
+  });
+
   test("refuses a token granted repositories outside the requested scope", async () => {
     reset((req, res) => {
       res.writeHead(201, { "Content-Type": "application/json" });
@@ -215,5 +258,13 @@ describe("config parsing", () => {
         }),
       /not readable/,
     );
+    // PKCS#1 PEM (GitHub download format) is accepted as the App key.
+    const cfg = loadGitHubAppConfig({
+      GITHUB_APP_ID: "123",
+      GITHUB_APP_INSTALLATION_ID: "456",
+      GITHUB_MCP_REPOS: "hydra_vortex",
+      GITHUB_APP_PRIVATE_KEY: ghPrivatePkcs1Pem,
+    });
+    assert.equal(cfg.privateKeyPem, ghPrivatePkcs1Pem);
   });
 });

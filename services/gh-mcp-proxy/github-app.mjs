@@ -10,7 +10,8 @@
 // mint-failure response body never appear in logs or error messages.
 
 import { readFileSync } from "node:fs";
-import { SignJWT, importPKCS8 } from "jose";
+import { createPrivateKey } from "node:crypto";
+import { SignJWT } from "jose";
 
 export const DEFAULT_API_BASE = "https://api.github.com";
 export const DEFAULT_PERMISSIONS = Object.freeze({
@@ -107,9 +108,12 @@ export function loadGitHubAppConfig(env = process.env, readFile = readFileSync) 
 export async function signAppJwt({ appId, privateKeyPem, nowMs = Date.now() }) {
   let key;
   try {
-    key = await importPKCS8(privateKeyPem, "RS256");
+    // createPrivateKey accepts both PKCS#8 (BEGIN PRIVATE KEY) and PKCS#1
+    // (BEGIN RSA PRIVATE KEY — what GitHub downloads and what the live
+    // multica github-app.pem is); jose's importPKCS8 rejects PKCS#1.
+    key = createPrivateKey(privateKeyPem);
   } catch {
-    throw new Error("GitHub App private key is not a valid PKCS8 PEM");
+    throw new Error("GitHub App private key is not a valid PEM");
   }
   const nowSec = Math.floor(nowMs / 1000);
   try {
@@ -212,14 +216,27 @@ export function createTokenMinter(opts) {
     return p;
   }
 
+  // Concurrent forceRefresh callers (e.g. a burst of upstream 401s) share
+  // one coalesced refresh instead of each minting its own token.
+  let refreshInflight = null;
+
   async function getToken({ forceRefresh = false } = {}) {
     if (!forceRefresh && cached && cached.expiresAtMs - now() > TOKEN_RENEW_SKEW_MS) {
       return cached.token;
     }
     if (inflight && !forceRefresh) return inflight;
-    if (inflight && forceRefresh) {
-      await inflight.catch(() => {});
-      return getToken({ forceRefresh: true });
+    if (refreshInflight) return refreshInflight;
+    if (forceRefresh) {
+      const run = (async () => {
+        if (inflight) await inflight.catch(() => {});
+        return startMint();
+      })();
+      refreshInflight = run;
+      const clear = () => {
+        if (refreshInflight === run) refreshInflight = null;
+      };
+      run.then(clear, clear);
+      return run;
     }
     return startMint();
   }
