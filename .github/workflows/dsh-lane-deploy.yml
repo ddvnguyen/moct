@@ -32,7 +32,7 @@ on:
         description: 'Lane to deploy'
         required: true
         type: choice
-        default: 'x'
+        default: 'z'
         options: [x, z]
       ref:
         description: 'Logical ref to deploy: integration (alpha), stable (released) or snapshot (with the date input)'
@@ -186,6 +186,96 @@ jobs:
           ref: ${{ steps.resolve.outputs.plugins_sha }}
           path: plugins
           persist-credentials: false
+
+      - name: Enforce minimum DSH version required by lane profiles
+        working-directory: deepseek-harness
+        env:
+          LANE: ${{ inputs.lane }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          node - "$VERSION" <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const lane = process.env.LANE;
+          const roots = [
+            `/mnt/workspace/clouds/dsh-${lane}/data/home/profiles/web`,
+            `/mnt/workspace/clouds/dsh-${lane}/data/home/profiles/multica`,
+          ];
+          function walk(dir, acc=[], seen=new Set()) {
+            if (!fs.existsSync(dir)) return acc;
+            let st;
+            try { st = fs.statSync(dir); } catch { return acc; }
+            if (!st.isDirectory()) return acc;
+            let real;
+            try { real = fs.realpathSync(dir); } catch { return acc; }
+            if (seen.has(real)) return acc;
+            seen.add(real);
+            let entries;
+            try { entries = fs.readdirSync(dir, {withFileTypes:true}); } catch { return acc; }
+            for (const e of entries) {
+              const p = path.join(dir, e.name);
+              let isDir = false, isFile = false;
+              try { const s = fs.statSync(p); isDir = s.isDirectory(); isFile = s.isFile(); } catch { continue; }
+              if (isDir) walk(p, acc, seen);
+              else if (isFile && e.name === 'package.json') acc.push(p);
+            }
+            return acc;
+          }
+          const files = [];
+          for (const r of roots) walk(r, files);
+          const bounds = [];
+          function addRange(r) {
+            if (typeof r !== 'string') return;
+            const patterns = [/>=\s*([0-9][^\s<]*)/g, /\^\s*([0-9][^\s<]*)/g, /~\s*([0-9][^\s<]*)/g];
+            let found = false;
+            for (const re of patterns) {
+              re.lastIndex = 0;
+              let m;
+              while ((m = re.exec(r)) !== null) { bounds.push(m[1]); found = true; }
+            }
+            if (!found) {
+              const m = String(r).trim().match(/^([0-9][^\s<]*)/);
+              if (m) bounds.push(m[1]);
+            }
+          }
+          for (const f of files) {
+            try {
+              const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+              if (j.engines && j.engines.dsh) addRange(j.engines.dsh);
+              if (j.peerDependencies) for (const k of Object.keys(j.peerDependencies)) if (k.includes('dsh') || k.includes('session-hub')) addRange(j.peerDependencies[k]);
+            } catch {}
+          }
+          if (bounds.length === 0) bounds.push('0.3.0-rc.3');
+          function parse(v) {
+            const [core, pre] = String(v).split('-');
+            const nums = core.split('.').map(n => parseInt(n, 10));
+            const preParts = pre ? pre.split('.').map(p => /^\d+$/.test(p) ? parseInt(p, 10) : p) : [];
+            return { nums, preParts };
+          }
+          function cmp(a, b) {
+            const pa = parse(a), pb = parse(b);
+            for (let i = 0; i < 3; i++) { if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] - pb.nums[i]; }
+            if (pa.preParts.length === 0 && pb.preParts.length > 0) return 1;
+            if (pa.preParts.length > 0 && pb.preParts.length === 0) return -1;
+            for (let i = 0; i < Math.max(pa.preParts.length, pb.preParts.length); i++) {
+              const x = pa.preParts[i], y = pb.preParts[i];
+              if (x === undefined) return -1;
+              if (y === undefined) return 1;
+              if (typeof x === 'number' && typeof y === 'number') { if (x !== y) return x - y; }
+              else { const sx = String(x), sy = String(y); if (sx !== sy) return sx < sy ? -1 : 1; }
+            }
+            return 0;
+          }
+          const required = bounds.reduce((a, b) => cmp(a, b) > 0 ? a : b);
+          const version = process.argv[2];
+          console.log('product version=' + version);
+          console.log('derived minimum=' + required + ' from ' + bounds.join(', '));
+          if (cmp(version, required) < 0) {
+            console.error('refused: product DSH version ' + version + ' is older than lane profiles require (' + required + ')');
+            process.exit(1);
+          }
+          NODE
 
       - name: Build the product
         working-directory: deepseek-harness
