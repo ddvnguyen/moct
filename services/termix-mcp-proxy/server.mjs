@@ -1,0 +1,258 @@
+// termix-mcp-proxy: read-only MCP proxy for Termix's Operations Center
+// (M-1188, Phase 1).
+//
+// It reuses the gh-mcp-proxy factory (createProxyServer) from
+// ../gh-mcp-proxy/server.mjs — Cloudflare Access JWT validation and upstream
+// token injection — and adds the read-only gate the factory does not own.
+//
+// Why the proxy enforces read-only itself: Termix write-blocking for
+// `operations:read` has never been verified (M-1101: both action calls
+// failed on argument shape), so the upstream cannot be trusted to refuse
+// writes. Default deny at the proxy.
+//
+// The gate runs per request before the factory sees it, so a denied
+// method/tool never reaches the upstream. Only /mcp is forwarded; only
+// allow-listed MCP headers reach Termix. The Access JWT and cookies never
+// leave this process. No key, JWT, token, or request/response body is ever
+// logged.
+
+import http from "node:http";
+import { Readable } from "node:stream";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { createRemoteJWKSet } from "jose";
+import { createProxyServer } from "../gh-mcp-proxy/server.mjs";
+import { loadPolicy, inspectBody, DeniedError } from "./termix-read-policy.mjs";
+
+export const DEFAULT_POLICY_MANIFEST = "/etc/termix-mcp-proxy/read-policy.json";
+export const DEFAULT_KEY_FILE = "/etc/termix-mcp-proxy/api-key";
+export const DEFAULT_UPSTREAM = "http://127.0.0.1:8095/plugin-api/operations-center/mcp";
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+function readUpstreamToken(keyFile) {
+  let raw;
+  try {
+    raw = readFileSync(keyFile, "utf8");
+  } catch {
+    throw new Error(`TERMIX_MCP_API_KEY_FILE is not readable: ${keyFile}`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("TERMIX_MCP_API_KEY_FILE is empty");
+  // A Termix API key is not a PEM. Require one line, no whitespace, and a
+  // plausible key length without echoing the value.
+  if (trimmed.includes("\n") || !/^[A-Za-z0-9._~+\/=-]{16,}$/.test(trimmed)) {
+    throw new Error("TERMIX_MCP_API_KEY_FILE must contain exactly one API key");
+  }
+  return trimmed;
+}
+
+function readBody(req, limit = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on("data", (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > limit) {
+        done = true;
+        chunks.length = 0;
+        reject(Object.assign(new Error("request body too large"), { code: "BODY_TOO_LARGE" }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", reject);
+  });
+}
+
+/**
+ * Build a gated factory handler: every POST /mcp body is inspected against
+ * the read policy before the factory (and the upstream) sees it. Everything
+ * else goes straight to the factory.
+ *
+ * @param {{ policy: object, factory: (req: http.IncomingMessage, res: http.ServerResponse) => void }} options
+ */
+export function createGatedHandler({ policy, factory }) {
+  if (!policy || typeof policy.inspect !== "function") {
+    throw new Error("createGatedHandler requires a read policy");
+  }
+  if (typeof factory !== "function") {
+    throw new Error("createGatedHandler requires a factory handler");
+  }
+
+  return async function gatedHandler(req, res) {
+    const isMcpPost = req.method === "POST" && new URL(req.url, "http://proxy.invalid").pathname === "/mcp";
+    if (!isMcpPost) {
+      // GET (SSE), DELETE, non-/mcp paths: the factory's behaviour, unchanged.
+      factory(req, res);
+      return;
+    }
+
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      if (err?.code === "BODY_TOO_LARGE") {
+        res.writeHead(413, { "Content-Type": "text/plain" });
+        res.end("Request body too large\n");
+        return;
+      }
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Bad request\n");
+      return;
+    }
+    if (res.writableEnded || res.destroyed) return;
+
+    try {
+      inspectBody(policy, body);
+    } catch (err) {
+      if (err instanceof DeniedError) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: DeniedError.CODE, message: err.message } }));
+        return;
+      }
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Bad request\n");
+      return;
+    }
+
+    // Replay the byte-identical body into the factory via a real Readable
+    // stream: the factory reads the body itself and may retry once on an
+    // upstream 401 using the already-buffered bytes.
+    const synthetic = new Readable({
+      read() {
+        this.push(body);
+        this.push(null);
+      },
+    });
+    synthetic.method = "POST";
+    synthetic.url = req.url;
+    synthetic.httpVersion = req.httpVersion;
+    synthetic.headers = { ...req.headers };
+    synthetic.socket = req.socket;
+    factory(synthetic, res);
+  };
+}
+
+/**
+ * Build the Termix proxy server.
+ *
+ * @param {{ policy: object, jwks: unknown, accessIssuer: string, accessAudiences: string[], getUpstreamToken: () => Promise<string>|string, upstreamUrl: string }} options
+ */
+export function createTermixProxyServer(options) {
+  const { policy, jwks, accessIssuer, accessAudiences, getUpstreamToken, upstreamUrl } = options;
+  const factory = createProxyServer({
+    jwks,
+    accessIssuer,
+    accessAudiences,
+    getUpstreamToken,
+    upstreamUrl,
+  });
+  // The factory returns an http.Server whose listener is its handler.
+  const factoryHandler = factory.listeners("request")[0];
+  return http.createServer(createGatedHandler({ policy, factory: factoryHandler }));
+}
+
+export async function readPolicyFromEnv() {
+  return loadPolicy(process.env.TERMIX_READ_POLICY || DEFAULT_POLICY_MANIFEST);
+}
+
+export async function readKeyFromEnv() {
+  return readUpstreamToken(process.env.TERMIX_MCP_API_KEY_FILE || DEFAULT_KEY_FILE);
+}
+
+export function readUpstreamUrl() {
+  return process.env.TERMIX_MCP_UPSTREAM || DEFAULT_UPSTREAM;
+}
+
+export function readAccessConfig(env = process.env) {
+  const issuer = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
+  const audiences = (env.ACCESS_AUD || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!issuer || audiences.length === 0) {
+    throw new Error("ACCESS_TEAM_DOMAIN and ACCESS_AUD must both be set");
+  }
+  return { issuer, audiences };
+}
+
+export function resolvePort(env = process.env) {
+  const port = Number(env.PORT || 8796);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("PORT must be a valid port number");
+  }
+  return port;
+}
+
+export function resolveHost(env = process.env) {
+  return env.HOST || "127.0.0.1";
+}
+
+async function main() {
+  let config;
+  try {
+    config = readAccessConfig();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  const loaded = await readPolicyFromEnv();
+  if (loaded.failed) {
+    console.error(loaded.error);
+    process.exit(1);
+  }
+
+  let upstreamToken;
+  try {
+    upstreamToken = await readKeyFromEnv();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  let port;
+  try {
+    port = resolvePort();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  const upstreamUrl = readUpstreamUrl();
+  const policy = loaded.policy;
+  const server = createTermixProxyServer({
+    policy,
+    jwks: createRemoteJWKSet(new URL(`${config.issuer}/cdn-cgi/access/certs`)),
+    accessIssuer: config.issuer,
+    accessAudiences: config.audiences,
+    getUpstreamToken: async () => upstreamToken,
+    upstreamUrl,
+  });
+
+  server.listen(port, resolveHost(), () => {
+    console.log(`termix-mcp-proxy listening on ${resolveHost()}:${port}`);
+    console.log(`Upstream: ${upstreamUrl}`);
+    console.log(`Access issuer: ${config.issuer}`);
+    console.log(`Read policy: ${process.env.TERMIX_READ_POLICY || DEFAULT_POLICY_MANIFEST} (${policy.tools.size} read tool(s), ${policy.snippets.size} fixed snippet(s))`);
+  });
+
+  const shutdown = () => {
+    console.log("closing server...");
+    server.close(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  main().catch((err) => {
+    console.error(err?.message || "startup failed");
+    process.exit(1);
+  });
+}

@@ -1,0 +1,13 @@
+{
+  "$comment": [
+    "Termix Operations Center read-only allow-list for termix-mcp-proxy (M-1188).",
+    "Default deny: a tool id here is the only thing that may be called through the proxy.",
+    "Keep this list empty until the scoped key is available and the real tools/list",
+    "from Termix has been read. Add read-only ids one at a time, with the origin of",
+    "each id recorded in a comment or in the M-1188 card.",
+    "Do NOT add anything that takes free-form command input. Snippets are only",
+    "reachable as fixed (tool, snippet id, host) triples with pinned arguments."
+  ],
+  "tools": [],
+  "snippets": []
+}
