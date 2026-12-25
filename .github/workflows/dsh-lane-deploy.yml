@@ -32,7 +32,7 @@ on:
         description: 'Lane to deploy'
         required: true
         type: choice
-        default: 'x'
+        default: 'z'
         options: [x, z]
       ref:
         description: 'Logical ref to deploy: integration (alpha), stable (released) or snapshot (with the date input)'
@@ -202,11 +202,23 @@ jobs:
             `/mnt/workspace/clouds/dsh-${lane}/data/home/profiles/web`,
             `/mnt/workspace/clouds/dsh-${lane}/data/home/profiles/multica`,
           ];
-          function walk(dir, acc=[]) {
+          function walk(dir, acc=[], seen=new Set()) {
             if (!fs.existsSync(dir)) return acc;
-            for (const e of fs.readdirSync(dir, {withFileTypes:true})) {
+            let st;
+            try { st = fs.statSync(dir); } catch { return acc; }
+            if (!st.isDirectory()) return acc;
+            let real;
+            try { real = fs.realpathSync(dir); } catch { return acc; }
+            if (seen.has(real)) return acc;
+            seen.add(real);
+            let entries;
+            try { entries = fs.readdirSync(dir, {withFileTypes:true}); } catch { return acc; }
+            for (const e of entries) {
               const p = path.join(dir, e.name);
-              if (e.isDirectory()) walk(p, acc); else if (e.name === 'package.json') acc.push(p);
+              let isDir = false, isFile = false;
+              try { const s = fs.statSync(p); isDir = s.isDirectory(); isFile = s.isFile(); } catch { continue; }
+              if (isDir) walk(p, acc, seen);
+              else if (isFile && e.name === 'package.json') acc.push(p);
             }
             return acc;
           }
@@ -215,8 +227,17 @@ jobs:
           const bounds = [];
           function addRange(r) {
             if (typeof r !== 'string') return;
-            const m = r.match(/>=\s*([0-9][^\s<]*)/);
-            if (m) bounds.push(m[1]);
+            const patterns = [/>=\s*([0-9][^\s<]*)/g, /\^\s*([0-9][^\s<]*)/g, /~\s*([0-9][^\s<]*)/g];
+            let found = false;
+            for (const re of patterns) {
+              re.lastIndex = 0;
+              let m;
+              while ((m = re.exec(r)) !== null) { bounds.push(m[1]); found = true; }
+            }
+            if (!found) {
+              const m = String(r).trim().match(/^([0-9][^\s<]*)/);
+              if (m) bounds.push(m[1]);
+            }
           }
           for (const f of files) {
             try {
@@ -247,7 +268,7 @@ jobs:
             return 0;
           }
           const required = bounds.reduce((a, b) => cmp(a, b) > 0 ? a : b);
-          const version = process.argv[1];
+          const version = process.argv[2];
           console.log('product version=' + version);
           console.log('derived minimum=' + required + ' from ' + bounds.join(', '));
           if (cmp(version, required) < 0) {
