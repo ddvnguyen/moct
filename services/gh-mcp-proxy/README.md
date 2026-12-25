@@ -42,7 +42,7 @@ should ever hold.
 
 ## Configuration
 
-`/etc/gh-mcp-proxy/env` on `ctrl-mcp` (root-only, mode `600`):
+`/etc/gh-mcp-proxy/env` on `ctrl-mcp` (mode `0640`, owned `root:gh-mcp-proxy`):
 
 ```bash
 HOST=0.0.0.0
@@ -63,11 +63,28 @@ GITHUB_MCP_PERMISSIONS={"contents":"write","pull_requests":"write","issues":"wri
   Omit the line for the default above; drop `workflows` (or set any
   permission to `read`) to reduce write blast radius.
 - `GITHUB_API_BASE` (optional, default `https://api.github.com`).
-- The App private key is **not** in the env file: the systemd unit loads
-  it via `LoadCredential=github-app-key:/etc/gh-mcp-proxy/github-app.pem`
-  and sets `GITHUB_APP_PRIVATE_KEY_FILE=%d/github-app-key`. (For local
-  dev, `GITHUB_APP_PRIVATE_KEY_FILE`/`GITHUB_APP_PRIVATE_KEY` env vars in
-  `github-app.mjs` work too.)
+- The App private key is **not** in the env file: `GITHUB_APP_PRIVATE_KEY_FILE`
+  points directly at `/etc/gh-mcp-proxy/github-app.pem` (see the systemd
+  unit). The key file, the env file, and `github-app.mjs` are all mode
+  `0640`, owned `root:gh-mcp-proxy`, so the service user can read them.
+  (For local dev, `GITHUB_APP_PRIVATE_KEY_FILE`/`GITHUB_APP_PRIVATE_KEY`
+  env vars in `github-app.mjs` work too.)
+
+  On Incus containers, Incus injects
+  `/run/systemd/system/service.d/zzz-lxc-service.conf`, which clears
+  `LoadCredential=` and sets `NoNewPrivileges=no`. Because this unit reads
+  the key directly, the cleared `LoadCredential=` no longer breaks
+  startup, but `NoNewPrivileges` is still reset to `no`. Restore it with
+  a drop-in that sorts after Incus's, created on `ctrl-mcp`:
+
+  ```bash
+  incus exec ctrl-mcp -- mkdir -p /etc/systemd/system/gh-mcp-proxy.service.d
+  printf '[Service]\nNoNewPrivileges=yes\n' | incus exec ctrl-mcp -- tee /etc/systemd/system/gh-mcp-proxy.service.d/zzzz-hardening.conf
+  incus exec ctrl-mcp -- systemctl daemon-reload
+  ```
+
+  (The live `10-key-path.conf` and `zzzz-hardening.conf` drop-ins may be
+  removed once this unit is installed and verified active.)
 
 ## Deployment
 
@@ -79,7 +96,8 @@ control:
 
 ```bash
 # on server-01, file already in place at /etc/gh-mcp-proxy/github-app.pem
-chmod 600 /etc/gh-mcp-proxy/github-app.pem   # root:root; systemd reads it via LoadCredential
+chown root:gh-mcp-proxy /etc/gh-mcp-proxy/github-app.pem
+chmod 640 /etc/gh-mcp-proxy/github-app.pem
 ```
 
 ### 1. Install service files (ctrl-mcp)
@@ -89,6 +107,8 @@ incus exec ctrl-mcp -- useradd -r -s /bin/false -d /var/lib/gh-mcp-proxy gh-mcp-
 incus exec ctrl-mcp -- mkdir -p /var/lib/gh-mcp-proxy /opt/gh-mcp-proxy /etc/gh-mcp-proxy
 incus file push services/gh-mcp-proxy/server.mjs ctrl-mcp/opt/gh-mcp-proxy/
 incus file push services/gh-mcp-proxy/github-app.mjs ctrl-mcp/opt/gh-mcp-proxy/
+incus exec ctrl-mcp -- chown root:gh-mcp-proxy /opt/gh-mcp-proxy/github-app.mjs
+incus exec ctrl-mcp -- chmod 640 /opt/gh-mcp-proxy/github-app.mjs
 incus file push services/gh-mcp-proxy/package.json ctrl-mcp/opt/gh-mcp-proxy/
 incus file push services/gh-mcp-proxy/package-lock.json ctrl-mcp/opt/gh-mcp-proxy/
 incus exec ctrl-mcp -- bash -c 'cd /opt/gh-mcp-proxy && npm ci --omit=dev'
@@ -96,8 +116,14 @@ incus file push deploy/systemd/gh-mcp-proxy.service ctrl-mcp/etc/systemd/system/
 ```
 
 Create `/etc/gh-mcp-proxy/env` from the Configuration block above
-(root-only `600`) — note there is no token line to append later; bot
-auth needs no per-token secret in the env file.
+(mode `0640`, owned `root:gh-mcp-proxy`) — note there is no token line
+to append later; bot auth needs no per-token secret in the env file.
+Set its ownership/permissions the same way:
+
+```bash
+incus exec ctrl-mcp -- chown root:gh-mcp-proxy /etc/gh-mcp-proxy/env
+incus exec ctrl-mcp -- chmod 640 /etc/gh-mcp-proxy/env
+```
 
 ### 2. Enable and start
 
