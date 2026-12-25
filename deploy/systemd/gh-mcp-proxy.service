@@ -8,8 +8,7 @@ User=gh-mcp-proxy
 Environment=HOME=/var/lib/gh-mcp-proxy
 WorkingDirectory=/opt/gh-mcp-proxy
 EnvironmentFile=/etc/gh-mcp-proxy/env
-LoadCredential=github-app-key:/etc/gh-mcp-proxy/github-app.pem
-Environment=GITHUB_APP_PRIVATE_KEY_FILE=%d/github-app-key
+Environment=GITHUB_APP_PRIVATE_KEY_FILE=/etc/gh-mcp-proxy/github-app.pem
 ExecStart=/usr/local/bin/node /opt/gh-mcp-proxy/server.mjs
 Restart=always
 RestartSec=3
