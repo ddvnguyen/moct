@@ -2162,6 +2162,14 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         active = [r for r in runs if (r.get("status") or "").lower() in ACTIVE_RUN_STATUSES]
         newest = runs[0] if runs else None  # newest-first; an old failure behind a live run is stale
         newest_failed = newest if newest and (newest.get("status") or "").lower() == "failed" else None
+        # M-1192: a run that ended as lease_expired_no_extension (context-decay
+        # gate) must not be auto-resumed by the partial-stop/idle paths.
+        lease_expired = False
+        if newest:
+            _st = (newest.get("status") or "").lower()
+            _er = (newest.get("error") or "").lower()
+            if "lease_expired" in _st or "lease expired" in _er:
+                lease_expired = True
         fcs, fa, cmins, c_until = (None, None, None, None)
         if newest_failed:
             fcs, fa, cmins, c_until = classify_failure(newest_failed.get("error"))
@@ -2225,7 +2233,7 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             entry["action"], entry["reason"] = "model-error", "model_not_found"
         elif wpending and not live_w:
             entry["action"], entry["reason"] = "resumable", "dead-wakeup"
-        elif open_pr and idle is not None and idle > PARTIAL_STOP_MIN and not strong_live:
+        elif open_pr and idle is not None and idle > PARTIAL_STOP_MIN and not strong_live and not lease_expired:
             entry["action"], entry["reason"] = "resumable", "partial-stop"
         elif stale_wait and idle is not None and idle > STALE_WAKEUP_HOURS * 60:
             entry["action"], entry["reason"] = "resumable", "wakeup-stale"
@@ -2235,6 +2243,8 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
             entry["action"], entry["reason"] = "fresh", "fresh"
         elif acct_state == "cooling":
             entry["action"], entry["reason"] = "cooldown-routing", "cooldown-routing"
+        elif lease_expired:
+            entry["action"], entry["reason"] = "lease-expired", "lease_expired_no_extension"
         else:
             entry["action"], entry["reason"] = "resumable", "idle"
         board.append(entry)
