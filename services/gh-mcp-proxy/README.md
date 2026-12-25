@@ -83,8 +83,10 @@ GITHUB_MCP_PERMISSIONS={"contents":"write","pull_requests":"write","issues":"wri
   incus exec ctrl-mcp -- systemctl daemon-reload
   ```
 
-  (The live `10-key-path.conf` and `zzzz-hardening.conf` drop-ins may be
-  removed once this unit is installed and verified active.)
+  (Once this unit is installed and verified active, the now-redundant
+  `10-key-path.conf` drop-in may be removed; `zzzz-hardening.conf` must
+  stay on `ctrl-mcp` (and any Incus container), or
+  `zzz-lxc-service.conf` silently resets `NoNewPrivileges` to `no`.)
 
 ## Deployment
 
@@ -95,7 +97,7 @@ passes through an agent, git, a comment, or a shell history you don't
 control:
 
 ```bash
-# on server-01, file already in place at /etc/gh-mcp-proxy/github-app.pem
+# on ctrl-mcp, file already in place at /etc/gh-mcp-proxy/github-app.pem
 chown root:gh-mcp-proxy /etc/gh-mcp-proxy/github-app.pem
 chmod 640 /etc/gh-mcp-proxy/github-app.pem
 ```
