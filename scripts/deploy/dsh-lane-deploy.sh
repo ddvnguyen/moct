@@ -7,26 +7,28 @@
 # flock on the same file: flock -n on a held lock exits 75.
 #
 # Usage:
-#   dsh-lane-deploy.sh <lane> <ref> [date] [dry_run]
-# Env overrides: LANE, REF, DATE, DRY_RUN, WORK_ROOT, MOCT_ROOT, ...
+#   dsh-lane-deploy.sh <lane> <ref> [date] [dry_run] [--dsh-version <version>]
+# Env overrides: LANE, REF, DATE, DRY_RUN, DSH_VERSION, WORK_ROOT, MOCT_ROOT, ...
 set -euo pipefail
 ORIGINAL_ARGS=("$@")
 
 usage() {
   cat <<'EOF'
-Usage: dsh-lane-deploy.sh <lane> <ref> [date] [dry_run]
+Usage: dsh-lane-deploy.sh <lane> <ref> [date] [dry_run] [--dsh-version <version>]
 
   lane     x or z
   ref      integration | stable | snapshot
   date     ddMMyy snapshot token (required when ref=snapshot)
   dry_run  0/1 or false/true (default 0)
+  --dsh-version  upstream DSH release for the product: deploys deploy-lanes on
+                 that release, and ref then only picks the plugins branch
 
-Environment overrides: LANE REF DATE DRY_RUN WORK_ROOT (default /mnt/workspace)
+Environment overrides: LANE REF DATE DRY_RUN DSH_VERSION WORK_ROOT (default /mnt/workspace)
 EOF
 }
 
 # Support both positional and --flag forms.
-LANE="${LANE:-}"; REF="${REF:-integration}"; DATE="${DATE:-}"; DRY_RUN_IN="${DRY_RUN:-0}"
+LANE="${LANE:-}"; REF="${REF:-integration}"; DATE="${DATE:-}"; DRY_RUN_IN="${DRY_RUN:-0}"; DSH_VERSION="${DSH_VERSION:-}"
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
     --ref) REF="$2"; shift 2 ;;
     --date) DATE="$2"; shift 2 ;;
     --dry-run) DRY_RUN_IN="$2"; shift 2 ;;
+    --dsh-version) DSH_VERSION="$2"; shift 2 ;;
     --) shift; break ;;
     -*) echo "unknown flag $1" >&2; exit 2 ;;
     *) POSITIONAL+=("$1"); shift ;;
@@ -57,6 +60,11 @@ if [ "$REF" = "snapshot" ]; then
     echo "ref=snapshot needs date in ddMMyy (e.g. 20Oct26), got '${DATE:-unset}'" >&2
     exit 2
   fi
+fi
+
+if [ -n "$DSH_VERSION" ] && [ "$REF" = "snapshot" ]; then
+  echo "--dsh-version cannot be combined with ref=snapshot" >&2
+  exit 2
 fi
 
 # Port deny list (refuse protected ports) + lane allow list.
@@ -114,7 +122,7 @@ if [ -z "${DSH_LANE_LOCKED:-}" ]; then
   exit "$rc"
 fi
 
-echo "=== dsh-lane-deploy lane=$LANE ref=$REF date=${DATE:-} dry_run=$DRY_RUN ==="
+echo "=== dsh-lane-deploy lane=$LANE ref=$REF date=${DATE:-} dsh_version=${DSH_VERSION:-} dry_run=$DRY_RUN ==="
 
 if [ "$DRY_RUN" = "1" ]; then
   guard_version || true
@@ -126,7 +134,7 @@ fi
 # Live runs are gated by M-1153; refuse here so a stray invocation cannot
 # deploy an incompatible integration build onto a 0.3.0-rc.x lane.
 # M-1153 gate: integration builds are below lane z runtime; block live runs.
-if [ "$LANE" = "z" ] && [ "$REF" = "integration" ]; then
+if [ "$LANE" = "z" ] && [ "$REF" = "integration" ] && [ -z "$DSH_VERSION" ]; then
   echo "M-1153: integration (0.2.2-rc.5) is below lane z runtime (0.3.0-rc.3); blocked until M-1153" >&2
   exit 1
 fi
@@ -134,12 +142,14 @@ fi
 # Resolve shas from train-repos.json (moct checkout).
 MOCT_ROOT="${MOCT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$MOCT_ROOT"
+export DSH_VERSION
 BRANCHES="$(node -e '
   const fs=require("node:fs");
   const m=JSON.parse(fs.readFileSync("deploy/train-repos.json","utf8"));
   const logical=process.argv[1];
   const branch=(e)=> logical==="stable" ? e.stable : e.integration;
-  process.stdout.write([branch(m.repos.dsh), branch(m.repos.plugins)].join(" "));
+  const fork=process.env.DSH_VERSION ? m.repos.dsh.lanes : branch(m.repos.dsh);
+  process.stdout.write([fork, branch(m.repos.plugins)].join(" "));
 ' "$REF")"
 FORK_BRANCH="${BRANCHES%% *}"
 PLUGINS_BRANCH="${BRANCHES##* }"
@@ -171,8 +181,16 @@ rm -rf "$RUN_ROOT"
 mkdir -p "$RUN_ROOT"
 cd "$RUN_ROOT"
 
-git clone --depth 1 --branch "$FORK_BRANCH" https://github.com/ddvnguyen/deepseek-harness.git deepseek-harness
-( cd deepseek-harness && git fetch --depth 1 origin "$FORK_SHA" && git checkout "$FORK_SHA" )
+if [ -n "$DSH_VERSION" ]; then
+  # Replaying the lane changes needs history back to the release tag.
+  git clone --filter=blob:none --branch "$FORK_BRANCH" https://github.com/ddvnguyen/deepseek-harness.git deepseek-harness
+  git -C deepseek-harness checkout "$FORK_SHA"
+  FORK_SHA="$(bash "$MOCT_ROOT/scripts/deploy/dsh-replay-lanes.sh" deepseek-harness "$DSH_VERSION")"
+  echo "product_sha=$FORK_SHA"
+else
+  git clone --depth 1 --branch "$FORK_BRANCH" https://github.com/ddvnguyen/deepseek-harness.git deepseek-harness
+  ( cd deepseek-harness && git fetch --depth 1 origin "$FORK_SHA" && git checkout "$FORK_SHA" )
+fi
 
 git clone --depth 1 --branch integration https://github.com/ddvnguyen/deepseek-harness.git deploy-scripts
 

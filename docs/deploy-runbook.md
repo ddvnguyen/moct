@@ -243,6 +243,16 @@ The workflow resolves every requested ref to a sha with `git ls-remote`
 (a branch to its head, a tag to its **peeled** sha) and fails loudly, naming
 the repo and the ref, when it is missing.
 
+**Choosing the DSH version.** Set `dsh_version` (for example `0.3.0-rc.5`) to
+build the product from the upstream release `dsh-v<version>` plus the lane
+changes on the fork's `deploy-lanes` branch; `ref` then only picks the plugins
+branch. `scripts/deploy/dsh-replay-lanes.sh` does this and stops if a release
+tag is missing or the lane changes do not apply. A version is supported for a
+lane when that step passes, the product builds, a `dry_run` passes, the
+installed plugins accept it, and it is not older than the lane profiles
+require. It cannot be combined with `ref=snapshot`. The break-glass wrapper
+takes `--dsh-version`.
+
 **The front door.** Because the two lanes share the conversation state, the
 user should keep talking to **one** hostname while the lanes rotate behind
 it. Point the public hostname at the active lane's port and move it during a
