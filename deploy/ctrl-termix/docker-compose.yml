@@ -1,0 +1,15 @@
+# Termix interactive OS/system management (M-1101, P6 of M-1070)
+# Pinned image - NEVER :latest. See Termix System Management Setup Guide.md s3.
+services:
+  termix:
+    image: ghcr.io/termix-ssh/termix:26.12.2-full
+    container_name: termix
+    restart: unless-stopped
+    env_file: [./sso.env]
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - PORT=8080
+      - TZ=Asia/Ho_Chi_Minh
