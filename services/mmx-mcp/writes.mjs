@@ -7,6 +7,8 @@
 // The five tools mirror the write tools of Multica's `/mcp` gateway (same names
 // and arguments, plus an optional `workspace` argument, added by the server: each workspace has its own agent token).
 import { cfg } from "./status.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
+export const ownerRequestStore = new AsyncLocalStorage();
 import { agentTokenFor, currentWorkspace, currentWorkspaceId } from "./workspaces.mjs";
 
 export const agentId = process.env.MULTICA_AGENT_ID || "";
@@ -46,6 +48,7 @@ export async function api(method, path, body, extraHeaders = {}) {
       headers: {
         Authorization: `Bearer ${agentToken}`,
         "X-Workspace-ID": currentWorkspaceId(),
+        ...(ownerRequestStore.getStore()?.ownerRequest ? { "X-MMX-Owner-Request": "1" } : {}),
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...extraHeaders,
@@ -107,7 +110,13 @@ export const WRITE_TOOLS = [
     async run(a) {
       const payload = { title: need(a, "title") };
       copy(a, payload, "description", "status", "priority", "project_id", "parent_issue_id", "assignee_type", "assignee_id", "due_date");
-      return { issue: withUrl(await api("POST", "/api/issues", payload)) };
+      const created = await api("POST", "/api/issues", payload);
+      const result = { issue: withUrl(created) };
+      if (created?.run_outcome) {
+        result.run_started = created.run_outcome.status === "queued" || created.run_outcome.status === "coalesced";
+        if (!result.run_started) result.run_reason = created.run_outcome.reason_code || created.run_outcome.status || "no_run_triggered";
+      }
+      return result;
     },
   },
   {
@@ -152,7 +161,11 @@ export const WRITE_TOOLS = [
       if ("expected_revision" in a) payload.expected_revision = Number(updated?.revision > 0 ? updated.revision : a.expected_revision);
       if (!Object.keys(payload).length && !updated) throw new WriteError("at least one field or description_edits must be provided");
       if (Object.keys(payload).length) updated = await api("PUT", `/api/issues/${ref}`, payload);
-      return { issue: withUrl(updated) };
+      const result = { issue: withUrl(updated) };
+      const outcome = updated?.run_outcome;
+      result.run_started = Boolean(outcome && (outcome.status === "queued" || outcome.status === "coalesced"));
+      if (!result.run_started) result.run_reason = outcome?.reason_code || outcome?.status || "no_run_triggered";
+      return result;
     },
   },
   {
@@ -177,7 +190,16 @@ export const WRITE_TOOLS = [
       const payload = { content: need(a, "content") };
       if (typeof a.parent_comment_id === "string" && a.parent_comment_id.trim()) payload.parent_id = a.parent_comment_id.trim();
       const headers = typeof a.idempotency_key === "string" && a.idempotency_key.trim() ? { "Idempotency-Key": a.idempotency_key.trim() } : {};
-      return { comment: await api("POST", `/api/issues/${ref}/comments`, payload, headers) };
+      const created = await api("POST", `/api/issues/${ref}/comments`, payload, headers);
+      const outcomes = Array.isArray(created?.trigger_outcomes) ? created.trigger_outcomes : [];
+      const queued = outcomes.some((o) => o.status === "queued" || o.status === "coalesced");
+      const result = { comment: created };
+      result.run_started = queued;
+      if (!queued) {
+        const reasons = outcomes.map((o) => o.reason_code).filter(Boolean);
+        result.run_reason = reasons.length ? reasons.join(", ") : "no_agent_triggered";
+      }
+      return result;
     },
   },
   {

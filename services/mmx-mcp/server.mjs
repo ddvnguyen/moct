@@ -48,6 +48,7 @@ const jwks = ACCESS_ON ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/ac
 // Tailnet clients that cannot do Access sign-in send their own bearer token. Public
 // requests never get this far without Access, which the edge enforces.
 const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
+const OWNER_EMAILS = new Set((process.env.MMX_OWNER_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
 const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
 const HOME_WS = process.env.MULTICA_WORKSPACE_ID || "";
@@ -406,10 +407,12 @@ const httpServer = http.createServer(async (req, res) => {
     res.writeHead(404).end();
     return;
   }
+  let ownerRequest = false;
   if (AUTH_ON && !bearerClient(req.headers.authorization, CLIENT_TOKENS)) {
     try {
       if (!ACCESS_ON) throw new Error("Access is off");
-      await jwtVerify(String(req.headers["cf-access-jwt-assertion"] || ""), jwks, { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS });
+      const { payload } = await jwtVerify(String(req.headers["cf-access-jwt-assertion"] || ""), jwks, { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS });
+      if (OWNER_EMAILS.size > 0 && typeof payload.email === "string" && OWNER_EMAILS.has(payload.email.toLowerCase())) ownerRequest = true;
     } catch {
       rpcError(res, 403, -32000, "Cloudflare Access sign-in or a client token required");
       return;
@@ -434,8 +437,10 @@ const httpServer = http.createServer(async (req, res) => {
     server.close();
   });
   try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, body);
+    await writes.ownerRequestStore.run({ ownerRequest }, async () => {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, body);
+    });
   } catch (err) {
     console.error("mcp request failed:", err);
     if (!res.headersSent) res.writeHead(500).end();
