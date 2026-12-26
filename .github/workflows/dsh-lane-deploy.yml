@@ -16,6 +16,9 @@
 #   plugins/        the plugins repo at the resolved plugins sha (the DSH
 #                   packages AND the codex-ui patch applier)
 #
+# With dsh_version set, the product is the fork's deploy-lanes branch replayed
+# onto that upstream release (scripts/deploy/dsh-replay-lanes.sh).
+#
 # Order: resolve the shas -> check out -> build the product -> install the DSH
 # customizations into the lane profile (packages + codex-ui patch) -> run the
 # fork's release deploy (which switches, restarts and smokes the lane) ->
@@ -42,6 +45,10 @@ on:
         options: [integration, stable, snapshot]
       date:
         description: 'Snapshot date token (ddMMyy, e.g. 20Oct26). Only used when ref = snapshot.'
+        required: false
+        type: string
+      dsh_version:
+        description: 'Upstream DSH release for the product, e.g. 0.3.0-rc.5. Deploys deploy-lanes on that release; ref then only picks the plugins branch. Empty deploys ref as before.'
         required: false
         type: string
       dry_run:
@@ -98,6 +105,8 @@ jobs:
 
       - name: Resolve the logical ref to shas
         id: resolve
+        env:
+          DSH_VERSION: ${{ inputs.dsh_version }}
         run: |
           set -euo pipefail
           REF="${{ inputs.ref }}"
@@ -107,6 +116,10 @@ jobs:
             snapshot) : ;;
             *) echo "unknown ref '$REF'" >&2; exit 2 ;;
           esac
+          if [ -n "$DSH_VERSION" ] && [ "$REF" = "snapshot" ]; then
+            echo "dsh_version cannot be combined with ref=snapshot: a snapshot already names its commits" >&2
+            exit 2
+          fi
           if [ "$REF" = "snapshot" ]; then
             if ! printf '%s' "$DATE" | grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$'; then
               echo "ref=snapshot needs a date input in the ddMMyy shape (20Oct26), got '${DATE:-unset}'" >&2
@@ -124,7 +137,8 @@ jobs:
             const m = JSON.parse(fs.readFileSync("deploy/train-repos.json", "utf8"));
             const logical = process.argv[1];
             const branch = (e) => logical === "stable" ? e.stable : e.integration;
-            process.stdout.write([branch(m.repos.dsh), m.repos.plugins.repo, branch(m.repos.plugins)].join(" "));
+            const fork = process.env.DSH_VERSION ? m.repos.dsh.lanes : branch(m.repos.dsh);
+            process.stdout.write([fork, m.repos.plugins.repo, branch(m.repos.plugins)].join(" "));
           ' "$REF")"
           FORK_BRANCH="${READ_TRAIN%% *}"
           REST="${READ_TRAIN#* }"
@@ -161,6 +175,8 @@ jobs:
           repository: ddvnguyen/deepseek-harness
           ref: ${{ steps.resolve.outputs.fork_sha }}
           path: deepseek-harness
+          # Replaying the lane changes needs history back to the release tag.
+          fetch-depth: ${{ inputs.dsh_version == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Checkout the reviewed fork ref (the deploy code)
@@ -186,6 +202,15 @@ jobs:
           ref: ${{ steps.resolve.outputs.plugins_sha }}
           path: plugins
           persist-credentials: false
+
+      - name: Put deploy-lanes on the chosen DSH version
+        if: ${{ inputs.dsh_version != '' }}
+        env:
+          DSH_VERSION: ${{ inputs.dsh_version }}
+        run: |
+          set -euo pipefail
+          PRODUCT_SHA="$(bash scripts/deploy/dsh-replay-lanes.sh deepseek-harness "$DSH_VERSION")"
+          echo "product: dsh-v$DSH_VERSION plus deploy-lanes, sha=$PRODUCT_SHA"
 
       - name: Enforce minimum DSH version required by lane profiles
         working-directory: deepseek-harness
