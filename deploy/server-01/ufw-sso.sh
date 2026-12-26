@@ -5,3 +5,4 @@
 set -euo pipefail
 ufw allow in on incusbr0 from 10.10.10.40 to 100.108.233.103 port 443 proto tcp comment 'termix -> pocket-id via portal (M-1101)'
 ufw allow in on incusbr0 from 10.10.10.10 to 100.108.233.103 port 443 proto tcp comment 'komodo -> pocket-id via portal (M-1101)'
+ufw allow in on incusbr0 from 10.10.10.20 to 100.108.233.103 port 443 proto tcp comment 'ctrl-vault -> pocket-id via portal (M-1101)'
