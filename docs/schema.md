@@ -193,7 +193,9 @@ Rules the store enforces (`src/team-room/memory.ts`):
   actor from the caller's bearer credential in `MOCT_TEAM_TOKENS` (M-1167),
   never from the body: a missing or invalid credential answers 401, a member
   credential on a human-only verb answers 403 `HUMAN_ONLY`. Unset or malformed
-  `MOCT_TEAM_TOKENS` fails closed (every mutation 401, reads open). The MCP
+  `MOCT_TEAM_TOKENS` fails closed (every mutation 401, reads open);
+  `MOCT_TEAM_TOKENS_FILE` points at a 0600 file with the same JSON and, when
+  set, is the only source. The MCP
   tools fill `actor` from the plugin session, which is the trust boundary there.
 - **Roles.** The human; orchestrators (the `orchestrators` setting) with full
   access; workers. `task` and `branch` records are kept by orchestrators only.

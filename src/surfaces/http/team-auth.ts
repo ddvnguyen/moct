@@ -13,8 +13,14 @@
  * over every entry; the raw token is never stored or logged. The registry is
  * fail-closed: unset, empty or malformed env yields an empty registry, and
  * every mutation answers 401 while reads stay open.
+ *
+ * `MOCT_TEAM_TOKENS_FILE` names a 0600 file holding that JSON object; when it
+ * is set it is the only source (a missing or unreadable file fails closed,
+ * with a warning that never echoes the path's content). This keeps raw JSON
+ * out of systemd EnvironmentFile lines, where quoting is fragile.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { sendJson } from "./responses.js";
 import type { MemoryActor } from "../../team-room/memory.js";
@@ -122,6 +128,17 @@ export function teamTokensFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   warn?: (message: string) => void,
 ): TeamTokenRegistry {
+  const file = (env["MOCT_TEAM_TOKENS_FILE"] ?? "").trim();
+  if (file.length > 0) {
+    let raw: string;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      warn?.("fleet-backend: ignoring MOCT_TEAM_TOKENS_FILE: file is not readable");
+      return EMPTY_REGISTRY;
+    }
+    return parseTeamTokens(raw, warn);
+  }
   return parseTeamTokens(env["MOCT_TEAM_TOKENS"], warn);
 }
 

@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseTeamTokens, teamTokensFromEnv } from "../../src/surfaces/http/team-auth.js";
 
@@ -93,5 +96,48 @@ describe("team-auth — MOCT_TEAM_TOKENS registry", () => {
     expect(registry.size).toBe(0);
     expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)).toBeNull();
     expect(registry.authenticate(`Bearer ${MEMBER_TOKEN}`)).toBeNull();
+  });
+});
+
+describe("team-auth — MOCT_TEAM_TOKENS_FILE", () => {
+  it("reads the registry from a file and prefers it over inline env", () => {
+    const dir = mkdtempSync(join(tmpdir(), "moct-team-auth-"));
+    const file = join(dir, "tokens.json");
+    writeFileSync(file, validRaw, { mode: 0o600 });
+    const inline = JSON.stringify({
+      [MEMBER_TOKEN]: { kind: "member", id: MEMBER_ID },
+    });
+    const registry = teamTokensFromEnv({
+      MOCT_TEAM_TOKENS_FILE: file,
+      MOCT_TEAM_TOKENS: inline,
+    });
+    expect(registry.size).toBe(2);
+    expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)?.actor).toEqual({ kind: "human", id: HUMAN_ID });
+    expect(registry.authenticate(`Bearer ${MEMBER_TOKEN}`)?.actor).toEqual({ kind: "member", id: MEMBER_ID });
+  });
+
+  it("fails closed with a warning when the file is missing or malformed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "moct-team-auth-"));
+    const missing = join(dir, "missing.json");
+    const warnings: string[] = [];
+    const registry = teamTokensFromEnv(
+      { MOCT_TEAM_TOKENS_FILE: missing, MOCT_TEAM_TOKENS: validRaw },
+      (m) => warnings.push(m),
+    );
+    expect(registry.size).toBe(0);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("MOCT_TEAM_TOKENS_FILE");
+    expect(warnings[0]).not.toContain(HUMAN_TOKEN);
+
+    const bad = join(dir, "bad.json");
+    writeFileSync(bad, "{not json", { mode: 0o600 });
+    const badWarnings: string[] = [];
+    const badRegistry = teamTokensFromEnv(
+      { MOCT_TEAM_TOKENS_FILE: bad },
+      (m) => badWarnings.push(m),
+    );
+    expect(badRegistry.size).toBe(0);
+    expect(badWarnings).toHaveLength(1);
+    expect(badWarnings[0]).not.toContain(HUMAN_TOKEN);
   });
 });
