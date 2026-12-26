@@ -1,0 +1,13 @@
+{
+  "name": "termix-mcp-proxy",
+  "version": "1.0.0",
+  "description": "Read-only MCP proxy for Termix's Operations Center (M-1188), reusing the gh-mcp-proxy Access/JWT factory",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test termix-read-policy.check.mjs"
+  },
+  "dependencies": {
+    "jose": "^6.3.1"
+  }
+}
