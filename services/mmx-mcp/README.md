@@ -34,6 +34,7 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 | `MMX_ICON_URL` | Public icon URL advertised in `serverInfo.icons` (default `https://multica.ddvnguyen.com/mmx/icon.png`; set empty to omit). The inline `data:` URI entry is always first unless `MMX_ICON_DATA_URI=0` |
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Cloudflare Access issuer URL and application AUD tag(s). `<ACCESS_AUD>` may be comma-separated when more than one Access app fronts the process. Required unless `HOST` is loopback |
 | `MMX_CLIENT_TOKENS` | Optional. JSON object, client name -> bearer token (32+ characters), e.g. `{"dsh":"..."}`. For tailnet clients that cannot do Access sign-in: dsh connects to `http://100.108.233.103:8794/mcp` with Authentication **Bearer token**. Such a client gets every tool, recorded as Claude Arc. Off when unset |
+| `MMX_OWNER_EMAILS` | Optional. Comma-separated Cloudflare Access sign-in emails that may mark a write as Owner-requested (so an approved `mag_` token with `act_for_creator` starts a run). Empty marks nobody |
 | `HOST`, `PORT` | Default `127.0.0.1:8794` |
 | `BASALT_URL`, `BASALT_API_KEY`, `BASALT_TIMEOUT_MS` | Basalt read-only tool. `BASALT_URL` base URL of the Basalt server (default `http://127.0.0.1:8085`; from `ctrl-mcp` use `http://100.127.245.31:8085`). Optional bearer token for `/v1/models`. Version and VRAM reporting deferred to M-1185. |
 

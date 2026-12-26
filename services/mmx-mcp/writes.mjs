@@ -113,7 +113,7 @@ export const WRITE_TOOLS = [
       const created = await api("POST", "/api/issues", payload);
       const result = { issue: withUrl(created) };
       if (created?.run_outcome) {
-        result.run_started = created.run_outcome.status === "queued" || created.run_outcome.status === "coalesced";
+        result.run_started = created.run_outcome.status === "queued" || created.run_outcome.status === "coalesced" || created.run_outcome.status === "steered";
         if (!result.run_started) result.run_reason = created.run_outcome.reason_code || created.run_outcome.status || "no_run_triggered";
       }
       return result;
@@ -162,9 +162,13 @@ export const WRITE_TOOLS = [
       if (!Object.keys(payload).length && !updated) throw new WriteError("at least one field or description_edits must be provided");
       if (Object.keys(payload).length) updated = await api("PUT", `/api/issues/${ref}`, payload);
       const result = { issue: withUrl(updated) };
-      const outcome = updated?.run_outcome;
-      result.run_started = Boolean(outcome && (outcome.status === "queued" || outcome.status === "coalesced"));
-      if (!result.run_started) result.run_reason = outcome?.reason_code || outcome?.status || "no_run_triggered";
+      const changedAssignee = "assignee_type" in payload || "assignee_id" in payload;
+      const changedStatus = "status" in payload;
+      if (changedAssignee || changedStatus) {
+        const outcome = updated?.run_outcome;
+        result.run_started = Boolean(outcome && (outcome.status === "queued" || outcome.status === "coalesced" || outcome.status === "steered"));
+        if (!result.run_started) result.run_reason = outcome?.reason_code || outcome?.status || "no_run_triggered";
+      }
       return result;
     },
   },
@@ -192,11 +196,11 @@ export const WRITE_TOOLS = [
       const headers = typeof a.idempotency_key === "string" && a.idempotency_key.trim() ? { "Idempotency-Key": a.idempotency_key.trim() } : {};
       const created = await api("POST", `/api/issues/${ref}/comments`, payload, headers);
       const outcomes = Array.isArray(created?.trigger_outcomes) ? created.trigger_outcomes : [];
-      const queued = outcomes.some((o) => o.status === "queued" || o.status === "coalesced");
+      const queued = outcomes.some((o) => o.status === "queued" || o.status === "coalesced" || o.status === "steered");
       const result = { comment: created };
       result.run_started = queued;
       if (!queued) {
-        const reasons = outcomes.map((o) => o.reason_code).filter(Boolean);
+        const reasons = outcomes.map((o) => o.reason_code || o.status).filter(Boolean);
         result.run_reason = reasons.length ? reasons.join(", ") : "no_agent_triggered";
       }
       return result;
