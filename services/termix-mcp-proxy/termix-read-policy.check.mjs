@@ -4,6 +4,9 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, createPrivateKey } from "node:crypto";
 import { createRemoteJWKSet, SignJWT, exportJWK, importSPKI } from "jose";
@@ -59,7 +62,7 @@ const readOnlyTool = json({
   jsonrpc: "2.0",
   id: 4,
   method: "tools/call",
-  params: { name: "host_metrics", arguments: { host: "server-00" } },
+  params: { name: "storage_usage", arguments: { host: "server-00" } },
 });
 const writeTool = json({
   jsonrpc: "2.0",
@@ -118,6 +121,29 @@ describe("policy unit", () => {
     assert.doesNotThrow(() => inspectBody(READ_POLICY, Buffer.from(snippetCall)));
     assert.throws(() => inspectBody(READ_POLICY, Buffer.from(snippetWithExtraArg)), (e) => e.reason === "snippet_denied");
     assert.throws(() => inspectBody(READ_POLICY, Buffer.from(snippetWrongHost)), (e) => e.reason === "snippet_denied");
+  });
+
+  test("a snippet tool is pinned by tool, not by argument name", () => {
+    for (const args of [
+      { host: "other", script: "rm -rf /" },
+      { host: "h", Command: "rm -rf /" },
+      { snippet_id: "evil" },
+      {},
+    ]) {
+      const body = json({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "host_metrics", arguments: args } });
+      assert.throws(() => inspectBody(READ_POLICY, Buffer.from(body)), (e) => e instanceof DeniedError && e.reason === "snippet_denied");
+    }
+  });
+
+  test("loadPolicy fails on an invalid snippet entry", () => {
+    const tmp = path.join(os.tmpdir(), `rp-invalid-${Date.now()}.json`);
+    fs.writeFileSync(tmp, JSON.stringify({ tools: ["host_metrics"], snippets: [{ toolId: "host_metrics" }] }));
+    try {
+      const loaded = loadPolicy(tmp);
+      assert.equal(loaded.failed, true);
+    } finally {
+      fs.unlinkSync(tmp);
+    }
   });
 
   test("empty deny-everything policy (default manifest) blocks every tool call", () => {
@@ -291,6 +317,24 @@ describe("termix proxy: read gate", () => {
     const base = await makeProxy(t);
     const res = await call(base, { token: await signCf(), body: "{not json" });
     assert.equal(res.status, 403);
+    assert.equal(upstreamCalls.length, 0);
+  });
+
+  test("a malformed request URL returns 400 instead of crashing", async (t) => {
+    reset();
+    const base = await makeProxy(t);
+    const url = new URL(base);
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({ hostname: url.hostname, port: url.port, path: "//[", method: "POST", headers: { "content-type": "application/json" } }, (r) => {
+        let data = "";
+        r.on("data", (c) => (data += c));
+        r.on("end", () => resolve({ status: r.statusCode, body: data }));
+      });
+      req.on("error", reject);
+      req.write("{}");
+      req.end();
+    });
+    assert.equal(res.status, 400);
     assert.equal(upstreamCalls.length, 0);
   });
 });

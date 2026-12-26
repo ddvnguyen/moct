@@ -115,8 +115,10 @@ export function inspectMessage(policy, message) {
     // A tool that carries a snippet id or a free-form command in its
     // arguments must match one pinned (tool, snippet, host) combination
     // exactly — no extra or missing keys. A plain read call with neither
-    // key is a normal read and passes.
-    if ("snippetId" in args || "command" in args) {
+    // key is a normal read and passes. The pin applies to any tool that
+    // appears in the snippet list too, so a caller cannot skip the pin by
+    // omitting the snippet keys.
+    if ([...effective.snippets.values()].some((e) => e.toolId === toolId) || "snippetId" in args || "command" in args) {
       const pinned = resolveSnippet(effective, toolId, args);
       if (pinned === undefined) {
         throw new DeniedError(
@@ -236,11 +238,18 @@ export function loadPolicy(manifestPath) {
   const snippets = {};
   const entries = Array.isArray(manifest.snippets) ? manifest.snippets : [];
   for (const entry of entries) {
-    if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.toolId !== "string" || typeof entry.snippetId !== "string" || typeof entry.host !== "string") {
-      continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      const deny = createPolicy([], {});
+      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
     }
-    if (!entry.arguments || typeof entry.arguments !== "object") continue;
+    if (typeof entry.toolId !== "string" || typeof entry.snippetId !== "string" || typeof entry.host !== "string") {
+      const deny = createPolicy([], {});
+      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
+    }
+    if (!entry.arguments || typeof entry.arguments !== "object" || Array.isArray(entry.arguments)) {
+      const deny = createPolicy([], {});
+      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
+    }
     snippets[`${entry.toolId}\u0000${entry.snippetId}\u0000${entry.host}`] = {
       toolId: entry.toolId,
       snippetId: entry.snippetId,

@@ -87,7 +87,14 @@ export function createGatedHandler({ policy, factory, jwks, accessIssuer, access
   }
 
   return async function gatedHandler(req, res) {
-    const isMcpPost = req.method === "POST" && new URL(req.url, "http://proxy.invalid").pathname === "/mcp";
+    let isMcpPost;
+    try {
+      isMcpPost = req.method === "POST" && new URL(req.url, "http://proxy.invalid").pathname === "/mcp";
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Bad request\n");
+      return;
+    }
     // Authenticate first: the read policy and body buffering must never run
     // for an unauthenticated caller. Non-/mcp and non-POST requests are
     // authenticated by the factory (which also owns their 404/405 handling).
