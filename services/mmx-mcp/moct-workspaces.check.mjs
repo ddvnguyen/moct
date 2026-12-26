@@ -43,6 +43,7 @@ process.stdin.on("data", (d) => {
       content: [{ type: "text", text: JSON.stringify({
         workspace: process.env.MOCT_WORKSPACE_ID,
         expert: process.env.MOCT_EXPERT_ID,
+        teamToken: process.env.MOCT_TEAM_TOKEN || null,
         taskRef: process.env.MOCT_TASK_REF || null,
         args: req.params.arguments,
       }) }],
@@ -77,6 +78,8 @@ const child = spawn(process.execPath, ["server.mjs"], {
     MOCT_BASE_URL: "http://127.0.0.1:9",
     MOCT_EXPERT_ID: `multica:agent:${HOME_EXPERT}`,
     MOCT_EXPERT_IDS: JSON.stringify({ hydra: HYDRA_EXPERT }),
+    MOCT_TEAM_TOKEN: "home-team-token-0123456789abcdef",
+    MOCT_TEAM_TOKENS: JSON.stringify({ hydra: "hydra-team-token-0123456789abcdef" }),
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -126,17 +129,21 @@ test("MOCT calls route to each workspace's own process and never forward workspa
   const home = await callMoct({ q: "a" });
   assert.equal(home.workspace, "multica:ws:ws-1");
   assert.equal(home.expert, `multica:agent:${HOME_EXPERT}`);
+  assert.equal(home.teamToken, "home-team-token-0123456789abcdef");
   assert.deepEqual(home.args, { q: "a" });
 
   const hydra = await callMoct({ q: "b", workspace: "hydra" });
   assert.equal(hydra.workspace, "multica:ws:ws-2");
   assert.equal(hydra.expert, `multica:agent:${HYDRA_EXPERT}`);
+  assert.equal(hydra.teamToken, "hydra-team-token-0123456789abcdef");
   assert.deepEqual(hydra.args, { q: "b" });
 
   // a workspace without a MOCT_EXPERT_IDS entry falls back to MOCT_EXPERT_ID
+  // and, with no MOCT_TEAM_TOKENS entry, gets no team token (reads work, writes 401)
   const insights = await callMoct({ workspace: "Insights" });
   assert.equal(insights.workspace, "multica:ws:ws-3");
   assert.equal(insights.expert, `multica:agent:${HOME_EXPERT}`);
+  assert.equal(insights.teamToken, null);
 });
 
 test("an unknown workspace is a tool error, not an upstream call", async () => {

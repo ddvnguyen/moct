@@ -221,7 +221,31 @@ const MOCT_EXPERTS = (() => {
   return map;
 })();
 
-function moctTransport(workspaceId, expertId) {
+// MOCT team credentials (M-1167): every mutating /team/v1 call needs a bearer
+// token bound to the calling actor. Each workspace has its own Claude Arc agent
+// (MOCT_EXPERT_IDS), so tokens are per workspace too: MOCT_TEAM_TOKEN is the
+// home workspace's token and MOCT_TEAM_TOKENS maps other workspaces (slug or
+// id) to theirs. A workspace with no token still reads; its writes fail 401.
+const MOCT_TEAM_TOKENS = (() => {
+  const raw = (process.env.MOCT_TEAM_TOKENS || "").trim();
+  const map = new Map();
+  if (!raw) return map;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj)) if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), v.trim());
+      return map;
+    }
+  } catch { /* fall through to the warning */ }
+  console.error("warning: MOCT_TEAM_TOKENS must be a JSON object (workspace slug|id -> token); ignored");
+  return map;
+})();
+function moctTeamToken(ws) {
+  if (!ws) return process.env.MOCT_TEAM_TOKEN || "";
+  return MOCT_TEAM_TOKENS.get(String(ws.id || "").toLowerCase()) || MOCT_TEAM_TOKENS.get(String(ws.slug || "").toLowerCase()) || "";
+}
+
+function moctTransport(workspaceId, expertId, teamToken) {
   const home = !workspaceId;
   const env = {
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
@@ -229,6 +253,7 @@ function moctTransport(workspaceId, expertId) {
     MOCT_BASE_URL: process.env.MOCT_BASE_URL,
     MOCT_WORKSPACE_ID: workspaceId ? `multica:ws:${workspaceId}` : process.env.MOCT_WORKSPACE_ID || `multica:ws:${cfg.workspace}`,
     MOCT_EXPERT_ID: expertId || process.env.MOCT_EXPERT_ID,
+    ...(teamToken ? { MOCT_TEAM_TOKEN: teamToken } : {}),
     ...(home && process.env.MOCT_READ_EXPERT_ID ? { MOCT_READ_EXPERT_ID: process.env.MOCT_READ_EXPERT_ID } : {}),
     ...(home && process.env.MOCT_TASK_REF ? { MOCT_TASK_REF: process.env.MOCT_TASK_REF } : {}),
     ...(home && process.env.MOCT_CHANNEL_REF ? { MOCT_CHANNEL_REF: process.env.MOCT_CHANNEL_REF } : {}),
@@ -239,8 +264,9 @@ function moctTransport(workspaceId, expertId) {
 let moctHome = null;
 const moctByWs = new Map();
 if (MOCT_ENABLED) {
-  moctHome = new Upstream("moct", () => moctTransport());
+  moctHome = new Upstream("moct", () => moctTransport(undefined, undefined, moctTeamToken()));
   upstreams.push(moctHome);
+  if (!process.env.MOCT_TEAM_TOKEN) console.error("warning: MOCT_TEAM_TOKEN is unset; MOCT reads work, memory writes will fail with 401");
 }
 
 // The MOCT upstream for a workspace: home keeps the shared home process; any
@@ -252,7 +278,7 @@ function moctFor(ws) {
   let u = moctByWs.get(id);
   if (!u) {
     const expert = MOCT_EXPERTS.get(String(id).toLowerCase()) || MOCT_EXPERTS.get(String(ws.slug || "").toLowerCase()) || process.env.MOCT_EXPERT_ID;
-    u = new Upstream(`moct:${ws.slug || id}`, () => moctTransport(id, expert));
+    u = new Upstream(`moct:${ws.slug || id}`, () => moctTransport(id, expert, moctTeamToken(ws)));
     moctByWs.set(id, u);
   }
   return u;
