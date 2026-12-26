@@ -2,7 +2,9 @@
 //
 // One no-argument tool: basalt_health. It queries the Basalt server's public
 // /health endpoint and the OpenAI-compatible /v1/models endpoint over the
-// tailnet and reports version, model, loaded/loading state and max context.
+// tailnet and reports model, loaded/loading state and max context. Version and
+// VRAM reporting are deferred to M-1185 (live /health and /v1/models expose
+// no version field).
 // No mutations: it never starts, stops or swaps models. The tool-call canary
 // (a 1-shot tool-call smoke test) stays an operator script, not a Gemini tool,
 // because it spends GPU.
@@ -57,7 +59,7 @@ export async function basaltHealth() {
   } catch (err) {
     result.models_error = err.message;
   }
-  result.ok = Boolean(result.health && (result.health.status === "ok" || result.health.status === undefined));
+  result.ok = result.health?.status === "ok";
   // Surface a compact version/model summary when present.
   const health = result.health || {};
   const models = result.models || {};
@@ -78,7 +80,7 @@ export async function basaltHealth() {
 const TOOL_DEF = {
   name: "basalt_health",
   title: "Basalt health",
-  description: "Read-only Basalt (local LLM, basalt/qwen4-35b-a3b) health, version, loaded/loading state and available models (/v1/models) over the tailnet. No arguments. Never starts, stops or swaps models.",
+  description: "Read-only Basalt (local LLM, basalt/qwen4-35b-a3b) health, loaded/loading state and available models (/v1/models) over the tailnet. No arguments. Never starts, stops or swaps models.",
   inputSchema: obj(),
   annotations: RO,
 };
