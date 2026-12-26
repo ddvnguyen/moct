@@ -140,7 +140,15 @@ export const THREAD_TOOLS = [
       if (typeof a.parent_comment_id === "string" && a.parent_comment_id.trim()) payload.parent_id = a.parent_comment_id.trim();
       const headers = typeof a.idempotency_key === "string" && a.idempotency_key.trim() ? { "Idempotency-Key": a.idempotency_key.trim() } : {};
       const comment = await api("POST", `/api/issues/${enc(t.issue_id)}/comments`, payload, headers);
-      return { thread: shape(t), comment };
+      const outcomes = Array.isArray(comment?.trigger_outcomes) ? comment.trigger_outcomes : [];
+      const queued = outcomes.some((o) => o.status === "queued" || o.status === "coalesced" || o.status === "steered");
+      const result = { thread: shape(t), comment };
+      result.run_started = queued;
+      if (!queued) {
+        const reasons = outcomes.map((o) => o.reason_code || o.status).filter(Boolean);
+        result.run_reason = reasons.length ? reasons.join(", ") : "no_agent_triggered";
+      }
+      return result;
     },
   },
 ];
