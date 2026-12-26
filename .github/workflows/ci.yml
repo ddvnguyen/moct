@@ -69,3 +69,11 @@ jobs:
         run: |
           npm ci
           npm test
+
+      # services/termix-mcp-proxy has its own node --test suite (read-only
+      # gate, snippets, JWT ordering); root vitest does not run it.
+      - name: Test termix-mcp-proxy
+        working-directory: services/termix-mcp-proxy
+        run: |
+          npm ci
+          npm test

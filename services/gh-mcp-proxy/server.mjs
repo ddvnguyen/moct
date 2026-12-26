@@ -43,7 +43,7 @@ export const STRIP_RESPONSE_HEADERS = new Set([
 
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
 
-async function validateAccessJwt(req, { jwks, issuer, audiences }) {
+export async function validateAccessJwt(req, { jwks, issuer, audiences }) {
   const token = req.headers["cf-access-jwt-assertion"];
   if (typeof token !== "string" || !token) return false;
   try {

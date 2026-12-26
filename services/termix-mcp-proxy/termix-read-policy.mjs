@@ -108,21 +108,22 @@ export function inspectMessage(policy, message) {
     if (!effective.tools.has(toolId)) {
       throw new DeniedError(`tool "${toolId}" is not on the read-only allow-list`, "tool_denied");
     }
-    const pinned = resolveSnippet(effective, toolId, params.arguments);
-    // A tool that carries a snippet id in its arguments must be an exact
-    // (tool, snippet, host) triple; a tool without a snippet id is a normal
-    // read call and passes.
-    if (
-      params.arguments &&
-      typeof params.arguments === "object" &&
-      !Array.isArray(params.arguments) &&
-      "snippetId" in params.arguments &&
-      pinned === undefined
-    ) {
-      throw new DeniedError(
-        `snippet invocation for "${toolId}" is not on the fixed-combination list`,
-        "snippet_denied",
-      );
+    const args =
+      params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+        ? params.arguments
+        : {};
+    // A tool that carries a snippet id or a free-form command in its
+    // arguments must match one pinned (tool, snippet, host) combination
+    // exactly — no extra or missing keys. A plain read call with neither
+    // key is a normal read and passes.
+    if ("snippetId" in args || "command" in args) {
+      const pinned = resolveSnippet(effective, toolId, args);
+      if (pinned === undefined) {
+        throw new DeniedError(
+          `snippet invocation for "${toolId}" is not on the fixed-combination list`,
+          "snippet_denied",
+        );
+      }
     }
     return toolId;
   }
@@ -141,6 +142,16 @@ export function inspectMessage(policy, message) {
  * when (tool, snippet, host) is not on the fixed list. Arguments are
  * compared strictly (deep equality) so a client cannot swap a value in.
  */
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
+}
+
 export function resolveSnippet(policy, toolId, arguments_) {
   const args = arguments_ && typeof arguments_ === "object" && !Array.isArray(arguments_)
     ? arguments_
@@ -150,9 +161,7 @@ export function resolveSnippet(policy, toolId, arguments_) {
     if (args.host !== entry.host) continue;
     if (args.snippetId !== entry.snippetId) continue;
     const pinned = entry.arguments ?? {};
-    if (JSON.stringify(pinned) !== JSON.stringify(pickKeys(args, Object.keys(pinned)))) {
-      continue;
-    }
+    if (!deepEqual(pinned, args)) continue;
     return pinned;
   }
   return undefined;
@@ -179,13 +188,12 @@ export function inspectBody(policy, body) {
     throw new DeniedError("body is not valid JSON", "invalid_json");
   }
   if (Array.isArray(parsed)) {
-    if (parsed.length === 0) throw new DeniedError("empty JSON-RPC batch is rejected", "batch_rejected");
-    if (parsed.length > 1) throw new DeniedError("JSON-RPC batches are rejected by the read-only proxy", "batch_rejected");
-    parsed = parsed[0];
+    throw new DeniedError("JSON-RPC batches are rejected by the read-only proxy", "batch_rejected");
   }
-  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-    inspectMessage(policy, parsed);
+  if (parsed === null || typeof parsed !== "object") {
+    throw new DeniedError("JSON-RPC message must be an object", "invalid_message");
   }
+  inspectMessage(policy, parsed);
   return body;
 }
 

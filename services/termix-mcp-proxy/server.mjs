@@ -21,12 +21,12 @@ import { Readable } from "node:stream";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createRemoteJWKSet } from "jose";
-import { createProxyServer } from "../gh-mcp-proxy/server.mjs";
+import { createProxyServer, validateAccessJwt } from "../gh-mcp-proxy/server.mjs";
 import { loadPolicy, inspectBody, DeniedError } from "./termix-read-policy.mjs";
 
 export const DEFAULT_POLICY_MANIFEST = "/etc/termix-mcp-proxy/read-policy.json";
 export const DEFAULT_KEY_FILE = "/etc/termix-mcp-proxy/api-key";
-export const DEFAULT_UPSTREAM = "http://127.0.0.1:8095/plugin-api/operations-center/mcp";
+export const DEFAULT_UPSTREAM = "http://100.108.233.103:8095/plugin-api/operations-center/mcp";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
 function readUpstreamToken(keyFile) {
@@ -78,7 +78,7 @@ function readBody(req, limit = MAX_BODY_BYTES) {
  *
  * @param {{ policy: object, factory: (req: http.IncomingMessage, res: http.ServerResponse) => void }} options
  */
-export function createGatedHandler({ policy, factory }) {
+export function createGatedHandler({ policy, factory, jwks, accessIssuer, accessAudiences }) {
   if (!policy || typeof policy.inspect !== "function") {
     throw new Error("createGatedHandler requires a read policy");
   }
@@ -88,6 +88,18 @@ export function createGatedHandler({ policy, factory }) {
 
   return async function gatedHandler(req, res) {
     const isMcpPost = req.method === "POST" && new URL(req.url, "http://proxy.invalid").pathname === "/mcp";
+    // Authenticate first: the read policy and body buffering must never run
+    // for an unauthenticated caller. Non-/mcp and non-POST requests are
+    // authenticated by the factory (which also owns their 404/405 handling).
+    if (isMcpPost) {
+      const ok = await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences });
+      if (!ok) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("Cloudflare Access sign-in required\n");
+        return;
+      }
+    }
+
     if (!isMcpPost) {
       // GET (SSE), DELETE, non-/mcp paths: the factory's behaviour, unchanged.
       factory(req, res);
@@ -156,7 +168,13 @@ export function createTermixProxyServer(options) {
   });
   // The factory returns an http.Server whose listener is its handler.
   const factoryHandler = factory.listeners("request")[0];
-  return http.createServer(createGatedHandler({ policy, factory: factoryHandler }));
+  return http.createServer(createGatedHandler({
+    policy,
+    factory: factoryHandler,
+    jwks,
+    accessIssuer,
+    accessAudiences,
+  }));
 }
 
 export async function readPolicyFromEnv() {
