@@ -232,11 +232,22 @@ export function loadPolicy(manifestPath) {
     const deny = createPolicy([], {});
     return { failed: true, error: "read policy manifest must be an object", policy: deny };
   }
-  const tools = Array.isArray(manifest.tools)
-    ? manifest.tools.filter((t) => typeof t === "string")
-    : [];
+  // Fail closed on a malformed manifest SHAPE, not just malformed entries:
+  // a non-array `snippets` (e.g. a single object) used to load as "no
+  // snippets" with `failed: false`, which let snippet tools pass the pin
+  // check with ANY arguments (M-1188 review gap). Same for `tools`. An
+  // empty array is still a valid deny-all state; a wrong shape is an error.
+  if (!Array.isArray(manifest.tools)) {
+    const deny = createPolicy([], {});
+    return { failed: true, error: "read policy manifest tools must be an array", policy: deny };
+  }
+  if (!Array.isArray(manifest.snippets)) {
+    const deny = createPolicy([], {});
+    return { failed: true, error: "read policy manifest snippets must be an array", policy: deny };
+  }
+  const tools = manifest.tools.filter((t) => typeof t === "string");
   const snippets = {};
-  const entries = Array.isArray(manifest.snippets) ? manifest.snippets : [];
+  const entries = manifest.snippets;
   for (const entry of entries) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       const deny = createPolicy([], {});
