@@ -15,9 +15,11 @@ import {
   MemoryError,
   type MemoryActor,
   type MemoryRecord,
+  type MemoryVersion,
   type NoteInput,
 } from "../../src/team-room/memory.js";
 import { startHarness } from "./http-harness.js";
+import { parseTeamTokens } from "../../src/surfaces/http/team-auth.js";
 
 const dirs: string[] = [];
 const repos: TursoRepository[] = [];
@@ -803,43 +805,82 @@ describe("team memory — usage", () => {
 });
 
 describe("team memory — HTTP surface", () => {
-  const json = (method: string, body: unknown): RequestInit => ({
+  const HUMAN_TOKEN = "human-token-0123456789abcdef0123456789";
+  const ALICE_TOKEN = "alice-token-0123456789abcdef0123456789";
+  const LEAD_TOKEN = "lead-token-0123456789abcdef01234567890";
+  const HTTP_HUMAN: MemoryActor = { kind: "human", id: "multica:user:11111111-1111-4111-8111-111111111111" };
+  const HTTP_ALICE: MemoryActor = { kind: "member", id: "multica:agent:22222222-2222-4222-8222-222222222222" };
+  const HTTP_LEAD: MemoryActor = { kind: "member", id: "multica:agent:33333333-3333-4333-8333-333333333333" };
+  const HTTP_TOKENS = parseTeamTokens(
+    JSON.stringify({
+      [HUMAN_TOKEN]: { kind: "human", id: HTTP_HUMAN.id, isOwner: true },
+      [ALICE_TOKEN]: { kind: "member", id: HTTP_ALICE.id },
+      [LEAD_TOKEN]: { kind: "member", id: HTTP_LEAD.id },
+    }),
+  );
+  const auth = (token: string): Record<string, string> => ({ authorization: `Bearer ${token}` });
+  const json = (method: string, body: unknown, token?: string): RequestInit => ({
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(token === undefined ? {} : auth(token)) },
     body: JSON.stringify(body),
   });
 
   it("notes, searches, gets, patches, widens and lists versions", async () => {
-    const h = await startHarness();
-    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [LEAD.id], actor: HUMAN }));
-    const created = await h.request("/team/v1/memory", json("POST", { ...convention("http convention"), actor: ALICE }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    // A spoofed body actor is ignored: the record belongs to the credential.
+    const created = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("http convention"), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
     expect(created.status).toBe(201);
     const { record } = (await created.json()) as { record: MemoryRecord };
-    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${ALICE.id}&channels=${CH}`);
+    expect(record.authorKind).toBe("member");
+    expect(record.authorId).toBe(HTTP_ALICE.id);
+    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
     expect(((await search.json()) as { total: number }).total).toBe(1);
-    const got = await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${BOB.id}`, json("POST", { ids: [record.id] }));
-    expect(await got.json()).toMatchObject({ records: [], missing: [record.id] });
-    const patched = await h.request(`/team/v1/memory/${record.id}?workspaceId=${WS}`, json("PATCH", { baseVersion: 1, body: "revised", actor: ALICE }));
+    const got = await h.request(
+      `/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+      json("POST", { ids: [record.id] }),
+    );
+    expect(got.status).toBe(200);
+    expect(await got.json()).toMatchObject({ records: [expect.objectContaining({ id: record.id })], missing: [] });
+    const patched = await h.request(
+      `/team/v1/memory/${record.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 1, body: "revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
     expect(patched.status).toBe(200);
-    const widened = await h.request(`/team/v1/memory/${record.id}/widen?workspaceId=${WS}`, json("POST", { to: homes.team, baseVersion: 2, actor: LEAD }));
+    const widened = await h.request(
+      `/team/v1/memory/${record.id}/widen?workspaceId=${WS}`,
+      json("POST", { to: homes.team, baseVersion: 2, actor: HTTP_HUMAN }, LEAD_TOKEN),
+    );
     expect(await widened.json()).toMatchObject({ home: homes.team, version: 3 });
-    const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions?workspaceId=${WS}`)).json()) as { versions: unknown[] };
+    const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions?workspaceId=${WS}`)).json()) as { versions: MemoryVersion[] };
     expect(versions.versions).toHaveLength(3);
+    expect(versions.versions[0]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
+    expect(versions.versions[1]).toMatchObject({ actorKind: "member", actorId: HTTP_ALICE.id });
   });
 
   it("maps refusals to their status, stable code and details", async () => {
-    const h = await startHarness();
-    const secret = await h.request("/team/v1/memory", json("POST", { ...convention(`sk-${"a1B2".repeat(8)}`), actor: ALICE }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const secret = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention(`sk-${"a1B2".repeat(8)}`), actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
     expect(secret.status).toBe(422);
     expect(await secret.json()).toMatchObject({ ok: false, code: "SECRET_DETECTED" });
-    const purge = await h.request(`/team/v1/memory/mem_x/purge?workspaceId=${WS}`, json("POST", { actor: ALICE }));
+    const purge = await h.request(`/team/v1/memory/mem_x/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_ALICE }, ALICE_TOKEN));
+    expect(purge.status).toBe(403);
     expect(await purge.json()).toMatchObject({ code: "HUMAN_ONLY" });
-    const workerTask = await h.request("/team/v1/memory", json("POST", { ...task(), actor: ALICE }));
+    const workerTask = await h.request("/team/v1/memory", json("POST", { ...task(), actor: HTTP_ALICE }, ALICE_TOKEN));
     expect(workerTask.status).toBe(403);
     expect(await workerTask.json()).toMatchObject({ code: "SCOPE_FORBIDDEN" });
-    await h.request("/team/v1/memory", json("POST", { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HUMAN }));
-    await h.request("/team/v1/memory", json("POST", { ...rule("http beta", homes.channel, { body: big(2) }), actor: HUMAN }));
-    const full = await h.request("/team/v1/memory", json("POST", { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HUMAN }));
+    await h.request("/team/v1/memory", json("POST", { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    await h.request("/team/v1/memory", json("POST", { ...rule("http beta", homes.channel, { body: big(2) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    const full = await h.request("/team/v1/memory", json("POST", { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
     expect(full.status).toBe(409);
     expect(await full.json()).toMatchObject({ code: "BUDGET_FULL", details: { capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS } });
     expect((await h.get("/team/v1/memory?workspaceId=ws-1")).status).toBe(400);
@@ -847,10 +888,13 @@ describe("team memory — HTTP surface", () => {
   });
 
   it("serves settings, injection and the rule feed", async () => {
-    const h = await startHarness();
-    const put = await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HUMAN }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const put = await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { injectLayerTokens: 1200, actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
     expect(await put.json()).toMatchObject({ injectLayerTokens: 1200, expertApproval: "required", orchestrators: [] });
-    const inj = await h.get(`/team/v1/memory/inject?expertId=${ALICE.id}&workspaceId=${WS}`);
+    const inj = await h.get(`/team/v1/memory/inject?expertId=${HTTP_ALICE.id}&workspaceId=${WS}`);
     expect(await inj.json()).toMatchObject({ layerTokens: 1200, entries: [] });
     expect(await (await h.get(`/team/v1/memory/rule-feed?workspaceId=${WS}`)).json()).toEqual({ versions: [] });
     expect(await (await h.get(`/team/v1/memory/usage?workspaceId=${WS}`)).json()).toEqual({
@@ -861,5 +905,118 @@ describe("team memory — HTTP surface", () => {
     });
     expect((await h.get("/team/v1/memory/usage")).status).toBe(400);
     expect((await h.request(`/team/v1/memory/usage?workspaceId=${WS}`, { method: "POST" })).status).toBe(405);
+  });
+
+  it("rejects unauthenticated human-claim mutations with 401 and leaves state unchanged", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const created = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("keep me"), actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
+    expect(created.status).toBe(201);
+    const { record } = (await created.json()) as { record: MemoryRecord };
+
+    const unauth = [
+      await h.request("/team/v1/memory", json("POST", { ...convention("spoof"), actor: HTTP_HUMAN })),
+      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}?workspaceId=${WS}`, json("PATCH", { baseVersion: 1, body: "hacked", actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/widen?workspaceId=${WS}`, json("POST", { to: homes.team, baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/retract?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN })),
+      await h.request("/team/v1/memory", json("POST", { ...convention("wrong token"), actor: HTTP_HUMAN }, "x".repeat(40))),
+      await h.request("/team/v1/memory", {
+        ...json("POST", { ...convention("basic auth"), actor: HTTP_HUMAN }),
+        headers: { "content-type": "application/json", authorization: `Basic ${ALICE_TOKEN}` },
+      }),
+    ];
+    for (const res of unauth) {
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+    }
+    const after = (await (
+      await h.get(`/team/v1/memory/${record.id}?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)
+    ).json()) as MemoryRecord;
+    expect(after).toMatchObject({ title: "keep me", body: "keep me — body", version: 1, status: "active" });
+    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({
+      expertApproval: "required",
+      orchestrators: [],
+      injectLayerTokens: 1000,
+    });
+    // Reads stay open: search and the POST read route both answer 200 without a token.
+    expect((await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)).status).toBe(200);
+    expect(
+      (await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`, json("POST", { ids: [record.id] }))).status,
+    ).toBe(200);
+  });
+
+  it("derives human-only verbs from the credential, never from a body actor claiming human", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    // A member note claiming human is recorded as the member.
+    const memberNote = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("member convention"), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(memberNote.status).toBe(201);
+    const { record: memberRecord } = (await memberNote.json()) as { record: MemoryRecord };
+    expect(memberRecord.authorId).toBe(HTTP_ALICE.id);
+    // A team rule from a member waits for the human.
+    const ruleRes = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...rule("member team rule", homes.team), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(ruleRes.status).toBe(201);
+    const { record: ruleRecord } = (await ruleRes.json()) as { record: MemoryRecord };
+    expect(ruleRecord.status).toBe("pending");
+
+    // Member credential + body actor.kind=human: human-only verbs answer 403 HUMAN_ONLY.
+    const memberWrites = [
+      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN }, LEAD_TOKEN)),
+    ];
+    for (const res of memberWrites) {
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: "HUMAN_ONLY" });
+    }
+    expect(await (await h.get(`/team/v1/memory/${ruleRecord.id}?workspaceId=${WS}`)).json()).toMatchObject({
+      status: "pending",
+      version: 1,
+    });
+    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({ injectLayerTokens: 1000 });
+
+    // A member editing its own record is recorded under the credential's member id.
+    const patched = await h.request(
+      `/team/v1/memory/${memberRecord.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 1, body: "member revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(patched.status).toBe(200);
+    const versions = (await (await h.get(`/team/v1/memory/${memberRecord.id}/versions?workspaceId=${WS}`)).json()) as {
+      versions: MemoryVersion[];
+    };
+    expect(versions.versions[0]).toMatchObject({ action: "edit", actorKind: "member", actorId: HTTP_ALICE.id });
+
+    // The human credential with a spoofed member body actor records the human and passes requireHuman.
+    const humanNote = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("owner convention"), actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
+    expect(humanNote.status).toBe(201);
+    expect(((await humanNote.json()) as { record: MemoryRecord }).record).toMatchObject({
+      authorKind: "human",
+      authorId: HTTP_HUMAN.id,
+    });
+    const approved = await h.request(
+      `/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`,
+      json("POST", { baseVersion: 1, actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
+    expect(approved.status).toBe(200);
+    expect(await approved.json()).toMatchObject({ status: "active", version: 2 });
   });
 });
