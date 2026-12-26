@@ -3,6 +3,7 @@
 One MCP endpoint (`POST /mmx/mcp` and legacy `POST /mcp`, stateless streamable HTTP) for Claude Duet, Claude Code, Gemini CLI and dsh (DeepSeek Harness):
 
 - **Status** (read only, local): `status_summary`, `machines`, `agents`, `open_tasks`, `active_runs`, `task_usage`
+- **Basalt** (read only, local): `basalt_health` (Basalt health/loaded-loading state and models over the tailnet; no arguments). Version and VRAM reporting are deferred to M-1185 (live `/health` and `/v1/models` expose no version field).
 - **Multica reads**: the read-only tools of Multica's `/mcp` gateway, passed through with the owner PAT (search, list/get issues, docs, agents, members)
 - **Multica writes** (`create_issue`, `update_issue`, `add_comment`, `create_doc`, `edit_doc`): served here over the REST API with a `mag_` agent token (M-983), so they are recorded as the Claude Arc agent, not the Owner. The gateway's own write tools are never exposed, and a write never falls back to the owner PAT: with a missing, invalid, expired or revoked agent token it fails with a clear error
 - **Threads** (`thread_list`, `thread_read`, `thread_post`, M-1125): the MMX Workspace thread and Project threads (M-1062). A thread is a hidden backing issue found through `GET /api/workspaces/{id}/mmx/threads/resolve` (404 while Multica's `mmx_threads` flag is off); reads and posts use the same `mag_` agent token, so a post shows as Claude Arc, never the owner. A post cannot start an agent run: Multica only lets an owner/admin member trigger agents in a thread.
@@ -34,6 +35,7 @@ Not included: `multica askplan-mcp` (`ask`, `plan`), which only works inside a r
 | `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` | Cloudflare Access issuer URL and application AUD tag(s). `<ACCESS_AUD>` may be comma-separated when more than one Access app fronts the process. Required unless `HOST` is loopback |
 | `MMX_CLIENT_TOKENS` | Optional. JSON object, client name -> bearer token (32+ characters), e.g. `{"dsh":"..."}`. For tailnet clients that cannot do Access sign-in: dsh connects to `http://100.108.233.103:8794/mcp` with Authentication **Bearer token**. Such a client gets every tool, recorded as Claude Arc. Off when unset |
 | `HOST`, `PORT` | Default `127.0.0.1:8794` |
+| `BASALT_URL`, `BASALT_API_KEY`, `BASALT_TIMEOUT_MS` | Basalt read-only tool. `BASALT_URL` base URL of the Basalt server (default `http://127.0.0.1:8085`; from `ctrl-mcp` use `http://100.127.245.31:8085`). Optional bearer token for `/v1/models`. Version and VRAM reporting deferred to M-1185. |
 
 `GET /healthz` (also `/mmx/healthz`) is unauthenticated and only says the process is up.
 
