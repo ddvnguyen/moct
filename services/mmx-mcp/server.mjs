@@ -26,6 +26,7 @@ import * as threads from "./threads.mjs";
 import * as wsTools from "./workspace-tools.mjs";
 import * as contextTools from "./context-tools.mjs";
 import * as control from "./control.mjs";
+import * as basalt from "./basalt.mjs";
 import * as admin from "./admin.mjs";
 import { iconFile, iconEntries } from "./icons.mjs";
 import { withWorkspace, resolveWorkspace, WorkspaceError, gatewayUrlProblem } from "./workspaces.mjs";
@@ -268,6 +269,7 @@ async function toolTable() {
   const table = new Map();
   for (const t of wsTools.WORKSPACE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   for (const t0 of STATUS_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of basalt.BASALT_TOOLS) { table.set(t0.def.name, { def: t0.def, call: async (a) => { try { const data = await t0.run(a); return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data }; } catch (err) { return { content: [{ type: "text", text: `internal error: ${err.message}` }], isError: true }; } } }); }
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
   for (const t0 of writes.WRITE_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
