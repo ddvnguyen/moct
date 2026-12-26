@@ -2166,9 +2166,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         # gate) must not be auto-resumed by the partial-stop/idle paths.
         lease_expired = False
         if newest:
-            _st = (newest.get("status") or "").lower()
-            _er = (newest.get("error") or "").lower()
-            if "lease_expired" in _st or "lease expired" in _er:
+            # M-1192: match the canonical failure_reason, not free-form error text.
+            _fr = (newest.get("failure_reason") or "").lower()
+            if _fr == "lease_expired_no_extension":
                 lease_expired = True
         fcs, fa, cmins, c_until = (None, None, None, None)
         if newest_failed:
