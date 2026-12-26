@@ -17,12 +17,12 @@
  * Visibility tags are team / channel / task / expert; repo / branch tags only
  * describe. `home` is the narrowest visibility tag (task < channel < team).
  *
- * The backend has no auth (loopback). It cannot tell a human from a model, so the
- * caller asserts `actor` and the reader's scope; the plugin is the trust boundary
- * and fills both from the session, never from model input. What this store
- * enforces: type and home shape, who may write what (human, orchestrator,
- * worker), approval, the per-home always-load cap, and that every read is
- * filtered by the scope the caller names.
+ * The store itself takes `actor` from its caller; the HTTP surface derives it
+ * from the caller's bearer credential (team-auth.ts, M-1167), never from the
+ * request body, and the plugin fills it from the session for MCP tools. What
+ * this store enforces: type and home shape, who may write what (human,
+ * orchestrator, worker), approval, the per-home always-load cap, and that every
+ * read is filtered by the scope the caller names.
  */
 import { randomUUID } from "node:crypto";
 import type { TeamDb } from "../store/team-db.js";
@@ -172,7 +172,7 @@ export interface MemoryVersion {
 /** A refusal with a stable code the client can branch on. */
 export class MemoryError extends Error {
   constructor(
-    readonly status: 400 | 403 | 404 | 409 | 422,
+    readonly status: 400 | 401 | 403 | 404 | 409 | 422,
     readonly code: string,
     message: string,
     readonly details?: Record<string, unknown>,

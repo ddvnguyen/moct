@@ -188,9 +188,15 @@ Rules the store enforces (`src/team-room/memory.ts`):
 - **Scope.** Every read is filtered by the scope the caller names (Workspace,
   expert, Channels, Tasks, or `all` for orchestrators), so a read never crosses
   into another Workspace or a Channel or Task outside the scope. `memory_get`
-  answers an invisible, unknown or purged id in `missing`. The backend has no auth
-  on loopback: the caller asserts `actor` and scope, and the plugin is the trust
-  boundary that fills both from the session.
+  answers an invisible, unknown or purged id in `missing`. HTTP reads stay open
+  on loopback and the caller names the reader's scope. HTTP mutations derive the
+  actor from the caller's bearer credential in `MOCT_TEAM_TOKENS` (M-1167),
+  never from the body: a missing or invalid credential answers 401, a member
+  credential on a human-only verb answers 403 `HUMAN_ONLY`. Unset or malformed
+  `MOCT_TEAM_TOKENS` fails closed (every mutation 401, reads open);
+  `MOCT_TEAM_TOKENS_FILE` points at a 0600 file with the same JSON and, when
+  set, is the only source. The MCP
+  tools fill `actor` from the plugin session, which is the trust boundary there.
 - **Roles.** The human; orchestrators (the `orchestrators` setting) with full
   access; workers. `task` and `branch` records are kept by orchestrators only.
   A worker changes only its own records, writes only its own `how_to_work`, and
@@ -243,18 +249,24 @@ still holds the text. Delete or re-take those copies to finish removal.
 
 ### Routes (loopback, additive)
 
+Reads (GET, and the POST read routes `POST /memory/get`) need no credential.
+Mutations need `Authorization: Bearer <token>` from `MOCT_TEAM_TOKENS`; the
+actor recorded is the credential's, and any `actor` in the body is ignored.
+`POST /team/v1/presence/heartbeat` is likewise credential-derived: `actorRef`
+is the credential's actor id and `isOwner` is the credential's flag.
+
 - `GET /team/v1/memory?workspaceId=&expertId=&channels=&tasks=&all=1&q=&types=&homes=&status=&limit=&cursor=` — search (not a citation)
-- `POST /team/v1/memory` — note (create, supersede, or task/branch upsert)
+- `POST /team/v1/memory` — note (create, supersede, or task/branch upsert) — credential
 - `POST /team/v1/memory/get?workspaceId=&expertId=&channels=&tasks=&all=1` with `{ids}` — get (a citation)
-- `GET|PATCH /team/v1/memory/:id[?workspaceId=]` — read, or one change (text, `pinned` or `priority`); with a workspace, a foreign-workspace id is 404
+- `GET|PATCH /team/v1/memory/:id[?workspaceId=]` — read, or one change (text, `pinned` or `priority`); with a workspace, a foreign-workspace id is 404 — PATCH needs a credential
 - `GET /team/v1/memory/:id/versions[?workspaceId=]` — same scoping
-- `POST /team/v1/memory/:id/{widen|approve|retract|restore|purge}[?workspaceId=]` — same scoping
-- `GET|PUT /team/v1/memory/settings`
+- `POST /team/v1/memory/:id/{widen|approve|retract|restore|purge}[?workspaceId=]` — same scoping — credential
+- `GET|PUT /team/v1/memory/settings` — PUT needs a human credential
 - `GET /team/v1/memory/inject?expertId=&workspaceId=&channelRef=&taskRef=&layerTokens=`
 - `GET /team/v1/memory/rule-feed?workspaceId=&limit=`
 - `GET /team/v1/memory/usage?workspaceId=` — each home's always-load use against the cap, with the `injectLayerTokens` bounds (read-only, not a citation). Every home is one workspace's, expert homes included; the cap is enforced per workspace.
 
-Refusals answer `{ok:false, code, error[, details]}` with status 400, 403, 404, 409 or 422.
+Refusals answer `{ok:false, code, error[, details]}` with status 400, 401, 403, 404, 409 or 422.
 
 Rollback: a v8 build on a v9 `fleet.db` ignores the `owner_workspace_id`
 columns and keeps enforcing v8 visibility (null-workspace expert rows visible

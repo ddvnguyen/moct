@@ -1,7 +1,9 @@
 /**
- * /team/v1 — the Team Room HTTP surface (contract v0.3 §2). Loopback only, no
- * auth (human decision: "no auth need for now"). Every route is additive: the
- * Python /tools, /resources and /config surfaces are untouched.
+ * /team/v1 — the Team Room HTTP surface (contract v0.3 §2). Loopback only.
+ * Mutating memory routes and POST /presence/heartbeat derive the actor from the
+ * bearer credential in MOCT_TEAM_TOKENS (team-auth.ts); reads and the other
+ * team-room routes stay open. Every route is additive: the Python /tools,
+ * /resources and /config surfaces are untouched.
  *
  * Validation failures answer 400 with {ok:false,error}. Conflicts answer 409
  * with {ok:false,error,code}, and the code is stable so the client can branch on it.
@@ -11,6 +13,7 @@ import { sendJson } from "./responses.js";
 import { TeamRoomStore, type OperationRecord, type SessionRunRow, type SummaryRow } from "../../team-room/store.js";
 import { SCHEMA_VERSION } from "../../store/schema.js";
 import { routeMemory } from "./team-memory.js";
+import { sendTeamUnauthorized, type TeamTokenRegistry } from "./team-auth.js";
 
 export const TEAM_PREFIX = "/team/v1";
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -44,13 +47,6 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 function requireString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new BadRequest(`${field} is required`);
-  }
-  return value;
-}
-
-function requireBoolean(value: unknown, field: string): boolean {
-  if (typeof value !== "boolean") {
-    throw new BadRequest(`${field} must be a boolean`);
   }
   return value;
 }
@@ -153,13 +149,14 @@ export async function routeTeam(
   req: IncomingMessage,
   res: ServerResponse,
   team: TeamRoomStore,
+  teamTokens: TeamTokenRegistry,
   url: URL,
 ): Promise<boolean> {
   const path = url.pathname.slice(TEAM_PREFIX.length);
   if (!url.pathname.startsWith(`${TEAM_PREFIX}/`) && url.pathname !== TEAM_PREFIX) return false;
   const method = req.method ?? "GET";
   try {
-    await dispatch(req, res, team, url, path, method);
+    await dispatch(req, res, team, teamTokens, url, path, method);
   } catch (exc) {
     fail(res, exc);
   }
@@ -170,6 +167,7 @@ async function dispatch(
   req: IncomingMessage,
   res: ServerResponse,
   team: TeamRoomStore,
+  teamTokens: TeamTokenRegistry,
   url: URL,
   path: string,
   method: string,
@@ -224,14 +222,17 @@ async function dispatch(
 
   if (path === "/presence/heartbeat") {
     if (method !== "POST") return methodNotAllowed(res);
+    const principal = teamTokens.authenticate(req.headers.authorization);
+    if (principal === null) return sendTeamUnauthorized(res);
     const body = await readJsonBody(req);
     if (!isPlainObject(body)) throw new BadRequest("body must be a JSON object");
+    // actorRef and isOwner come from the credential, never from the body.
     const result = await team.presence.recordHeartbeat({
       workspaceId: requireString(body["workspaceId"], "workspaceId"),
-      actorRef: requireString(body["actorRef"], "actorRef"),
+      actorRef: principal.actor.id,
       clientId: requireString(body["clientId"], "clientId"),
       surface: requireString(body["surface"], "surface"),
-      isOwner: requireBoolean(body["isOwner"], "isOwner"),
+      isOwner: principal.isOwner,
     });
     return sendJson(res, 200, { ok: true, ...result });
   }
@@ -245,7 +246,7 @@ async function dispatch(
     return sendJson(res, 200, { ok: true, ...result });
   }
 
-  if (await routeMemory(req, res, team.memory, url, path, method, () => readJsonBody(req))) return;
+  if (await routeMemory(req, res, team.memory, teamTokens, url, path, method, () => readJsonBody(req))) return;
 
   if (path.startsWith("/thread-summaries/")) {
     const threadRef = decodeURIComponent(path.slice("/thread-summaries/".length));

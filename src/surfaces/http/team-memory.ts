@@ -1,8 +1,9 @@
 /**
- * /team/v1/memory — team memory over HTTP (schema v8). Same loopback, no-auth
- * surface as the rest of /team/v1: the caller asserts `actor` and the reader's
- * scope, and the plugin is the trust boundary that must never let a model pick
- * its own actor, home or scope.
+ * /team/v1/memory — team memory over HTTP (schema v8). Reads are open (loopback
+ * and unauthenticated, the caller names the reader's scope). Every mutation
+ * derives its actor from the bearer credential in `MOCT_TEAM_TOKENS`
+ * (team-auth.ts) and ignores any `actor` in the body; a missing or invalid
+ * credential answers 401 before the body is read.
  *
  * Refusals answer {ok:false,code,error[,details]} with the MemoryError status;
  * the code is stable so the client can branch on it. Human-only verbs (restore,
@@ -10,6 +11,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sendJson } from "./responses.js";
+import { sendTeamUnauthorized, type TeamTokenRegistry } from "./team-auth.js";
 import {
   MEMORY_HOMES,
   MEMORY_STATUSES,
@@ -63,12 +65,6 @@ function optBool(value: unknown, field: string): boolean | undefined {
   return value;
 }
 
-function parseActor(value: unknown): MemoryActor {
-  const actor = asObject(value ?? null);
-  if (actor["kind"] !== "human" && actor["kind"] !== "member") throw invalid("actor.kind must be human or member");
-  return { kind: actor["kind"], id: reqString(actor["id"], "actor.id") };
-}
-
 function csv(raw: string | null): string[] {
   return raw === null || raw === "" ? [] : raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
 }
@@ -117,6 +113,20 @@ function parseScope(query: URLSearchParams, opts: { expertRequired?: boolean } =
 const RECORD_VERBS = new Set(["widen", "approve", "retract", "restore", "purge"]);
 
 /**
+ * Explicit mutation allowlist. Reads stay open, including the POST read routes
+ * (`POST /memory/get`). Keep in sync with the dispatch branches below.
+ */
+function isMemoryMutation(path: string, method: string): boolean {
+  if (path === "/memory") return method === "POST";
+  if (path === "/memory/settings") return method === "PUT";
+  if (!path.startsWith("/memory/")) return false;
+  const parts = path.slice("/memory/".length).split("/");
+  if (parts.length === 1) return method === "PATCH";
+  if (parts.length === 2 && RECORD_VERBS.has(parts[1] ?? "")) return method === "POST";
+  return false;
+}
+
+/**
  * Handles every path under /memory. `path` is relative to /team/v1. Returns
  * false when the path is not a memory route.
  */
@@ -124,6 +134,7 @@ export async function routeMemory(
   req: IncomingMessage,
   res: ServerResponse,
   memory: TeamMemoryStore,
+  teamTokens: TeamTokenRegistry,
   url: URL,
   path: string,
   method: string,
@@ -131,7 +142,7 @@ export async function routeMemory(
 ): Promise<boolean> {
   if (path !== "/memory" && !path.startsWith("/memory/")) return false;
   try {
-    await dispatch(res, memory, url, path, method, readBody);
+    await dispatch(req, res, memory, teamTokens, url, path, method, readBody);
   } catch (exc) {
     if (!(exc instanceof MemoryError)) throw exc;
     sendJson(res, exc.status, { ok: false, code: exc.code, error: exc.message, ...(exc.details ? { details: exc.details } : {}) });
@@ -140,14 +151,25 @@ export async function routeMemory(
 }
 
 async function dispatch(
+  req: IncomingMessage,
   res: ServerResponse,
   memory: TeamMemoryStore,
+  teamTokens: TeamTokenRegistry,
   url: URL,
   path: string,
   method: string,
   readBody: () => Promise<unknown>,
 ): Promise<void> {
   const query = url.searchParams;
+  const principal = isMemoryMutation(path, method) ? teamTokens.authenticate(req.headers.authorization) : null;
+  if (isMemoryMutation(path, method) && principal === null) {
+    sendTeamUnauthorized(res);
+    return;
+  }
+  const actorOf = (): MemoryActor => {
+    if (principal === null) throw new MemoryError(401, "UNAUTHORIZED", "missing or invalid team credential");
+    return principal.actor;
+  };
 
   if (path === "/memory") {
     if (method === "GET") {
@@ -180,7 +202,7 @@ async function dispatch(
         confirmNew: optBool(body["confirmNew"], "confirmNew"),
         supersedes: optString(body["supersedes"], "supersedes") ?? null,
         supersedesVersion: optVersion(body["supersedesVersion"], "supersedesVersion"),
-        actor: parseActor(body["actor"]),
+        actor: actorOf(),
       });
       // 200 when nothing was written (near matches held it back, or an unchanged upsert).
       const created = result.record !== null && result.upsert !== "unchanged";
@@ -208,7 +230,7 @@ async function dispatch(
           expertApproval: body["expertApproval"],
           orchestrators: body["orchestrators"],
           injectLayerTokens: body["injectLayerTokens"],
-          actor: parseActor(body["actor"]),
+          actor: actorOf(),
         }),
       );
     }
@@ -261,7 +283,7 @@ async function dispatch(
         200,
         await memory.patch(id, {
           baseVersion: reqVersion(body["baseVersion"], "baseVersion"),
-          actor: parseActor(body["actor"]),
+          actor: actorOf(),
           title: body["title"],
           body: body["body"],
           attrs: body["attrs"],
@@ -283,7 +305,7 @@ async function dispatch(
   if (!RECORD_VERBS.has(verb)) return notFound(res);
   if (method !== "POST") return methodNotAllowed(res);
   const body = asObject(await readBody());
-  const actor = parseActor(body["actor"]);
+  const actor = actorOf();
   const reason = optString(body["reason"], "reason");
   const scope = parseScope(url.searchParams, { expertRequired: false });
   switch (verb) {

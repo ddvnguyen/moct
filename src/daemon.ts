@@ -16,6 +16,11 @@
  *   MCP_ORCH_STATE_DIR       state dir (default domain/config.ts stateRoot())
  *   MCP_ORCH_AUTH_TOKEN      bearer token for the protected REST routes; empty
  *                            disables auth (backwards compatible)
+ *   MOCT_TEAM_TOKENS         JSON token -> actor registry for /team/v1 memory
+ *                            mutations and presence heartbeats (M-1167); unset
+ *                            or malformed fails closed (401 on writes)
+ *   MOCT_TEAM_TOKENS_FILE    path to a 0600 file holding that JSON; when set it
+ *                            is the only source (keeps JSON out of env files)
  *   ORCHESTRATION_BIND       listen address (default 127.0.0.1)
  *   ORCHESTRATION_PORT       listen port (default 8099)
  *   MOCT_BACKUP_DIR          where POST /team/v1/backup writes snapshots

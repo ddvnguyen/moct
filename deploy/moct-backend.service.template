@@ -2,9 +2,11 @@
 # The deploy script substitutes the __PLACEHOLDERS__ and writes
 # ~/.config/systemd/user/moct-backend.service (TEST) or moct-backend-prod.service (PROD).
 #
-# Loopback only, no auth: MCP_ORCH_AUTH_TOKEN is deliberately NOT set (human
-# decision, "no auth need for now"). /team/v1 and /mcp are reachable from any
-# local process, so keep ORCHESTRATION_BIND on 127.0.0.1.
+# Loopback only. MCP_ORCH_AUTH_TOKEN stays unset (the REST /tools surface is
+# behind the gateway); /team/v1 memory mutations and presence heartbeats
+# authenticate with MOCT_TEAM_TOKENS / MOCT_TEAM_TOKENS_FILE (M-1167), injected
+# by the lane deploy from a 0600 secret file. /team/v1 and /mcp are reachable from any local process,
+# so keep ORCHESTRATION_BIND on 127.0.0.1.
 [Unit]
 Description=MOCT Team Room backend (__ENV__)
 After=network.target
