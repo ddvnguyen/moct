@@ -2,10 +2,12 @@
   "$comment": [
     "Termix Operations Center read-only allow-list for termix-mcp-proxy (M-1188).",
     "Default deny: a tool id here is the only thing that may be called through the proxy.",
-    "46 read-only tools approved by Owner (2026-12-26). Tool names verified against live tools/list from upstream.",
+    "45 read-only tools. Tool names verified against live tools/list from upstream.",
     "26 tools removed per Arc security review (2026-12-26): file-manager__*, credential-tools__*,",
     "import-export__*, databases__*, object-storage__*, notes__*, security-center__*,",
     "session-recording__*, log-search__*, process-manager__tail-logs, ssh-terminal__read-screen/sessions.",
+    "snippets__list also excluded (2026-12-27, Arc follow-up): snippet bodies may carry",
+    "secrets, and no snippet is invocable while the snippets array is empty.",
     "Do NOT add anything that takes free-form command input. Snippets are only",
     "reachable as fixed (tool, snippet id, host) triples with pinned arguments."
   ],
@@ -31,7 +33,6 @@
     "samba__status",
     "service-manager__list-services",
     "service-manager__failed-units",
-    "snippets__list",
     "ssh-terminal__check-login",
     "storage-health__devices",
     "storage-health__pools",

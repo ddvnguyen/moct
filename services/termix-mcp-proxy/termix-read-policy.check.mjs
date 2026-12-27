@@ -210,11 +210,14 @@ describe("policy unit", () => {
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
   });
 
-  test("manifest with an empty tools list denies tools but allows initialize", () => {
+  test("real manifest denies every tool call but allows initialize", () => {
     const loaded = loadPolicy(new URL("./read-policy.json", import.meta.url).pathname);
     assert.equal(loaded.failed, false);
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
     assert.throws(() => inspectBody(loaded.policy, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
+    // snippets__list was excluded from the policy (M-1188): snippet bodies may carry secrets.
+    const snippetsList = json({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "snippets__list", arguments: {} } });
+    assert.throws(() => inspectBody(loaded.policy, Buffer.from(snippetsList)), (e) => e.reason === "tool_denied");
   });
 });
 
