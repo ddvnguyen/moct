@@ -45,10 +45,17 @@ TERMIX_MCP_UPSTREAM=http://100.108.233.103:8095/plugin-api/operations-center/mcp
 ## Read policy
 
 `/etc/termix-mcp-proxy/read-policy.json` (default manifest install path;
-override with `TERMIX_READ_POLICY`). Ships as an empty allow-list; add
-read-only tool ids only after verifying the real `tools/list` from Termix
-with the scoped key. Snippets are fixed `(tool, snippetId, host)` triples
-with pinned arguments.
+override with `TERMIX_READ_POLICY`). Two allow-lists:
+
+- `tools`: read-only tool ids.
+- `gated`: change tools held for Termix approval (`ssh-terminal__run-command`,
+  `service-manager__start`/`stop`/`restart`). Free-form command input is allowed
+  only through `gated`; read-only tools never take it.
+
+A proxy-provided `run_result(runId)` tool is always available and reads
+`GET /operations/runs/{id}` with the same key. Add read-only tool ids only
+after verifying the real `tools/list` from Termix with the scoped key.
+Snippets are fixed `(tool, snippetId, host)` triples with pinned arguments.
 
 ## Tests
 

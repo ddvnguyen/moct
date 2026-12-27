@@ -8,8 +8,8 @@
     "session-recording__*, log-search__*, process-manager__tail-logs, ssh-terminal__read-screen/sessions.",
     "snippets__list also excluded (2026-12-27, Arc follow-up): snippet bodies may carry",
     "secrets, and no snippet is invocable while the snippets array is empty.",
-    "Do NOT add anything that takes free-form command input. Snippets are only",
-    "reachable as fixed (tool, snippet id, host) triples with pinned arguments."
+    "Free-form command input is allowed only through the separate `gated` list below;",
+    "read-only tools never take free-form command input."
   ],
   "tools": [
     "list_hosts",
@@ -58,5 +58,11 @@
     "uptime__host-monitors",
     "uptime__run"
   ],
-  "snippets": []
+  "snippets": [],
+  "gated": [
+    "ssh-terminal__run-command",
+    "service-manager__start",
+    "service-manager__stop",
+    "service-manager__restart"
+  ]
 }

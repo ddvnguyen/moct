@@ -59,15 +59,24 @@ export class DeniedError extends Error {
  * verified against Termix with the scoped key — tightened by the operator
  * from that output, never widened to make a test pass.
  */
-export function createPolicy(tools, snippets) {
+export function createPolicy(tools, snippets, gated) {
+  // Allow a single options object: createPolicy({ tools, snippets, gated }).
+  if (tools && typeof tools === "object" && !Array.isArray(tools) && !(tools instanceof Set)) {
+    const opts = tools;
+    tools = opts.tools ?? opts.read ?? opts.readOnly ?? [];
+    snippets = opts.snippets ?? {};
+    gated = opts.gated ?? opts.gatedTools ?? opts.write ?? [];
+  }
   const toolSet = new Set(tools ?? []);
   const snippetMap = new Map();
   for (const [key, entry] of Object.entries(snippets ?? {})) {
     snippetMap.set(key, entry);
   }
+  const gatedSet = new Set(gated ?? []);
   return {
     tools: toolSet,
     snippets: snippetMap,
+    gated: gatedSet,
     /** @returns {string | null} tool id for a `tools/call`, else null */
     inspect(message) {
       return inspectMessage(this, message);
@@ -90,7 +99,7 @@ export function inspectMessage(policy, message) {
   // A missing/invalid manifest fails closed with an empty allow-list, so
   // every tool call is denied and only the protocol-level meta methods
   // remain. It must never look like "allow everything".
-  const effective = policy.failed ? { tools: new Set(), snippets: new Map() } : policy;
+  const effective = policy.failed ? { tools: new Set(), snippets: new Map(), gated: new Set() } : policy;
   if (message === null || typeof message !== "object" || Array.isArray(message)) {
     throw new DeniedError("JSON-RPC message must be an object", "invalid_message");
   }
@@ -105,7 +114,7 @@ export function inspectMessage(policy, message) {
     const params = message.params ?? {};
     const toolId = typeof params.name === "string" ? params.name : null;
     if (!toolId) throw new DeniedError("tools/call needs a string params.name", "missing_tool");
-    if (!effective.tools.has(toolId)) {
+    if (!effective.tools.has(toolId) && !effective.gated.has(toolId)) {
       throw new DeniedError(`tool "${toolId}" is not on the read-only allow-list`, "tool_denied");
     }
     const args =
@@ -245,7 +254,15 @@ export function loadPolicy(manifestPath) {
     const deny = createPolicy([], {});
     return { failed: true, error: "read policy manifest snippets must be an array", policy: deny };
   }
+  // `gated` is optional for backward compatibility, but when present it must
+  // be an array of tool ids (fail closed on a wrong shape, like snippets).
+  const hasGated = Object.prototype.hasOwnProperty.call(manifest, "gated");
+  if (hasGated && !Array.isArray(manifest.gated)) {
+    const deny = createPolicy([], {});
+    return { failed: true, error: "read policy manifest gated must be an array", policy: deny };
+  }
   const tools = manifest.tools.filter((t) => typeof t === "string");
+  const gated = hasGated ? manifest.gated.filter((t) => typeof t === "string") : [];
   const snippets = {};
   const entries = manifest.snippets;
   for (const entry of entries) {
@@ -268,5 +285,5 @@ export function loadPolicy(manifestPath) {
       arguments: entry.arguments,
     };
   }
-  return { failed: false, error: "", policy: createPolicy(tools, snippets) };
+  return { failed: false, error: "", policy: createPolicy(tools, snippets, gated) };
 }
