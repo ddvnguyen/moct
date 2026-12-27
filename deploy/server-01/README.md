@@ -12,3 +12,10 @@ Live changes captured here (secrets excluded):
   10.10.10.20 (ctrl-vault) -> 100.108.233.103:443.
 
 Backups of the pre-change compose files exist on the hosts as `*.bak-m1101-sso`.
+
+## M-1188: termix-mcp-proxy upstream path
+
+- `ufw-termix-8095.sh`: ufw rule allowing 10.10.10.60 (ctrl-mcp) -> 100.108.233.103:8095
+  (incus proxy device `tailnet-termix` forwarding to ctrl-termix MCP endpoint).
+  Applied on server-01 as root; verify with
+  `incus exec ctrl-mcp -- curl -s -m 8 -o /dev/null -w '%{http_code}' http://100.108.233.103:8095/`.
