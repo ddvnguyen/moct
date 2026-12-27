@@ -146,6 +146,55 @@ describe("policy unit", () => {
     }
   });
 
+  // Helper: load a manifest object from a scratch file inside the workspace
+  // (never /tmp, per workspace RULE #1), cleaning up afterwards.
+  function loadManifest(manifest) {
+    const dir = fs.mkdtempSync(path.join(process.cwd(), ".rp-shape-"));
+    const file = path.join(dir, "read-policy.json");
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    try {
+      return loadPolicy(file);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("non-array snippets (single object) fails closed, not deny-all with no pins", () => {
+    // M-1188 review gap: a single object used to load as "no snippets" with
+    // failed:false, so a snippet tool passed the pin check with ANY arguments.
+    // A wrong-shape manifest must fail instead.
+    const loaded = loadManifest({
+      tools: ["host_metrics"],
+      snippets: { toolId: "host_metrics", snippetId: "snap-1", host: "server-00", arguments: { command: "uptime" } },
+    });
+    assert.equal(loaded.failed, true);
+    assert.match(loaded.error, /snippets must be an array/);
+    // The returned policy must deny everything, including arbitrary args.
+    assert.throws(
+      () => inspectBody(loaded.policy, Buffer.from(json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_metrics", arguments: { command: "rm -rf /" } } }))),
+      (e) => e instanceof DeniedError,
+    );
+  });
+
+  test("missing snippets key fails closed", () => {
+    const loaded = loadManifest({ tools: ["host_metrics"] });
+    assert.equal(loaded.failed, true);
+    assert.match(loaded.error, /snippets must be an array/);
+  });
+
+  test("non-array tools fails closed", () => {
+    const loaded = loadManifest({ tools: "host_metrics", snippets: [] });
+    assert.equal(loaded.failed, true);
+    assert.match(loaded.error, /tools must be an array/);
+  });
+
+  test("empty arrays are a valid deny-all manifest, not a failure", () => {
+    const loaded = loadManifest({ tools: [], snippets: [] });
+    assert.equal(loaded.failed, false);
+    assert.equal(loaded.policy.tools.size, 0);
+    assert.equal(loaded.policy.snippets.size, 0);
+  });
+
   test("empty deny-everything policy (default manifest) blocks every tool call", () => {
     const empty = createPolicy([], {});
     assert.throws(() => inspectBody(empty, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
@@ -161,11 +210,14 @@ describe("policy unit", () => {
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
   });
 
-  test("manifest with an empty tools list denies tools but allows initialize", () => {
+  test("real manifest denies every tool call but allows initialize", () => {
     const loaded = loadPolicy(new URL("./read-policy.json", import.meta.url).pathname);
     assert.equal(loaded.failed, false);
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
     assert.throws(() => inspectBody(loaded.policy, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
+    // snippets__list was excluded from the policy (M-1188): snippet bodies may carry secrets.
+    const snippetsList = json({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "snippets__list", arguments: {} } });
+    assert.throws(() => inspectBody(loaded.policy, Buffer.from(snippetsList)), (e) => e.reason === "tool_denied");
   });
 });
 
@@ -373,6 +425,23 @@ describe("termix proxy: fail-fast startup (spawned server.mjs)", () => {
     });
     assert.notEqual(code, 0);
     assert.match(stderr, /read policy manifest/);
+  });
+
+  test("malformed manifest shape (non-array snippets) exits non-zero (fail closed)", async () => {
+    const file = path.join(process.cwd(), ".rp-shape-failfast.json");
+    fs.writeFileSync(file, JSON.stringify({ tools: ["host_metrics"], snippets: { toolId: "host_metrics" } }));
+    try {
+      const { code, stderr } = await runFailFast({
+        ACCESS_TEAM_DOMAIN: ISSUER,
+        ACCESS_AUD: AUD,
+        TERMIX_READ_POLICY: file,
+        TERMIX_MCP_API_KEY_FILE: "/nonexistent/api-key",
+      });
+      assert.notEqual(code, 0);
+      assert.match(stderr, /snippets must be an array/);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
   });
 
   test("missing key file exits non-zero", async () => {
