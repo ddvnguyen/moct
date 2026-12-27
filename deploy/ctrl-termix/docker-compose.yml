@@ -2,7 +2,9 @@
 # Pinned image - NEVER :latest. See Termix System Management Setup Guide.md s3.
 services:
   termix:
-    image: ghcr.io/termix-ssh/termix:26.12.2-full
+    image: termix:26.12.2-hostkeyfix
+    build:
+      context: .
     container_name: termix
     restart: unless-stopped
     env_file: [./sso.env]
@@ -13,3 +15,6 @@ services:
     environment:
       - PORT=8080
       - TZ=Asia/Ho_Chi_Minh
+      # Keep host-metrics up: restarted by a request after idle-stop, its polling keeps that
+      # request's short-lived token and fails with "no valid actor" (M-1221).
+      - TERMIX_PLUGIN_ALWAYS_ON=host-metrics
