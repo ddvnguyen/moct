@@ -12,6 +12,7 @@
 // hostname is gated by Cloudflare Access (Managed OAuth) in front of it; tailnet
 // clients may use a bearer token instead (auth.mjs).
 import http from "node:http";
+import https from "node:https";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -51,6 +52,9 @@ const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
 const OWNER_EMAILS = new Set((process.env.MMX_OWNER_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
 const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
+// DSH MCP plugin on dsh-z (M-1246): pass-through target for /dsh/mcp.
+const DSH_MCP_URL = (process.env.DSH_MCP_URL || "").trim();
+const DSH_MCP_TOKEN = (process.env.DSH_MCP_TOKEN || "").trim();
 const HOME_WS = process.env.MULTICA_WORKSPACE_ID || "";
 
 // A gateway URL of the form /w/<slug>/mcp pins every gateway read to one
@@ -402,6 +406,58 @@ async function readJson(req) {
 const rpcError = (res, status, code, message) =>
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 
+
+async function proxyDsh(req, res) {
+  if (!DSH_MCP_URL) {
+    res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "DSH_MCP_URL not configured" }, id: null }));
+    return;
+  }
+  let target;
+  try { target = new URL(DSH_MCP_URL); } catch {
+    res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "invalid DSH_MCP_URL" }, id: null }));
+    return;
+  }
+  // Drop any ?token= from the incoming URL.
+  const incoming = new URL(req.url, "http://x");
+  const q = new URLSearchParams(incoming.search);
+  q.delete("token");
+  target.search = q.toString() ? "?" + q.toString() : "";
+  // Plugin path is fixed by DSH_MCP_URL; keep its pathname.
+
+  const requester = target.protocol === "https:" ? https : http;
+
+  // Read body.
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const body = Buffer.concat(chunks);
+
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    const lk = k.toLowerCase();
+    if (lk === "host" || lk === "connection" || lk === "transfer-encoding" || lk === "content-length") continue;
+    headers[k] = v;
+  }
+  headers.host = target.host;
+  if (DSH_MCP_TOKEN) headers.authorization = `Bearer ${DSH_MCP_TOKEN}`;
+  else delete headers.authorization;
+
+  const proxyReq = requester.request(target, { method: req.method, headers }, (proxyRes) => {
+    const outHeaders = { ...proxyRes.headers };
+    // Allow streaming.
+    res.writeHead(proxyRes.statusCode || 502, outHeaders);
+    proxyRes.pipe(res);
+  });
+  proxyReq.on("error", (err) => {
+    console.error("dsh proxy error:", err.message);
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: `upstream error: ${err.message}` }, id: null }));
+    }
+  });
+  if (body.length) proxyReq.write(body);
+  proxyReq.end();
+}
+
 const httpServer = http.createServer(async (req, res) => {
   // The public path is /mmx/mcp on multica.ddvnguyen.com; the legacy host
   // mmx-mcp.ddvnguyen.com reaches the same process at /mcp without a prefix.
@@ -429,7 +485,7 @@ const httpServer = http.createServer(async (req, res) => {
     res.end(req.method === "HEAD" ? undefined : icon.body);
     return;
   }
-  if (pathname !== "/mcp") {
+  if (pathname !== "/mcp" && pathname !== "/dsh/mcp") {
     res.writeHead(404).end();
     return;
   }
@@ -443,6 +499,10 @@ const httpServer = http.createServer(async (req, res) => {
       rpcError(res, 403, -32000, "Cloudflare Access sign-in or a client token required");
       return;
     }
+  }
+  if (pathname === "/dsh/mcp") {
+    await proxyDsh(req, res);
+    return;
   }
   if (req.method !== "POST") {
     res.setHeader("allow", "POST");
