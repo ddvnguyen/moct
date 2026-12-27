@@ -15,3 +15,6 @@ services:
     environment:
       - PORT=8080
       - TZ=Asia/Ho_Chi_Minh
+      # Keep host-metrics up: restarted by a request after idle-stop, its polling keeps that
+      # request's short-lived token and fails with "no valid actor" (M-1221).
+      - TERMIX_PLUGIN_ALWAYS_ON=host-metrics
