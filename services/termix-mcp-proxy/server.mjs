@@ -71,14 +71,55 @@ function readBody(req, limit = MAX_BODY_BYTES) {
   });
 }
 
+export const RUN_RESULT_TOOL = {
+  name: "run_result",
+  title: "Run result",
+  description: "Read the result of a Termix operation run held for approval. Returns status, input, output and error for the run id returned by a gated tool call.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      runId: { type: "string", description: "Termix operation run id" },
+    },
+    required: ["runId"],
+    additionalProperties: false,
+  },
+};
+
+export function validateRunId(runId) {
+  return typeof runId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(runId);
+}
+
+function normalizeRunId(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const value = args.runId ?? args.run_id ?? args.id ?? args.runID;
+  return typeof value === "string" ? value : null;
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+function restBaseUrlFromUpstream(upstreamUrl) {
+  try {
+    const u = new URL(upstreamUrl);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build a gated factory handler: every POST /mcp body is inspected against
  * the read policy before the factory (and the upstream) sees it. Everything
- * else goes straight to the factory.
+ * else goes straight to the factory. Proxy-provided tools (run_result) are
+ * handled here without reaching the upstream; tools/list is augmented with
+ * run_result.
  *
- * @param {{ policy: object, factory: (req: http.IncomingMessage, res: http.ServerResponse) => void }} options
+ * @param {{ policy: object, factory: Function, jwks, accessIssuer, accessAudiences, getUpstreamToken, upstreamUrl, restBaseUrl }} options
  */
-export function createGatedHandler({ policy, factory, jwks, accessIssuer, accessAudiences }) {
+export function createGatedHandler({ policy, factory, jwks, accessIssuer, accessAudiences, getUpstreamToken, upstreamUrl, restBaseUrl }) {
   if (!policy || typeof policy.inspect !== "function") {
     throw new Error("createGatedHandler requires a read policy");
   }
@@ -128,6 +169,108 @@ export function createGatedHandler({ policy, factory, jwks, accessIssuer, access
     }
     if (res.writableEnded || res.destroyed) return;
 
+    let parsed;
+    try {
+      parsed = JSON.parse(body.toString("utf8"));
+    } catch {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: DeniedError.CODE, message: "body is not valid JSON" } }));
+      return;
+    }
+
+    // Proxy-provided tool: read the result of a held Termix run. Handled
+    // locally so it never reaches the upstream MCP; only GET /operations/runs/{id}.
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        parsed.method === "tools/call" && parsed.params && parsed.params.name === "run_result") {
+      const runId = normalizeRunId(parsed.params.arguments);
+      if (!validateRunId(runId)) {
+        sendJson(res, 400, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32602, message: "run_result requires a valid runId" } });
+        return;
+      }
+      let token;
+      try {
+        token = await (typeof getUpstreamToken === "function" ? getUpstreamToken() : getUpstreamToken);
+      } catch {
+        sendJson(res, 502, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "Upstream authentication failed" } });
+        return;
+      }
+      const base = restBaseUrl || restBaseUrlFromUpstream(upstreamUrl);
+      if (!base) {
+        sendJson(res, 502, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "REST base URL unavailable" } });
+        return;
+      }
+      const url = `${base}/operations/runs/${encodeURIComponent(runId)}`;
+      let restRes;
+      let text = "";
+      try {
+        restRes = await fetch(url, { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+        text = await restRes.text();
+      } catch {
+        sendJson(res, 502, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "Upstream error" } });
+        return;
+      }
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      if (!restRes.ok) {
+        sendJson(res, 200, { jsonrpc: "2.0", id: parsed.id ?? null, result: { content: [{ type: "text", text: text || JSON.stringify({ status: restRes.status }) }], isError: true, status: restRes.status, error: (data && data.error) || text } });
+        return;
+      }
+      const result = {
+        content: [{ type: "text", text: text || "{}" }],
+        ...(data && typeof data === "object" && !Array.isArray(data) ? data : { value: data }),
+      };
+      sendJson(res, 200, { jsonrpc: "2.0", id: parsed.id ?? null, result });
+      return;
+    }
+
+    // Augment tools/list with the proxy-provided run_result tool.
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.method === "tools/list") {
+      try {
+        inspectBody(policy, body);
+      } catch (err) {
+        if (err instanceof DeniedError) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? null, error: { code: DeniedError.CODE, message: err.message } }));
+          return;
+        }
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Bad request\n");
+        return;
+      }
+      let token;
+      try {
+        token = await (typeof getUpstreamToken === "function" ? getUpstreamToken() : getUpstreamToken);
+      } catch {
+        sendJson(res, 502, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "Upstream authentication failed" } });
+        return;
+      }
+      let upstreamRes;
+      try {
+        upstreamRes = await fetch(upstreamUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+          },
+          body,
+        });
+      } catch {
+        sendJson(res, 502, { jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "Upstream error" } });
+        return;
+      }
+      const text = await upstreamRes.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch { data = null; }
+      if (data && data.result && Array.isArray(data.result.tools) && !data.result.tools.some((t) => t && t.name === "run_result")) {
+        data.result.tools = [...data.result.tools, RUN_RESULT_TOOL];
+      }
+      const contentType = upstreamRes.headers.get("content-type") || "application/json";
+      res.writeHead(upstreamRes.status, { "Content-Type": contentType });
+      res.end(data ? JSON.stringify(data) : text);
+      return;
+    }
+
     try {
       inspectBody(policy, body);
     } catch (err) {
@@ -165,13 +308,14 @@ export function createGatedHandler({ policy, factory, jwks, accessIssuer, access
  * @param {{ policy: object, jwks: unknown, accessIssuer: string, accessAudiences: string[], getUpstreamToken: () => Promise<string>|string, upstreamUrl: string }} options
  */
 export function createTermixProxyServer(options) {
-  const { policy, jwks, accessIssuer, accessAudiences, getUpstreamToken, upstreamUrl } = options;
+  const { policy, jwks, accessIssuer, accessAudiences, getUpstreamToken, upstreamUrl, restBaseUrl } = options;
+  const resolvedUpstream = upstreamUrl || DEFAULT_UPSTREAM;
   const factory = createProxyServer({
     jwks,
     accessIssuer,
     accessAudiences,
     getUpstreamToken,
-    upstreamUrl,
+    upstreamUrl: resolvedUpstream,
   });
   // The factory returns an http.Server whose listener is its handler.
   const factoryHandler = factory.listeners("request")[0];
@@ -181,6 +325,9 @@ export function createTermixProxyServer(options) {
     jwks,
     accessIssuer,
     accessAudiences,
+    getUpstreamToken,
+    upstreamUrl: resolvedUpstream,
+    restBaseUrl: restBaseUrl || restBaseUrlFromUpstream(resolvedUpstream),
   }));
 }
 
