@@ -161,6 +161,9 @@ Both DSH lanes run with `DSH_HOME=<lane-root>/data/home` and
 `MOCT_TEAM_URL=http://127.0.0.1:8210` — the lanes talk to MOCT-X, which holds
 the data of record.
 
+Host prerequisites for a DSH lane deploy (notably `dsh-z`): `node`, `pnpm`,
+`gcc`, and `rsync` must be present on the deploy host's `PATH`.
+
 ## The rotation rule
 
 Lane x and lane z rotate between `integration` (alpha) and `stable`
