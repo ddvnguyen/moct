@@ -77,3 +77,10 @@ jobs:
         run: |
           npm ci
           npm test
+
+      # services/dsh-mcp-proxy imports ../mmx-mcp/auth.mjs (node builtins only).
+      - name: Test dsh-mcp-proxy
+        working-directory: services/dsh-mcp-proxy
+        run: |
+          npm ci
+          npm test
