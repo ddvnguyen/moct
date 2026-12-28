@@ -151,15 +151,78 @@ Architect marker on the stack PR first.
 
 ## The lane map
 
-| lane | unit | root | port | role |
-|---|---|---|---|---|
-| MOCT-X | `moct-x.service` | `/mnt/workspace/clouds/moct-x` | 8210 | **data of record** (`FLEET_DB_PATH=/mnt/workspace/clouds/moct-x/data/moct.db`) |
-| DSH lane x | `dsh-x.service` | `/mnt/workspace/clouds/dsh-x` | 3181 | rotating alpha lane |
-| DSH lane z | `dsh-z.service` | `/mnt/workspace/clouds/dsh-z` | 3180 | rotating alpha lane |
+| lane | host / container | unit | root | port | role |
+|---|---|---|---|---|---|
+| MOCT-X | `server-00` | `moct-x.service` | `/mnt/workspace/clouds/moct-x` | 8210 | **data of record** (`FLEET_DB_PATH=/mnt/workspace/clouds/moct-x/data/moct.db`) |
+| DSH lane x | `server-02` (`mi12s-server-02`, `dsh-x`) | `dsh-x.service` | `/mnt/workspace/clouds/dsh-x` | 3181 | **manual/Owner-approved only**; DSH 0.4.0-rc.1 |
+| DSH lane z | `server-01` (`cachyos-server-01`, Incus `dsh-z`) | `dsh-z.service` | `/mnt/workspace/clouds/dsh-z` | 3180 | rotating lane; DSH 0.3.0-rc.5 |
 
 Both DSH lanes run with `DSH_HOME=<lane-root>/data/home` and
 `MOCT_TEAM_URL=http://127.0.0.1:8210` — the lanes talk to MOCT-X, which holds
 the data of record.
+
+### Lane placement and deploy entry point after M-1220 (M-1231)
+
+- **Lane z** runs in the `dsh-z` Incus container on `server-01`
+  (`cachyos-server-01`, `100.108.233.103`), root
+  `/mnt/workspace/clouds/dsh-z`, public `https://dsh-z.ddvnguyen.com`. Its
+  current release is `af5e0af6032219215b4f3a8843e5cb39d51a7bdb`
+  (`deploy-lanes`, DSH `0.3.0-rc.5`); the rollback release
+  `42235f1263a2e7bd2e07617d27f498dcbb77a261` is kept in the container.
+- **Lane x** runs on `server-02` (`mi12s-server-02`, DSH `0.4.0-rc.1`) and is
+  **manual/Owner-approved only**: do not deploy `dsh-x` from GitHub Actions,
+  the Komodo `dsh-lane-deploy` action, or `scripts/deploy/dsh-lane-deploy.sh`.
+  The wrapper refuses a live lane x run.
+- **GitHub Actions** `.github/workflows/dsh-lane-deploy.yml` only reaches
+  `server-00`; its live dispatch is refused (`M-1220`) and it is being retired
+  in favour of the Komodo action (`moct#125`). Its version guard still carries
+  the lane z floor `0.3.0-rc.5` for dry runs.
+- **Lane z is deployed by hand** with the `incus exec` command below. The
+  Komodo Action `dsh-lane-deploy` still targets `server-00`, so the wrapper
+  refuses its live lane z runs until the Action is repointed into `dsh-z`. The
+  wrapper also refuses any lane z product older than DSH `0.3.0-rc.5`.
+
+#### Deploy lane z on server-01 (dry run first)
+
+Run this on `cachyos-server-01`, which
+enters `dsh-z` and runs the reviewed wrapper from this repository:
+
+```sh
+incus exec dsh-z --user 1000 --group 1000 -- env \
+  HOME=/home/ddv XDG_RUNTIME_DIR=/run/user/1000 TMPDIR=/mnt/workspace/tmp \
+  PATH=/home/ddv/.nvm/versions/node/v24.24.0/bin:/home/ddv/.local/bin:/usr/local/bin:/usr/bin:/bin \
+  bash -lc 'cd /mnt/workspace/clouds/dsh-z/src/moct && git fetch -q origin integration && git checkout -q --detach origin/integration && bash scripts/deploy/dsh-lane-deploy.sh --lane z --ref integration --dsh-version 0.3.0-rc.5 --dry-run 0'
+```
+
+Use `--dry-run 1` first. It must print
+`lane target: lane=z host=server-01 container=dsh-z` and
+`version guard OK: 0.3.0-rc.5 satisfies >=0.3.0-rc.5 <0.4.0`; a 0.2.2-rc.5
+product (plain `integration` without `--dsh-version`) fails the guard and
+changes nothing. Verify after a run from any host:
+
+```sh
+ssh cachyos-server-01 'incus exec dsh-z -- sh -c "readlink /mnt/workspace/clouds/dsh-z/current; cat /mnt/workspace/clouds/dsh-z/current/manifest.json"'
+curl -sS -o /dev/null -w '%{http_code}\n' https://dsh-z.ddvnguyen.com/
+```
+
+Before a real run, back up `data/home/profiles/web` (the customization step
+edits it, and moving `current` back does not undo that). Source changes must be
+committed to `deploy-lanes` or `dsh-orchestration` `customizations`: a hand
+hotfix in a release is lost on the next build.
+
+Rollback inside `dsh-z`: point `current` back at
+the previous release, then
+`systemctl --user restart dsh-z.service` with `XDG_RUNTIME_DIR=/run/user/1000`.
+
+#### DSH `integration` vs `deploy-lanes` divergence (M-1231)
+
+`deepseek-harness` `integration` is still `0.2.2-rc.5`, while `deploy-lanes` is
+`0.3.0-rc.5` (`51693fe1e7`). Merging `deploy-lanes` into `integration` conflicts
+in 238 files, so the smallest safe alignment is the **version floor**: lane z
+requires `--dsh-version 0.3.0-rc.5` (the deploy-lanes replay) and refuses a
+plain `ref=integration`/`ref=stable` product on lane z. The feature-preserving
+port (`deepseek-harness#53`, `port/m-1153-realmerge`, 0.3.0-rc.5) is still
+blocked on failing checks; do not merge it as part of a lane deploy fix.
 
 ## Restoring a lane's lifecycle
 
@@ -228,10 +291,15 @@ the bootstrap script does not create one today.
 ## The rotation rule
 
 Lane x and lane z rotate between `integration` (alpha) and `stable`
-(released). The rotation is **always an explicit dispatch** of
-`.github/workflows/dsh-lane-deploy.yml` with a `lane` and a `ref`. It is never
-automatic, never time-based, and never triggered by a push: a lane changes
-only when a human says so, and the dispatch input is the audit trail.
+(released). The rotation is **always an explicit trigger** with a `lane` and a
+`ref`. It is never automatic, never time-based, and never triggered by a push:
+a lane changes only when a human says so, and the trigger input is the audit
+trail.
+
+**After M-1220** the GitHub Actions dispatch of `dsh-lane-deploy.yml` is
+refused for live runs (it can only reach `server-00`). Lane z is deployed by
+hand inside `dsh-z` on `server-01` (above), and lane x stays
+manual/Owner-approved only.
 
 `ref` takes one of:
 
@@ -250,8 +318,10 @@ branch. `scripts/deploy/dsh-replay-lanes.sh` does this and stops if a release
 tag is missing or the lane changes do not apply. A version is supported for a
 lane when that step passes, the product builds, a `dry_run` passes, the
 installed plugins accept it, and it is not older than the lane profiles
-require. It cannot be combined with `ref=snapshot`. The break-glass wrapper
-takes `--dsh-version`.
+require. **Lane z requires `>= 0.3.0-rc.5` (M-1231)**; the wrapper and the
+workflow both enforce that floor so a 0.2.2-rc.5 `integration` build cannot
+revert lane z. It cannot be combined with `ref=snapshot`. The break-glass
+wrapper takes `--dsh-version`.
 
 **The front door.** Because the two lanes share the conversation state, the
 user should keep talking to **one** hostname while the lanes rotate behind
