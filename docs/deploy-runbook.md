@@ -177,19 +177,19 @@ the data of record.
   `server-00`; its live dispatch is refused (`M-1220`) and it is being retired
   in favour of the Komodo action (`moct#125`). Its version guard still carries
   the lane z floor `0.3.0-rc.5` for dry runs.
-- **Komodo** `dsh-lane-deploy` on `https://komodo.ddvnguyen.com` is the front
-  door and must run inside the `dsh-z` container on `server-01` (via the
-  `incus exec` command below). The wrapper refuses any live lane z run from
-  another host, and refuses any lane z product older than DSH `0.3.0-rc.5`.
+- **Lane z is deployed by hand** with the `incus exec` command below. The
+  Komodo Action `dsh-lane-deploy` still targets `server-00`, so the wrapper
+  refuses its live lane z runs until the Action is repointed into `dsh-z`. The
+  wrapper also refuses any lane z product older than DSH `0.3.0-rc.5`.
 
-#### Deploy lane z through Komodo / server-01 (dry run first)
+#### Deploy lane z on server-01 (dry run first)
 
-Run this on `cachyos-server-01` (the server-01 Komodo periphery action), which
+Run this on `cachyos-server-01`, which
 enters `dsh-z` and runs the reviewed wrapper from this repository:
 
 ```sh
 incus exec dsh-z --user 1000 --group 1000 -- env \
-  HOME=/home/ddv XDG_RUNTIME_DIR=/run/user/1000 \
+  HOME=/home/ddv XDG_RUNTIME_DIR=/run/user/1000 TMPDIR=/mnt/workspace/tmp \
   PATH=/home/ddv/.nvm/versions/node/v24.24.0/bin:/home/ddv/.local/bin:/usr/local/bin:/usr/bin:/bin \
   bash -lc 'cd /mnt/workspace/clouds/dsh-z/src/moct && git fetch -q origin integration && git checkout -q --detach origin/integration && bash scripts/deploy/dsh-lane-deploy.sh --lane z --ref integration --dsh-version 0.3.0-rc.5 --dry-run 0'
 ```
@@ -205,8 +205,13 @@ ssh cachyos-server-01 'incus exec dsh-z -- sh -c "readlink /mnt/workspace/clouds
 curl -sS -o /dev/null -w '%{http_code}\n' https://dsh-z.ddvnguyen.com/
 ```
 
+Before a real run, back up `data/home/profiles/web` (the customization step
+edits it, and moving `current` back does not undo that). Source changes must be
+committed to `deploy-lanes` or `dsh-orchestration` `customizations`: a hand
+hotfix in a release is lost on the next build.
+
 Rollback inside `dsh-z`: point `current` back at
-`releases/42235f1263a2e7bd2e07617d27f498dcbb77a261`, then
+the previous release, then
 `systemctl --user restart dsh-z.service` with `XDG_RUNTIME_DIR=/run/user/1000`.
 
 #### DSH `integration` vs `deploy-lanes` divergence (M-1231)
@@ -292,9 +297,9 @@ a lane changes only when a human says so, and the trigger input is the audit
 trail.
 
 **After M-1220** the GitHub Actions dispatch of `dsh-lane-deploy.yml` is
-refused for live runs (it can only reach `server-00`). Lane z is deployed
-through the Komodo `dsh-lane-deploy` action inside `dsh-z` on `server-01`
-(above), and lane x stays manual/Owner-approved only.
+refused for live runs (it can only reach `server-00`). Lane z is deployed by
+hand inside `dsh-z` on `server-01` (above), and lane x stays
+manual/Owner-approved only.
 
 `ref` takes one of:
 
