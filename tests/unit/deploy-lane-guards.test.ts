@@ -9,7 +9,7 @@
  *   - a live lane x run.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,5 +63,48 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
     const res = run(["--lane", "x", "--ref", "integration", "--dry-run", "0"]);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("lane x (dsh-x on server-02) is manual/Owner-approved only");
+  });
+
+  it("still finds the version guard after the clone when started by a relative path", () => {
+    const fixture = mkdtempSync(path.join(tmpdir(), "m1231-rel-"));
+    dirs.push(fixture);
+    const write = (rel: string, body: string) => {
+      const file = path.join(fixture, rel);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, body);
+      chmodSync(file, 0o755);
+    };
+    write("deploy/train-repos.json", JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }));
+    write("scripts/deploy/dsh-replay-lanes.sh", "echo abc\n");
+    mkdirSync(path.join(fixture, "work"));
+    write("bin/hostname", "#!/bin/sh\necho dsh-z\n");
+    write("bin/pnpm", "#!/bin/sh\necho reached-build\nexit 9\n");
+    write(
+      "bin/git",
+      [
+        "#!/bin/sh",
+        'case "$1" in',
+        '  ls-remote) echo "abc ref" ;;',
+        '  clone) for d; do :; done; mkdir -p "$d"; echo \'{"version":"0.3.0-rc.5"}\' > "$d/package.json" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    const res = spawnSync(
+      "bash",
+      ["scripts/deploy/dsh-lane-deploy.sh", "--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "0"],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          WORK_ROOT: path.join(fixture, "work"),
+          MOCT_ROOT: fixture,
+          PATH: [path.join(fixture, "bin"), process.env.PATH].join(path.delimiter),
+        },
+      },
+    );
+    expect(res.stderr).not.toContain("dsh-version-guard.py");
+    expect(res.stdout).toContain("reached-build");
   });
 });

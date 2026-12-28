@@ -113,7 +113,8 @@ HARNESS_SHA="${HARNESS_SHA:-19caaf271abf0d380f48d125b1d9548a53be8793}"
 CLOUDS_ROOT="${CLOUDS_ROOT:-${WORK_ROOT}/clouds}"
 SERVICE="dsh-${LANE}"
 TRUSTED_HOST="dsh-${LANE}.ddvnguyen.com"
-MOCT_ROOT="${MOCT_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MOCT_ROOT="${MOCT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 
 # Product version for the guard when the live checkout does not exist yet (dry
 # run or preflight): --dsh-version wins, else the fork branch package.json.
@@ -152,7 +153,7 @@ guard_version() {
     echo "version guard: cannot determine lane z product version (ref=$REF dsh_version=${DSH_VERSION:-}); failing closed (need ${MIN_DSH_VERSION_Z})" >&2
     return 1
   fi
-  python3 "$(cd "$(dirname "$0")" && pwd)/dsh-version-guard.py" --required "$required" --target "$target_version"
+  python3 "$SCRIPT_DIR/dsh-version-guard.py" --required "$required" --target "$target_version"
 }
 
 # Lock + re-exec (same pattern as deploy-main.sh).
