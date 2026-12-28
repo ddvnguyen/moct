@@ -173,10 +173,12 @@ the data of record.
   **manual/Owner-approved only**: do not deploy `dsh-x` from GitHub Actions,
   the Komodo `dsh-lane-deploy` action, or `scripts/deploy/dsh-lane-deploy.sh`.
   The wrapper refuses a live lane x run.
-- **GitHub Actions** `.github/workflows/dsh-lane-deploy.yml` only reaches
-  `server-00`; its live dispatch is refused (`M-1220`) and it is being retired
-  in favour of the Komodo action (`moct#125`). Its version guard still carries
-  the lane z floor `0.3.0-rc.5` for dry runs.
+- **GitHub Actions** `.github/workflows/dsh-lane-deploy.yml` is **retired**
+  (`moct#125`): deleted from `integration`; it only ever reached `server-00`,
+  its live dispatch was refused (`M-1220`), and the Komodo `dsh-lane-deploy`
+  action + `scripts/deploy/dsh-lane-deploy.sh` are the only deploy paths now.
+  The lane z floor `0.3.0-rc.5` is enforced by the wrapper and by
+  `scripts/deploy/dsh-version-guard.py`.
 - **Lane z is deployed by hand** with the `incus exec` command below. The
   Komodo Action `dsh-lane-deploy` still targets `server-00`, so the wrapper
   refuses its live lane z runs until the Action is repointed into `dsh-z`. The
@@ -299,9 +301,9 @@ Lane x and lane z rotate between `integration` (alpha) and `stable`
 a lane changes only when a human says so, and the trigger input is the audit
 trail.
 
-**After M-1220** the GitHub Actions dispatch of `dsh-lane-deploy.yml` is
-refused for live runs (it can only reach `server-00`). Lane z is deployed by
-hand inside `dsh-z` on `server-01` (above), and lane x stays
+**After M-1220** the GitHub Actions `dsh-lane-deploy.yml` workflow is
+retired (`moct#125`); it can no longer be dispatched at all. Lane z is deployed
+by hand inside `dsh-z` on `server-01` (above), and lane x stays
 manual/Owner-approved only.
 
 `ref` takes one of:
