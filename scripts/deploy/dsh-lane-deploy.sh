@@ -123,10 +123,11 @@ resolve_product_version() {
   local branch
   branch="$(node -e '
     const fs=require("node:fs");
-    const m=JSON.parse(fs.readFileSync("deploy/train-repos.json","utf8"));
+    const path=require("node:path");
+    const m=JSON.parse(fs.readFileSync(path.join(process.argv[2], "deploy/train-repos.json"),"utf8"));
     const logical=process.argv[1];
     process.stdout.write(logical==="stable" ? m.repos.dsh.stable : m.repos.dsh.integration);
-  ' "$REF" 2>/dev/null)" || true
+  ' "$REF" "$MOCT_ROOT" 2>/dev/null)" || true
   if [ -z "$branch" ]; then return 1; fi
   curl -fsSL --max-time 20 "https://raw.githubusercontent.com/ddvnguyen/deepseek-harness/${branch}/package.json" 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null || true
