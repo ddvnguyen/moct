@@ -89,10 +89,10 @@ jobs:
       npm_config_store_dir: /mnt/workspace/cache/pnpm-store
       DSH_PNPM_STORE_DIR: /mnt/workspace/cache/pnpm-store
     steps:
-      - name: Refuse to deploy a moved lane (M-1220)
+      - name: Refuse to deploy a moved lane (M-1220/M-1231)
         if: ${{ !inputs.dry_run }}
         run: |
-          echo "dsh-z now runs on server-01 and dsh-x on server-02. This workflow only reaches server-00, where a deploy would restart the retired units." >&2
+          echo "dsh-z runs in the dsh-z Incus container on server-01 and dsh-x on server-02 (manual/Owner-approved only). This workflow only reaches server-00, where a deploy would restart retired units; use the Komodo dsh-lane-deploy action inside dsh-z." >&2
           exit 1
 
       - name: Checkout the train owner (this repo)
@@ -256,6 +256,9 @@ jobs:
           const files = [];
           for (const r of roots) walk(r, files);
           const bounds = [];
+          // M-1231: lane z is on DSH 0.3.0-rc.5 (deploy-lanes); never allow a
+          // product older than that to revert it (integration is 0.2.2-rc.5).
+          if (lane === 'z') bounds.push('0.3.0-rc.5');
           function addRange(r) {
             if (typeof r !== 'string') return;
             const patterns = [/>=\s*([0-9][^\s<]*)/g, /\^\s*([0-9][^\s<]*)/g, /~\s*([0-9][^\s<]*)/g];
