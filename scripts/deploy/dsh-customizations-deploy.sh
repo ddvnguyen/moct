@@ -573,6 +573,39 @@ BAD_RECORD="$(printf '%s\n' "$PACKED" | awk -F'\t' 'NF != 3 { print; exit }')"
 # npm view is a network call the deploy host must already make for the
 # profile install; the names are checked one npm call per package, one at a
 # time, so a missing package fails with its own name in the error.
+#
+# One case is not an error: a release can retire a package (0.3.0-rc.1
+# retired @deepseek-ai/dsh-cua-bundle), and an older profile still pins it.
+# When the package has no published version to move to AND the runtime
+# checkout being deployed no longer contains it, its pin is dropped.
+retired_from_runtime() { # $1 = package name, $2 = runtime version
+  local root=""
+  for root in "${DSH_RUNTIME_ROOT:-}" "$PLUGINS_ROOT/../${DSH_HARNESS_DIR:-deepseek-harness}"; do
+    [ -n "$root" ] && [ -f "$root/package.json" ] || continue
+    # Only the checkout of exactly this version can say what it contains.
+    # Exit 0: retired. Anything doubtful (other version, no git listing, no
+    # DSH packages found) exits non-zero, and the caller fails as before.
+    node -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const { execFileSync } = require("node:child_process");
+      const [root, name, version] = process.argv.slice(1);
+      const read = (file) => JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+      if (read("package.json").version !== version) process.exit(1);
+      const files = execFileSync("git", ["-C", root, "ls-files", "-z", "--", "*package.json"], { encoding: "utf8", maxBuffer: 1 << 26 })
+        .split("\0").filter(Boolean);
+      const names = new Set();
+      for (const file of files) {
+        try { names.add(read(file).name); } catch { /* a fixture that is not JSON */ }
+      }
+      const listed = [...names].some((n) => typeof n === "string" && n.startsWith("@deepseek-ai/dsh-"));
+      process.exit(listed && !names.has(name) ? 0 : 1);
+    ' "$root" "$1" "$2" 2>/dev/null
+    return
+  done
+  return 1
+}
+
 sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = none shipped)
   local yaml="$1" version="$2"
   OVERRIDE_NAMES="$(node -e '
@@ -601,16 +634,20 @@ sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = non
     die "the profile pins @deepseek-ai/dsh-* overrides but the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
   fi
   log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
+  local retired=""
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" \
-      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (see $BACKUP_DIR/override-check.err)"
-    [ "$GOT" = "$version" ] \
-      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (registry says '$GOT')"
+    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" || GOT=""
+    [ "$GOT" = "$version" ] && continue
+    retired_from_runtime "$name" "$version" \
+      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (registry says '$GOT', see $BACKUP_DIR/override-check.err)"
+    warn "dropping the override for $name: DSH $version no longer has this package"
+    retired="$retired$name"$'\n'
   done <<< "$OVERRIDE_NAMES"
   node -e '
     const fs = require("node:fs");
-    const [yamlPath, version] = process.argv.slice(1);
+    const [yamlPath, version, retiredList] = process.argv.slice(1);
+    const retired = new Set(retiredList.split("\n").filter(Boolean));
     const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
     let inOverrides = false;
     let changed = 0;
@@ -619,12 +656,13 @@ sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = non
       if (!inOverrides) continue;
       const m = lines[i].match(/^(\s*)"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
       if (!m) continue;
+      if (retired.has(m[2])) { lines.splice(i--, 1); continue; }
       lines[i] = m[1] + JSON.stringify(m[2]) + ": " + JSON.stringify(version);
       changed++;
     }
     fs.writeFileSync(yamlPath, lines.join("\n"));
     console.log("synced " + changed + " @deepseek-ai/dsh-* overrides to " + version);
-  ' "$yaml" "$version" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
+  ' "$yaml" "$version" "$retired" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
 }
 
 # --- rollback (definitions) -------------------------------------------------
