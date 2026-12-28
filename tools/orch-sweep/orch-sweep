@@ -588,17 +588,25 @@ def fetch_issues():
     issues, seen, errors = [], set(), []
     for st in ("in_progress", "planing_2", "todo", "blocked", "wait_for_decision",
                "agent_review_deploy"):
-        d = sh_json(["multica", "issue", "list", "--output", "json", "--status", st,
-                     "--resolve-properties",
-                     "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata,properties,labels,parent_issue_id"])
-        if isinstance(d, dict) and "__error__" in d:
-            errors.append({"status": st, "error": d["__error__"]})
-            continue
-        rows = d if isinstance(d, list) else d.get("issues", [])
-        for i in rows:
-            if i.get("id") not in seen:
-                seen.add(i.get("id"))
-                issues.append(i)
+        offset = 0
+        while True:
+            d = sh_json(["multica", "issue", "list", "--output", "json", "--status", st,
+                         "--limit", "100", "--offset", str(offset),
+                         "--resolve-properties",
+                         "--fields", "identifier,id,status,assignee_id,assignee_type,updated_at,last_activity_at,priority,title,description,metadata,properties,labels,parent_issue_id"])
+            if isinstance(d, dict) and "__error__" in d:
+                errors.append({"status": st, "error": d["__error__"]})
+                break
+            rows = d if isinstance(d, list) else d.get("issues", [])
+            if not rows:
+                break
+            for i in rows:
+                if i.get("id") not in seen:
+                    seen.add(i.get("id"))
+                    issues.append(i)
+            if len(rows) < 100:
+                break
+            offset += 100
     return {"issues": issues, "has_more": False, "errors": errors}
 
 
@@ -2036,6 +2044,9 @@ def build_control_plane_errors(board, v2, names, scfg, agent_row=None, t=None, a
             if isinstance(e, dict) and e.get("reason") == "wakeup-create-failed":
                 errors.append({"kind": "wakeup-create-failed",
                                "detail": f"{e.get('card')}:{str(e.get('error') or 'create failed')[:120]}"})
+            if isinstance(e, dict) and e.get("reason") == "permission-blocked":
+                errors.append({"kind": "permission-blocked",
+                               "detail": f"{e.get('card')}: wakeup creation refused (permission); escalated"})
         ping = (v2.get("leader_ping") or {})
         if ping.get("reason") in ("arm-failed",):
             errors.append({"kind": "wakeup-create-failed",
@@ -3194,7 +3205,11 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None, assign
         return act
     rc, out, err = sh(args, timeout=60)
     if rc != 0:
-        act["error"] = (err.strip() or out.strip())[:200]
+        _err = (err.strip() or out.strip())[:200]
+        act["error"] = _err
+        if "permission" in _err.lower() or "invocation_not_allowed" in _err.lower():
+            act["refused"] = "permission-blocked"
+            act["escalate"] = True
         return act
     act["armed"] = True
     try:
