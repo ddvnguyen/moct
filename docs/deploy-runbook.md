@@ -193,6 +193,10 @@ incus exec dsh-z --user 1000 --group 1000 -- env \
   bash -c 'export PATH=/home/ddv/.nvm/versions/node/v24.24.0/bin:/home/ddv/.local/bin:/usr/local/bin:/usr/bin:/bin && cd /mnt/workspace/clouds/dsh-z/src/moct && git fetch -q origin integration && git checkout -q --detach origin/integration && bash scripts/deploy/dsh-lane-deploy.sh --lane z --ref integration --dsh-version 0.3.0-rc.5 --dry-run 0'
 ```
 
+The container needs a C compiler for the native addon build. If `cc` is
+missing, install it once as root:
+`incus exec dsh-z -- apt-get install -y --no-install-recommends gcc libc6-dev`.
+
 Use `--dry-run 1` first. It must print
 `lane target: lane=z host=server-01 container=dsh-z` and
 `version guard OK: 0.3.0-rc.5 satisfies >=0.3.0-rc.5 <0.4.0`; a 0.2.2-rc.5
