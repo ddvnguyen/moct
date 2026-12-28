@@ -573,6 +573,17 @@ BAD_RECORD="$(printf '%s\n' "$PACKED" | awk -F'\t' 'NF != 3 { print; exit }')"
 # npm view is a network call the deploy host must already make for the
 # profile install; the names are checked one npm call per package, one at a
 # time, so a missing package fails with its own name in the error.
+# True when the profile neither asks for the package nor has it installed, so
+# an override for it can never apply.
+override_unused() { # $1 = package name, $2 = profile dir
+  [ ! -e "$2/node_modules/$1" ] && node -e '
+    const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    const name = process.argv[2];
+    const deps = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies].some((d) => d && name in d);
+    process.exit(deps || (pkg.dsh?.profile?.bundles ?? []).includes(name) ? 1 : 0);
+  ' "$2/package.json" "$1"
+}
+
 sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = none shipped)
   local yaml="$1" version="$2"
   OVERRIDE_NAMES="$(node -e '
@@ -601,16 +612,25 @@ sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = non
     die "the profile pins @deepseek-ai/dsh-* overrides but the runtime version is unknown: set DSH_RUNTIME_VERSION or DSH_RUNTIME_ROOT (the runtime checkout being deployed)"
   fi
   log "syncing @deepseek-ai/dsh-* overrides in $yaml to $version"
+  local dropped=""
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" \
-      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (see $BACKUP_DIR/override-check.err)"
-    [ "$GOT" = "$version" ] \
-      || die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (registry says '$GOT')"
+    GOT="$(npm view "$name@$version" version 2>"$BACKUP_DIR/override-check.err")" || GOT=""
+    [ "$GOT" != "$version" ] || continue
+    # Upstream can retire a package while the profile still pins it. Only a
+    # real package the profile does not use is dropped; a typoed name or a
+    # package in use still stops the deploy.
+    if override_unused "$name" "$(dirname "$yaml")" && npm view "$name" name >/dev/null 2>&1; then
+      log "DROPPING the override for $name: no published $version and the profile does not use it"
+      dropped="$dropped$name "
+      continue
+    fi
+    die "an @deepseek-ai/dsh-* override names a package with no published $version: $name (see $BACKUP_DIR/override-check.err)"
   done <<< "$OVERRIDE_NAMES"
   node -e '
     const fs = require("node:fs");
-    const [yamlPath, version] = process.argv.slice(1);
+    const [yamlPath, version, droppedList] = process.argv.slice(1);
+    const dropped = new Set(droppedList.split(" ").filter(Boolean));
     const lines = fs.readFileSync(yamlPath, "utf8").split("\n");
     let inOverrides = false;
     let changed = 0;
@@ -619,12 +639,13 @@ sync_overrides() { # $1 = workspace yaml path, $2 = runtime version (empty = non
       if (!inOverrides) continue;
       const m = lines[i].match(/^(\s*)"(@deepseek-ai\/dsh-[^"]+)":\s*"[^"]*"\s*$/);
       if (!m) continue;
+      if (dropped.has(m[2])) { lines.splice(i--, 1); continue; }
       lines[i] = m[1] + JSON.stringify(m[2]) + ": " + JSON.stringify(version);
       changed++;
     }
     fs.writeFileSync(yamlPath, lines.join("\n"));
     console.log("synced " + changed + " @deepseek-ai/dsh-* overrides to " + version);
-  ' "$yaml" "$version" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
+  ' "$yaml" "$version" "$dropped" >&2 || die "cannot sync the @deepseek-ai/dsh-* overrides in $yaml"
 }
 
 # --- rollback (definitions) -------------------------------------------------

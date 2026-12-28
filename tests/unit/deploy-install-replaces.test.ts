@@ -395,6 +395,28 @@ describe("the DSH customizations deploy", () => {
   );
 
   it(
+    "drops an override for a retired package the profile does not use",
+    () => {
+      // dsh-cua-bundle was last published at 0.3.0-rc.1 (M-1231, lane z).
+      const fx = fixture();
+      const yamlPath = path.join(fx.profile, "pnpm-workspace.yaml");
+      writeFileSync(
+        yamlPath,
+        readFileSync(yamlPath, "utf8").replace(
+          '"@deepseek-ai/dsh-tools": "0.0.0-stale"',
+          '"@deepseek-ai/dsh-cua-bundle": "0.0.0-stale"',
+        ),
+      );
+      const result = deploy(fx, SHA_ONE, { DSH_RUNTIME_VERSION: "0.3.0-rc.5" });
+      expect(result.status).toBe(0);
+      const after = readFileSync(yamlPath, "utf8");
+      expect(after).toContain('"@deepseek-ai/dsh-base": "0.3.0-rc.5"');
+      expect(after).not.toContain("dsh-cua-bundle");
+    },
+    180_000,
+  );
+
+  it(
     "restores pnpm-workspace.yaml on rollback after the sync moved it",
     () => {
       const fx = fixture();
