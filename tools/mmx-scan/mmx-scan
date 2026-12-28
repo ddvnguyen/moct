@@ -2307,7 +2307,7 @@ K_PATTERNS = {
                        r"image-offload"),
     "dsh_tools_mode": (r"tool[-_]spec", r"tools[-_]mode", r"packages/tool/", r"\.dsh/tools"),
     "skill": (r"SKILL\.md$", r"(^|/)skills?/"),
-    "office_brief": (r"execenv/", r"brief", r"workspace[-_ ]?context"),
+    "office_brief": (r"execenv/", r"brief", r"workspace[/_-]?context"),
     "office_instructions": (r"instructions", r"(^|/)roles?/", r"(^|/)agents?/",
                             r"project[-_ ]?context"),
     "memory": (r"memory", r"moct", r"conventions?", r"(^|/)rules?/"),

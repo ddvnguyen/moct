@@ -1047,4 +1047,12 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
     fail += not ok
     print(("ok  " if ok else "FAIL"), "telemetry: experience add carries Signals", _entries if not ok else "")
 
+# --- M-1263: office_brief K_PATTERNS matches workspace/context.md ----------
+for path, want in [("workspace/context.md", True),
+                   ("agents/engineer/instructions.md", False)]:
+    got = "office_brief" in mod.k_classify(path)
+    ok = got == want
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "k_classify office_brief", path, got)
+
 sys.exit(1 if fail else 0)
