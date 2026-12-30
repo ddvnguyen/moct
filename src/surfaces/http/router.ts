@@ -29,6 +29,7 @@ import { handleResourcesList, handleResourcesRead } from "./resources.js";
 import { sendJson, sendUnauthorized } from "./responses.js";
 import { handleCallTool } from "./tools.js";
 import { TEAM_PREFIX, routeTeam } from "./team-room.js";
+import { teamTokensFromEnv, type TeamTokenRegistry } from "./team-auth.js";
 import type { TeamRoomStore } from "../../team-room/store.js";
 import type { Store } from "../../store/store-interface.js";
 
@@ -45,6 +46,8 @@ export interface HttpSurfaceOptions {
   mcp?: McpHandler;
   /** Team Room store; without it /team/v1 answers 404. */
   team?: TeamRoomStore;
+  /** Team credential registry; defaults to MOCT_TEAM_TOKENS (fail-closed). */
+  teamTokens?: TeamTokenRegistry;
   log?: (message: string) => void;
 }
 
@@ -62,6 +65,7 @@ function methodNotAllowed(res: ServerResponse): void {
 export function createFleetHttpServer(options: HttpSurfaceOptions): Server {
   const { store, log, team } = options;
   const token = options.token ?? authToken();
+  const teamTokens = options.teamTokens ?? teamTokensFromEnv(process.env, log);
 
   const server = createServer((req, res) => {
     void route(req, res).catch((exc: unknown) => {
@@ -155,10 +159,10 @@ export function createFleetHttpServer(options: HttpSurfaceOptions): Server {
     }
 
     if (path === TEAM_PREFIX || path.startsWith(`${TEAM_PREFIX}/`)) {
-      // Team Room is loopback-only and unauthenticated by contract (§2). Keep it
-      // off any non-loopback bind, which is the daemon's default.
+      // Team Room reads stay loopback-only and open; mutating memory routes and
+      // presence heartbeats authenticate via MOCT_TEAM_TOKENS (team-auth.ts).
       if (team === undefined) notFound(res);
-      else await routeTeam(req, res, team, url);
+      else await routeTeam(req, res, team, teamTokens, url);
       return;
     }
 

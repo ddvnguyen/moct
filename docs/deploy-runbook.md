@@ -292,6 +292,8 @@ The applier wrapper and the profile's `postinstall` hook currently point at
 **lane x's** paths — lane z's profile runs lane x's wrapper — and lane z has no
 copy of the three files in its own tree. A restored lane z needs its own copy;
 the bootstrap script does not create one today.
+Host prerequisites for a DSH lane deploy (notably `dsh-z`): `node`, `pnpm`,
+`gcc`, and `rsync` must be present on the deploy host's `PATH`.
 
 ## The rotation rule
 

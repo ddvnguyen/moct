@@ -16,6 +16,11 @@
  *   MCP_ORCH_STATE_DIR       state dir (default domain/config.ts stateRoot())
  *   MCP_ORCH_AUTH_TOKEN      bearer token for the protected REST routes; empty
  *                            disables auth (backwards compatible)
+ *   MOCT_TEAM_TOKENS         JSON token -> actor registry for /team/v1 memory
+ *                            mutations and presence heartbeats (M-1167); unset
+ *                            or malformed fails closed (401 on writes)
+ *   MOCT_TEAM_TOKENS_FILE    path to a 0600 file holding that JSON; when set it
+ *                            is the only source (keeps JSON out of env files)
  *   ORCHESTRATION_BIND       listen address (default 127.0.0.1)
  *   ORCHESTRATION_PORT       listen port (default 8099)
  *   MOCT_BACKUP_DIR          where POST /team/v1/backup writes snapshots
@@ -38,6 +43,8 @@ import { isEntrypoint } from "./entrypoint.js";
 import { stateRoot } from "./domain/config.js";
 import { forbiddenDbPaths, wireShutdown, type ShutdownDeps } from "./mcp.js";
 import { TeamRoomStore } from "./team-room/store.js";
+import { pluginEnvFromEnv } from "./plugin/config.js";
+import { startPluginListener } from "./plugin/listener.js";
 import { TursoRepository } from "./store/turso-repository.js";
 import type { Store } from "./store/store-interface.js";
 import { createFleetMcpServer } from "./surfaces/mcp/server.js";
@@ -218,6 +225,12 @@ async function main(): Promise<void> {
   // The one and only open. A request never constructs a repository.
   const store = await TursoRepository.open(env.stateDir, env.dbPath);
   const team = new TeamRoomStore(store.teamDb(), env.dbPath, env.backupDir);
+  // Plugin listener (M-1229): off unless MOCT_PLUGIN_PORT and MOCT_PLUGIN_INSTALLATIONS are both set.
+  const pluginEnv = pluginEnvFromEnv();
+  if (pluginEnv) {
+    await startPluginListener({ env: pluginEnv, db: store.teamDb(), memory: team.memory });
+    console.error(`fleet-backend: plugin listener on 127.0.0.1:${pluginEnv.port}`);
+  }
   // Fold operations stored before schema v7 into the read models (once; marker in meta).
   const backfill = await team.backfillProjections();
   console.error(
