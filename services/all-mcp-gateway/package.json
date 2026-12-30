@@ -1,0 +1,17 @@
+{
+  "name": "all-mcp-gateway",
+  "version": "0.1.0",
+  "description": "All-in-one Streamable HTTP MCP gateway: constant 3-tool surface (search_tools, describe_tool, codemode) over upstream MCP servers via Pi Codemode (QuickJS WASM)",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.check.mjs policy.check.mjs output.check.mjs sandbox.check.mjs config.check.mjs search.check.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@earendil-works/pi-codemode": "^1.12.0",
+    "@earendil-works/pi-mcp": "^1.12.0",
+    "jose": "^6.3.1"
+  }
+}

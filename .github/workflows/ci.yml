@@ -84,3 +84,11 @@ jobs:
         run: |
           npm ci
           npm test
+
+      # services/all-mcp-gateway has its own npm lockfile and node --test suite
+      # (auth, write gate, output cap, sandbox isolation).
+      - name: Test all-mcp-gateway
+        working-directory: services/all-mcp-gateway
+        run: |
+          npm ci
+          npm test

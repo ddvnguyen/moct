@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "stitch": {
+      "transport": "streamable-http",
+      "url": "https://stitch.googleapis.com/mcp",
+      "headers": { "X-Goog-Api-Key": "${STITCH_API_KEY}" }
+    },
+    "mmx": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8794/mcp",
+      "headers": { "Authorization": "Bearer ${MMX_SERVICE_TOKEN}" }
+    },
+    "github": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8795/mcp",
+      "headers": { "Authorization": "Bearer ${GH_MCP_SERVICE_TOKEN}" }
+    },
+    "termix": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8796/mcp",
+      "headers": { "Authorization": "Bearer ${TERMIX_MCP_SERVICE_TOKEN}" }
+    },
+    "grafana": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8000/mcp"
+    },
+    "searxng": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:3002/mcp"
+    }
+  }
+}
