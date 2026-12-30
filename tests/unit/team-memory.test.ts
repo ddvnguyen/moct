@@ -5,6 +5,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { TursoRepository } from "../../src/store/turso-repository.js";
 import { TeamRoomStore } from "../../src/team-room/store.js";
@@ -14,10 +15,11 @@ import {
   MemoryError,
   type MemoryActor,
   type MemoryRecord,
+  type MemoryVersion,
   type NoteInput,
-  type TeamMemoryStore,
 } from "../../src/team-room/memory.js";
 import { startHarness } from "./http-harness.js";
+import { parseTeamTokens } from "../../src/surfaces/http/team-auth.js";
 
 const dirs: string[] = [];
 const repos: TursoRepository[] = [];
@@ -50,6 +52,45 @@ async function makeWorld(): Promise<World> {
   const repo = await TursoRepository.open(root, dbPath);
   repos.push(repo);
   const clock = { t: Date.parse("2026-10-01T00:00:00Z") };
+  const team = new TeamRoomStore(repo.teamDb(), dbPath, null, () => new Date(clock.t));
+  await team.memory.updateSettings({ orchestrators: [LEAD.id, ARCH.id], actor: HUMAN });
+  return { root, repo, memory: team.memory, clock };
+}
+
+/**
+ * A real v8 fleet.db: the v8 memory DDL extracted from main
+ * (tests/fixtures/v8-team-memory.sql), with one legacy null-workspace expert
+ * row, its tag and its version row. Opening it must run the v9 rebuild (which
+ * drops the old table CHECK), keep the legacy row, and let a stamped write
+ * land afterwards. Written with node:sqlite so the file is a genuine v8
+ * file, not a simulation; the Turso connection only opens it. Reopen is not
+ * asserted here: this Turso version drops uncheckpointed WAL rows on close,
+ * which would make a close/reopen round-trip lose the seed.
+ */
+async function makeV8World(): Promise<World> {
+  const root = mkdtempSync(path.join(tmpdir(), "moct-memory-v8-"));
+  dirs.push(root);
+  const dbPath = path.join(root, "fleet.db");
+  const sql = readFileSync(new URL("../fixtures/v8-team-memory.sql", import.meta.url), "utf8");
+  const seed = new DatabaseSync(dbPath);
+  for (const stmt of sql.split(/\n\s*\n/).map((s) => s.trim()).filter((s) => s.length > 0)) seed.exec(stmt);
+  seed.prepare(`INSERT INTO team_memory_records(id, workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
+       status, flag, supersedes, superseded_by, conflicts_with, task_ref, unique_key, author_kind, author_id,
+       created_at, updated_at, last_used_at, use_count, version)
+     VALUES ('mem_v8legacy', NULL, 'how_to_work', 'v8 habit', 'v8 habit — body', NULL, 'expert', 'member:alice',
+       60, 0, 'active', NULL, NULL, NULL, '[]', NULL, NULL, 'member', 'member:alice',
+       '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z', NULL, 0, 1)`).run();
+  seed.prepare("INSERT INTO team_memory_tags(record_id, kind, ref) VALUES ('mem_v8legacy', 'expert', 'member:alice')").run();
+  seed.prepare(`INSERT INTO team_memory_versions(memory_id, version, action, workspace_id, type, home_kind, home_ref, tags_json,
+       title, body, attrs, priority, pinned, status, actor_kind, actor_id, reason, at)
+     VALUES ('mem_v8legacy', 1, 'create', NULL, 'how_to_work', 'expert', 'member:alice', '[]',
+       'v8 habit', 'v8 habit — body', NULL, 60, 0, 'active', 'member', 'member:alice', '', '2026-10-01T00:00:00.000Z')`).run();
+  seed.close();
+  // Opening with the PR head must rebuild the records table (dropping the old
+  // CHECK), backfill both owners, and leave tags, links and versions intact.
+  const repo = await TursoRepository.open(root, dbPath);
+  repos.push(repo);
+  const clock = { t: Date.parse("2026-10-01T00:00:00.000Z") };
   const team = new TeamRoomStore(repo.teamDb(), dbPath, null, () => new Date(clock.t));
   await team.memory.updateSettings({ orchestrators: [LEAD.id, ARCH.id], actor: HUMAN });
   return { root, repo, memory: team.memory, clock };
@@ -182,7 +223,7 @@ describe("team memory — types, homes and validation", () => {
     );
     expect(b.uniqueKey).toBe("branch:ddvnguyen/moct#feat/team-memory-v8");
     const how = await write(memory, howTo("I review diffs before tests", ALICE), ALICE);
-    expect(how.workspaceId).toBeNull();
+    expect(how.workspaceId).toBe(WS);
   });
 });
 
@@ -232,6 +273,125 @@ describe("team memory — visibility", () => {
     expect(page.total).toBe(2);
     expect(page.nextCursor).toBe("1");
     expect((await memory.search({ scope: scope(ALICE), limit: 1, cursor: page.nextCursor })).nextCursor).toBeNull();
+  });
+});
+describe("team memory — workspace containment (M-546)", () => {
+  interface ScopeWs {
+    workspaceId: string;
+    expertId: string;
+    channels?: string[];
+    tasks?: string[];
+    all?: boolean;
+  }
+  const scopeWs = (workspaceId: string, expert: MemoryActor, extra: { channels?: string[]; tasks?: string[]; all?: boolean } = {}): ScopeWs => ({
+    workspaceId,
+    expertId: expert.id,
+    ...extra,
+  });
+  const other = (title: string): Input => ({ ...howTo(title, ALICE), workspaceId: "ws-2" });
+
+  it("stamps the workspace on expert-home writes", async () => {
+    const { memory } = await makeWorld();
+    expect((await write(memory, howTo("alice habit", ALICE), HUMAN)).workspaceId).toBe(WS);
+  });
+
+  it("keeps one expert's stamped memory out of another workspace", async () => {
+    const { memory } = await makeWorld();
+    const mine = await write(memory, howTo("alice habit", ALICE), HUMAN);
+    const theirs = await write(memory, other("alice other habit"), HUMAN);
+
+    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id).sort();
+    expect(await ids(scopeWs(WS, ALICE))).toEqual([mine.id]);
+    expect(await ids(scopeWs("ws-2", ALICE))).toEqual([theirs.id]);
+    expect(await ids(scopeWs(WS, BOB))).toEqual([]);
+    // Orchestrator scope stays inside its own workspace.
+    expect(await ids(scopeWs(WS, LEAD, { all: true }))).toEqual([mine.id]);
+    expect(await ids(scopeWs("ws-2", LEAD, { all: true }))).toEqual([theirs.id]);
+
+    // getMany answers a foreign-workspace id as missing, never as a record.
+    const cross = await memory.getMany([mine.id], scopeWs("ws-2", ALICE));
+    expect(cross.records).toEqual([]);
+    expect(cross.missing).toEqual([mine.id]);
+
+    // inject loads the expert bucket of this workspace only.
+    const here = await memory.inject({ expertId: ALICE.id, workspaceId: WS });
+    const there = await memory.inject({ expertId: ALICE.id, workspaceId: "ws-2" });
+    expect(here.entries.map((e) => e.id)).toEqual([mine.id]);
+    expect(there.entries.map((e) => e.id)).toEqual([theirs.id]);
+
+    // A scoped versions check sees the home workspace and nothing else.
+    expect(await memory.visible(mine.id, scopeWs(WS, ALICE))).toBe(true);
+    expect(await memory.visible(mine.id, scopeWs("ws-2", ALICE))).toBe(false);
+    expect(await memory.visible(mine.id, scopeWs(WS, BOB))).toBe(false);
+  });
+
+  it("confines legacy null-workspace rows to their owning expert", async () => {
+    const { memory, repo } = await makeWorld();
+    const db = repo.teamDb();
+    const at = "2026-10-01T00:00:00.000Z";
+    await db.run(
+      `INSERT INTO team_memory_records(id, workspace_id, owner_workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
+         status, flag, supersedes, superseded_by, conflicts_with, task_ref, unique_key, author_kind, author_id,
+         created_at, updated_at, last_used_at, use_count, version)
+       VALUES (?, NULL, ?, 'how_to_work', ?, ?, NULL, 'expert', ?, 60, 0, 'active', NULL, NULL, NULL, '[]', NULL, NULL,
+         'member', ?, ?, ?, NULL, 0, 1)`,
+      "mem_legacy",
+      ALICE.id,
+      "legacy habit",
+      "legacy habit — body",
+      ALICE.id,
+      ALICE.id,
+      at,
+      at,
+    );
+    await db.run("INSERT INTO team_memory_tags(record_id, kind, ref) VALUES (?, 'expert', ?)", "mem_legacy", ALICE.id);
+
+    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
+    // The owning expert still sees its legacy row, in any workspace; nobody else does.
+    expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_legacy"]);
+    expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_legacy"]);
+    expect(await ids(scopeWs(WS, BOB))).toEqual([]);
+    // Even the orchestrator scope no longer leaks it across experts.
+    expect(await ids(scopeWs(WS, LEAD, { all: true }))).toEqual([]);
+    expect(await memory.visible("mem_legacy", scopeWs(WS, BOB))).toBe(false);
+  });
+
+  it("migrates a v8 database to v9: legacy row survives, stamped writes land", async () => {
+    const { memory, repo } = await makeV8World();
+    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
+    // The legacy row survives with its tag and version intact.
+    expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_v8legacy"]);
+    expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_v8legacy"]);
+    expect(await ids(scopeWs(WS, BOB))).toEqual([]);
+    expect((await memory.versions("mem_v8legacy")).map((v) => v.action)).toEqual(["create"]);
+    // A stamped write lands on the rebuilt table (the old CHECK is gone).
+    const stamped = await write(memory, howTo("stamped after migrate", ALICE), HUMAN);
+    expect(stamped.workspaceId).toBe(WS);
+    expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_v8legacy", stamped.id].sort());
+    expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_v8legacy"]);
+    // The rebuilt table carries no old CHECK and the owner backfill stuck.
+    const rebuilt = (await repo.teamDb().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'")) as Record<string, unknown>;
+    expect(String(rebuilt["sql"])).not.toContain("workspace_id IS NULL");
+    expect(String(rebuilt["sql"])).toContain("owner_workspace_id");
+    expect((await memory.get("mem_v8legacy"))?.ownerWorkspaceId).toBe(ALICE.id);
+  });
+
+  it("dedupes near matches inside one workspace, not across them", async () => {
+    const { memory } = await makeWorld();
+    await write(memory, howTo("alice habit", ALICE), HUMAN);
+    const again = await note(memory, other("alice habit"), HUMAN);
+    expect(again.record?.workspaceId).toBe("ws-2");
+  });
+
+  it("scopes the expert always-load budget to the requesting workspace", async () => {
+    const { memory } = await makeWorld();
+    const mine = await write(memory, howTo("squash before merging", ALICE), HUMAN);
+    await memory.patch(mine.id, { baseVersion: 1, actor: HUMAN, pinned: true });
+    const usage = await memory.usage(WS);
+    expect(usage.homes.find((h) => h.home.kind === "expert")?.largest.map((c) => c.id)).toEqual([mine.id]);
+    expect(await memory.usage("ws-other")).toEqual(
+      expect.objectContaining({ workspaceId: "ws-other", homes: [] }),
+    );
   });
 });
 
@@ -686,7 +846,7 @@ describe("team memory — usage", () => {
     expect(b.homes.find((h) => h.home.ref === CH)?.blockedPending).toBe(1);
   });
 
-  it("lists an expert home in every Workspace, since how_to_work belongs to none", async () => {
+  it("scopes an expert home to its workspace, like every other home", async () => {
     const { memory } = await makeWorld();
     const mine = await write(memory, howTo("squash before merging", ALICE), ALICE);
     await memory.approve(mine.id, { baseVersion: 1, actor: HUMAN });
@@ -699,58 +859,120 @@ describe("team memory — usage", () => {
     expect(expert.home).toEqual({ kind: "expert", ref: ALICE.id });
     expect(expert.records).toBe(2);
     expect(expert.largest.every((c) => c.pinned)).toBe(true);
-    expect(mine.workspaceId).toBeNull();
-    // Another Workspace sees the same expert home and no team, channel or task home.
-    expect((await memory.usage("ws-other")).homes).toEqual([expert]);
+    expect(mine.workspaceId).toBe(WS);
+    // Another Workspace sees none of this workspace's expert memory.
+    expect((await memory.usage("ws-other")).homes).toEqual([]);
     expect((await refusal(memory.usage(""))).code).toBe("INVALID_SCOPE");
   });
 });
 
 describe("team memory — HTTP surface", () => {
-  const json = (method: string, body: unknown): RequestInit => ({
+  const HUMAN_TOKEN = "human-token-0123456789abcdef0123456789";
+  const ALICE_TOKEN = "alice-token-0123456789abcdef0123456789";
+  const LEAD_TOKEN = "lead-token-0123456789abcdef01234567890";
+  const HTTP_HUMAN: MemoryActor = { kind: "human", id: "multica:user:11111111-1111-4111-8111-111111111111" };
+  const HTTP_ALICE: MemoryActor = { kind: "member", id: "multica:agent:22222222-2222-4222-8222-222222222222" };
+  const HTTP_LEAD: MemoryActor = { kind: "member", id: "multica:agent:33333333-3333-4333-8333-333333333333" };
+  const HTTP_TOKENS = parseTeamTokens(
+    JSON.stringify({
+      [HUMAN_TOKEN]: { kind: "human", id: HTTP_HUMAN.id, isOwner: true },
+      [ALICE_TOKEN]: { kind: "member", id: HTTP_ALICE.id },
+      [LEAD_TOKEN]: { kind: "member", id: HTTP_LEAD.id },
+    }),
+  );
+  const auth = (token: string): Record<string, string> => ({ authorization: `Bearer ${token}` });
+  const json = (method: string, body: unknown, token?: string): RequestInit => ({
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(token === undefined ? {} : auth(token)) },
     body: JSON.stringify(body),
   });
 
   it("notes, searches, gets, patches, widens and lists versions", async () => {
-    const h = await startHarness();
-    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [LEAD.id, ARCH.id], actor: HUMAN }));
-    const created = await h.request("/team/v1/memory", json("POST", { ...convention("http convention", homes.channel, { confirmNew: true }), actor: ALICE }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    // A spoofed body actor is ignored: the record belongs to the credential.
+    const created = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("http convention"), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(created.status).toBe(201);
+    const { record } = (await created.json()) as { record: MemoryRecord };
+    expect(record.authorKind).toBe("member");
+    expect(record.authorId).toBe(HTTP_ALICE.id);
+    // M-929: a worker's new convention waits as pending until the orchestrator approves it.
+    const pendingSearch = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    expect(((await pendingSearch.json()) as { total: number }).total).toBe(0);
+    const approved = await h.request(
+      `/team/v1/memory/${record.id}/approve?workspaceId=${WS}`,
+      json("POST", { baseVersion: 1, actor: HTTP_LEAD }, LEAD_TOKEN),
+    );
+    expect(approved.status).toBe(200);
+    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    expect(((await search.json()) as { total: number }).total).toBe(1);
+    const got = await h.request(
+      `/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+      json("POST", { ids: [record.id] }),
+    );
+    expect(got.status).toBe(200);
+    expect(await got.json()).toMatchObject({ records: [expect.objectContaining({ id: record.id })], missing: [] });
+    const patched = await h.request(
+      `/team/v1/memory/${record.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 2, body: "revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(patched.status).toBe(200);
+    const widened = await h.request(
+      `/team/v1/memory/${record.id}/widen?workspaceId=${WS}`,
+      json("POST", { to: homes.team, baseVersion: 3, actor: HTTP_HUMAN }, LEAD_TOKEN),
+    );
+    expect(await widened.json()).toMatchObject({ home: homes.team, version: 4 });
+    const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions?workspaceId=${WS}`)).json()) as { versions: MemoryVersion[] };
+    expect(versions.versions).toHaveLength(4);
+    expect(versions.versions[0]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
+    expect(versions.versions[1]).toMatchObject({ actorKind: "member", actorId: HTTP_ALICE.id });
+    expect(versions.versions[2]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
+  });
+
+  it("keeps a pending channel convention out of default search until an orchestrator approves it (M-929)", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    const created = await h.request(
+      "/team/v1/memory",
+      json("POST", convention("http pending convention", homes.channel, { confirmNew: true }), ALICE_TOKEN),
+    );
     expect(created.status).toBe(201);
     const { record } = (await created.json()) as { record: MemoryRecord };
     expect(record.status).toBe("pending");
-    // M-929: a pending channel convention is invisible to the default (active)
-    // search until an orchestrator who did not write it approves it.
-    const searchPending = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${ALICE.id}&channels=${CH}`);
+    const searchPending = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
     expect(((await searchPending.json()) as { total: number }).total).toBe(0);
-    const approved = await h.request(`/team/v1/memory/${record.id}/approve`, json("POST", { baseVersion: 1, actor: LEAD }));
+    const approved = await h.request(
+      `/team/v1/memory/${record.id}/approve?workspaceId=${WS}`,
+      json("POST", { baseVersion: 1, actor: HTTP_LEAD }, LEAD_TOKEN),
+    );
     expect(approved.status).toBe(200);
-    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${ALICE.id}&channels=${CH}`);
+    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
     expect(((await search.json()) as { total: number }).total).toBe(1);
-    const got = await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${BOB.id}`, json("POST", { ids: [record.id] }));
-    expect(await got.json()).toMatchObject({ records: [], missing: [record.id] });
-    const patched = await h.request(`/team/v1/memory/${record.id}`, json("PATCH", { baseVersion: 2, body: "revised", actor: ALICE }));
-    expect(patched.status).toBe(200);
-    const widened = await h.request(`/team/v1/memory/${record.id}/widen`, json("POST", { to: homes.team, baseVersion: 3, actor: LEAD }));
-    expect(await widened.json()).toMatchObject({ home: homes.team, version: 4 });
-    const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions`)).json()) as { versions: unknown[] };
-    expect(versions.versions).toHaveLength(4);
   });
 
   it("maps refusals to their status, stable code and details", async () => {
-    const h = await startHarness();
-    const secret = await h.request("/team/v1/memory", json("POST", { ...convention(`sk-${"a1B2".repeat(8)}`), actor: ALICE }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const secret = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention(`sk-${"a1B2".repeat(8)}`), actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
     expect(secret.status).toBe(422);
     expect(await secret.json()).toMatchObject({ ok: false, code: "SECRET_DETECTED" });
-    const purge = await h.request("/team/v1/memory/mem_x/purge", json("POST", { actor: ALICE }));
+    const purge = await h.request(`/team/v1/memory/mem_x/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_ALICE }, ALICE_TOKEN));
+    expect(purge.status).toBe(403);
     expect(await purge.json()).toMatchObject({ code: "HUMAN_ONLY" });
-    const workerTask = await h.request("/team/v1/memory", json("POST", { ...task(), actor: ALICE }));
+    const workerTask = await h.request("/team/v1/memory", json("POST", { ...task(), actor: HTTP_ALICE }, ALICE_TOKEN));
     expect(workerTask.status).toBe(403);
     expect(await workerTask.json()).toMatchObject({ code: "SCOPE_FORBIDDEN" });
-    await h.request("/team/v1/memory", json("POST", { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HUMAN }));
-    await h.request("/team/v1/memory", json("POST", { ...rule("http beta", homes.channel, { body: big(2) }), actor: HUMAN }));
-    const full = await h.request("/team/v1/memory", json("POST", { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HUMAN }));
+    await h.request("/team/v1/memory", json("POST", { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    await h.request("/team/v1/memory", json("POST", { ...rule("http beta", homes.channel, { body: big(2) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    const full = await h.request("/team/v1/memory", json("POST", { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
     expect(full.status).toBe(409);
     expect(await full.json()).toMatchObject({ code: "BUDGET_FULL", details: { capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS } });
     expect((await h.get("/team/v1/memory?workspaceId=ws-1")).status).toBe(400);
@@ -758,10 +980,13 @@ describe("team memory — HTTP surface", () => {
   });
 
   it("serves settings, injection and the rule feed", async () => {
-    const h = await startHarness();
-    const put = await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HUMAN }));
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const put = await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { injectLayerTokens: 1200, actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
     expect(await put.json()).toMatchObject({ injectLayerTokens: 1200, expertApproval: "required", orchestrators: [] });
-    const inj = await h.get(`/team/v1/memory/inject?expertId=${ALICE.id}&workspaceId=${WS}`);
+    const inj = await h.get(`/team/v1/memory/inject?expertId=${HTTP_ALICE.id}&workspaceId=${WS}`);
     expect(await inj.json()).toMatchObject({ layerTokens: 1200, entries: [] });
     expect(await (await h.get(`/team/v1/memory/rule-feed?workspaceId=${WS}`)).json()).toEqual({ versions: [] });
     expect(await (await h.get(`/team/v1/memory/usage?workspaceId=${WS}`)).json()).toEqual({
@@ -772,5 +997,118 @@ describe("team memory — HTTP surface", () => {
     });
     expect((await h.get("/team/v1/memory/usage")).status).toBe(400);
     expect((await h.request(`/team/v1/memory/usage?workspaceId=${WS}`, { method: "POST" })).status).toBe(405);
+  });
+
+  it("rejects unauthenticated human-claim mutations with 401 and leaves state unchanged", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    const created = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("keep me"), actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
+    expect(created.status).toBe(201);
+    const { record } = (await created.json()) as { record: MemoryRecord };
+
+    const unauth = [
+      await h.request("/team/v1/memory", json("POST", { ...convention("spoof"), actor: HTTP_HUMAN })),
+      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}?workspaceId=${WS}`, json("PATCH", { baseVersion: 1, body: "hacked", actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/widen?workspaceId=${WS}`, json("POST", { to: homes.team, baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/retract?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN })),
+      await h.request(`/team/v1/memory/${record.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN })),
+      await h.request("/team/v1/memory", json("POST", { ...convention("wrong token"), actor: HTTP_HUMAN }, "x".repeat(40))),
+      await h.request("/team/v1/memory", {
+        ...json("POST", { ...convention("basic auth"), actor: HTTP_HUMAN }),
+        headers: { "content-type": "application/json", authorization: `Basic ${ALICE_TOKEN}` },
+      }),
+    ];
+    for (const res of unauth) {
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+    }
+    const after = (await (
+      await h.get(`/team/v1/memory/${record.id}?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)
+    ).json()) as MemoryRecord;
+    expect(after).toMatchObject({ title: "keep me", body: "keep me — body", version: 1, status: "pending" });
+    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({
+      expertApproval: "required",
+      orchestrators: [],
+      injectLayerTokens: 1000,
+    });
+    // Reads stay open: search and the POST read route both answer 200 without a token.
+    expect((await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)).status).toBe(200);
+    expect(
+      (await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`, json("POST", { ids: [record.id] }))).status,
+    ).toBe(200);
+  });
+
+  it("derives human-only verbs from the credential, never from a body actor claiming human", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    // A member note claiming human is recorded as the member.
+    const memberNote = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("member convention"), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(memberNote.status).toBe(201);
+    const { record: memberRecord } = (await memberNote.json()) as { record: MemoryRecord };
+    expect(memberRecord.authorId).toBe(HTTP_ALICE.id);
+    // A team rule from a member waits for the human.
+    const ruleRes = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...rule("member team rule", homes.team), actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(ruleRes.status).toBe(201);
+    const { record: ruleRecord } = (await ruleRes.json()) as { record: MemoryRecord };
+    expect(ruleRecord.status).toBe("pending");
+
+    // Member credential + body actor.kind=human: human-only verbs answer 403 HUMAN_ONLY.
+    const memberWrites = [
+      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(`/team/v1/memory/${ruleRecord.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN }, LEAD_TOKEN)),
+    ];
+    for (const res of memberWrites) {
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: "HUMAN_ONLY" });
+    }
+    expect(await (await h.get(`/team/v1/memory/${ruleRecord.id}?workspaceId=${WS}`)).json()).toMatchObject({
+      status: "pending",
+      version: 1,
+    });
+    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({ injectLayerTokens: 1000 });
+
+    // A member editing its own record is recorded under the credential's member id.
+    const patched = await h.request(
+      `/team/v1/memory/${memberRecord.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 1, body: "member revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
+    );
+    expect(patched.status).toBe(200);
+    const versions = (await (await h.get(`/team/v1/memory/${memberRecord.id}/versions?workspaceId=${WS}`)).json()) as {
+      versions: MemoryVersion[];
+    };
+    expect(versions.versions[0]).toMatchObject({ action: "edit", actorKind: "member", actorId: HTTP_ALICE.id });
+
+    // The human credential with a spoofed member body actor records the human and passes requireHuman.
+    const humanNote = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("owner convention"), actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
+    expect(humanNote.status).toBe(201);
+    expect(((await humanNote.json()) as { record: MemoryRecord }).record).toMatchObject({
+      authorKind: "human",
+      authorId: HTTP_HUMAN.id,
+    });
+    const approved = await h.request(
+      `/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`,
+      json("POST", { baseVersion: 1, actor: HTTP_ALICE }, HUMAN_TOKEN),
+    );
+    expect(approved.status).toBe(200);
+    expect(await approved.json()).toMatchObject({ status: "active", version: 2 });
   });
 });
