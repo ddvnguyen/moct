@@ -11,6 +11,10 @@
 // Keep this list explicit and conservative; mmx/grafana/stitch expose writes.
 const READ_ONLY_NAMESPACES = new Set(["searxng"]);
 
+// Namespaces whose writes are intended: Stitch exists to create and edit
+// designs, and its writes touch only Stitch projects.
+const WRITE_ALLOWED_NAMESPACES = new Set(["stitch"]);
+
 // Tool-name patterns treated as mutating for denial messaging/classification.
 const WRITE_TOOL_RE = /(^|_)(write|create|update|delete|remove|patch|put|post|run|exec|start|stop|restart|deploy|push|merge|comment|approve|reject|send|trigger|mutate|modify|set|add|install|uninstall)(_|$)/i;
 
@@ -33,10 +37,11 @@ export function classifyTool(namespace, tool, meta = {}) {
 export function beforeToolCall({ namespace, tool, args, readOnlyHint, annotations } = {}) {
   const kind = classifyTool(namespace, tool, { readOnlyHint, annotations });
   if (kind === "read") return { allow: true };
+  const ns = String(namespace || "").toLowerCase();
+  if (WRITE_ALLOWED_NAMESPACES.has(ns)) return { allow: true };
   // Gated: termix writes are denied at proxy (termix-mcp-proxy is read-only);
   // everything else without an explicit readOnlyHint or allow-listed namespace
   // is denied by default.
-  const ns = String(namespace || "").toLowerCase();
   if (ns === "termix") {
     return { allow: false, reason: `termix is read-only: ${tool} is not permitted` };
   }

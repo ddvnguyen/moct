@@ -47,8 +47,9 @@ HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
 - `beforeToolCall` write-gating (default deny): a nested tool call is allowed
   only when the upstream tool declares `annotations.readOnlyHint === true` or
   its namespace is on the explicit read-only allow-list (`searxng`). `mmx`,
-  `grafana`, `stitch`, and any namespace added later by config stay gated unless
-  their tools opt in with `readOnlyHint`; `termix` writes are denied.
+  `grafana`, and any namespace added later by config stay gated unless
+  their tools opt in with `readOnlyHint`; `termix` writes are denied. `stitch`
+  writes are allowed: creating and editing designs is what it is for.
   `describe_tool` returns tool `annotations` so callers can see `readOnlyHint`.
 - `store`/`load`: pass the current store map as the `store` argument of the
   `codemode` tool (in its input schema); successful results return

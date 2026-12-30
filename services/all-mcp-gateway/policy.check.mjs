@@ -9,8 +9,8 @@ test("explicit read-only namespace allowed", () => {
   }
 });
 
-test("mmx/grafana/stitch are not implicitly read-only", () => {
-  for (const [ns, tool] of [["mmx", "memory_search"], ["grafana", "query"], ["stitch", "create_screen"]]) {
+test("mmx/grafana are not implicitly read-only", () => {
+  for (const [ns, tool] of [["mmx", "memory_search"], ["grafana", "query"]]) {
     const r = beforeToolCall({ namespace: ns, tool, args: {} });
     assert.equal(r.allow, false, `${ns}.${tool}`);
   }
@@ -80,4 +80,9 @@ test("classifyTool kinds", () => {
   assert.equal(classifyTool("mmx", "memory_search"), "unknown");
   assert.equal(classifyTool("termix", "run_command"), "write");
   assert.equal(classifyTool("github", "get_repo"), "unknown");
+});
+
+test("stitch writes are allowed; other writes stay gated", () => {
+  assert.equal(beforeToolCall({ namespace: "stitch", tool: "create_project" }).allow, true);
+  assert.equal(beforeToolCall({ namespace: "github", tool: "create_issue" }).allow, false);
 });
