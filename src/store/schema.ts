@@ -38,13 +38,15 @@
  *                        (typed records with visibility tags; backend-owned state,
  *                         NOT a projection of the ledger: a purge must remove text,
  *                         which an append-only log cannot)
+ *   v11 (com.moct.memory-insights: plugin_digest_ledger, plugin_run_activity,
+ *                     plugin_timeline; additive, CREATE IF NOT EXISTS)
  *   v9 (Team memory workspace containment, additive migration)
  *                     -> team_memory_records gains a nullable owner_workspace_id
  *                        (legacy null-workspace expert rows are owned by their home
  *                        expert; v9 writes stamp workspace_id on every record)
  */
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 /**
  * Versions whose DDL ships in FLEET_SCHEMA_SQL, oldest first. FLEET_SCHEMA_SQL
@@ -53,7 +55,7 @@ export const SCHEMA_VERSION = 10;
  * (`schema_version:<n>` -> applied_at), which is how this DB records the
  * migration history. Never drop a version from this list.
  */
-export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9, 10];
+export const APPLIED_SCHEMA_VERSIONS: readonly number[] = [2, 3, 6, 7, 8, 9, 10, 11];
 
 export const FLEET_SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
@@ -542,5 +544,45 @@ CREATE TABLE IF NOT EXISTS member_presence_event (
     surfaces_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_member_presence_event_workspace_occurred ON member_presence_event(workspace_id, occurred_at);
+
+-- plugin_digest_ledger: one row per accepted /plugin/hooks/digest delivery (v11,
+-- com.moct.memory-insights). dedupe_key = sha256(installation|event_type|raw input),
+-- so a Multica retry (new invocation_id, same input) is a no-op. invocation_id is
+-- unique: reusing one for different content is refused with 409.
+CREATE TABLE IF NOT EXISTS plugin_digest_ledger (
+    dedupe_key TEXT PRIMARY KEY,
+    invocation_id TEXT NOT NULL UNIQUE,
+    installation_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
+-- plugin_run_activity: task lifecycle rows written by the digest (v11). Holds ids,
+-- status and timestamps only, never task output.
+CREATE TABLE IF NOT EXISTS plugin_run_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    issue_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('started', 'completed', 'failed')),
+    occurred_at TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL REFERENCES plugin_digest_ledger(dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_run_activity_issue ON plugin_run_activity(workspace_id, issue_id, occurred_at);
+
+-- plugin_timeline: issue events the digest saw (v11). Comments keep the comment id
+-- and length only, never the comment body.
+CREATE TABLE IF NOT EXISTS plugin_timeline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    issue_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    ref_id TEXT,
+    length INTEGER,
+    occurred_at TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL REFERENCES plugin_digest_ledger(dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_timeline_issue ON plugin_timeline(workspace_id, issue_id, occurred_at);
 
 `;
