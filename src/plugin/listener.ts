@@ -21,7 +21,14 @@ import { recordDigest, type DigestBody } from "./digest.js";
 import { verifyHookSignature } from "./signature.js";
 import { taskInsights, type TaskInsightsBody } from "./task-insights.js";
 
-export const MAX_PLUGIN_BODY_BYTES = 256 * 1024;
+// A full issue.status_changed payload carries input.issue.description and
+// input.prev_description: each is capped at 65536 code points (fieldlimit),
+// 4 bytes per code point stored (256 KiB each), and up to 6 bytes per code
+// point when Go's JSON encoder escapes a character. Two worst-case descriptions
+// are ~768 KiB of JSON before the rest of the issue and envelope, so the old
+// 256 KiB cap rejected legitimate events. 2 MiB leaves headroom for the fields
+// beside the descriptions while still bounding request buffering.
+export const MAX_PLUGIN_BODY_BYTES = 2 * 1024 * 1024;
 
 export interface PluginListenerDeps {
   readonly env: PluginEnv;

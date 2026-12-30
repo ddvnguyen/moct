@@ -537,6 +537,12 @@ export interface InjectQuery {
   readonly taskRef?: string;
   /** Per-layer budget for this call; defaults to the injectLayerTokens setting, capped either way. */
   readonly layerTokens?: number;
+  /**
+   * When set, records linked to the task record are filtered by this reader's
+   * visibility (the plugin passes its own scope). Omitted by the other readers,
+   * whose task-linked reads stay unchanged.
+   */
+  readonly scope?: MemoryScope;
 }
 
 export interface InjectedRecord {
@@ -1651,6 +1657,7 @@ export class TeamMemoryStore {
     }
     const requested = query.layerTokens ?? (await this.settings()).injectLayerTokens;
     const layerTokens = Math.min(MEMORY_INJECT_LAYER_CAP_TOKENS, Math.max(0, Math.floor(requested)));
+    const taskLinkVisibility = query.scope === undefined ? null : this.visibility(query.scope);
     const homes: Record<HomeKind, string | null> = {
       task: nonEmpty(query.taskRef) ? query.taskRef : null,
       channel: nonEmpty(query.channelRef) ? query.channelRef : null,
@@ -1674,15 +1681,19 @@ export class TeamMemoryStore {
       ];
       if (kind === "task") {
         // The task picture: whatever is linked to the current task record.
+        // With a scope (the plugin path), a linked record must also pass that
+        // reader's visibility, so another expert's how_to_work never leaks in.
+        const linkedWhere = taskLinkVisibility === null ? "" : ` AND ${taskLinkVisibility.sql}`;
         rows.push(
           ...(await this.db.all(
             `SELECT r.* FROM team_memory_records t
              JOIN team_memory_links l ON l.from_id = t.id OR l.to_id = t.id
              JOIN team_memory_records r ON r.id = CASE WHEN l.from_id = t.id THEN l.to_id ELSE l.from_id END
-             WHERE t.workspace_id = ? AND t.unique_key = ? AND r.status = 'active' AND r.workspace_id = ?`,
+             WHERE t.workspace_id = ? AND t.unique_key = ? AND r.status = 'active' AND r.workspace_id = ?${linkedWhere}`,
             query.workspaceId,
             ref,
             query.workspaceId,
+            ...(taskLinkVisibility?.params ?? []),
           )),
         );
       }

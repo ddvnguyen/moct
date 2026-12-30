@@ -57,17 +57,25 @@ function parseEvent(eventType: string, input: unknown): Parsed {
     return { ok: true, rows: { table: "plugin_run_activity", status, taskId: record["task_id"].toLowerCase() } };
   }
   if (eventType === "comment.created") {
-    if (!isUuid(record["comment_id"])) return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.comment_id (uuid)" };
-    const length = record["length"];
-    if (typeof length !== "number" || !Number.isInteger(length) || length < 0) {
-      return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.length (non-negative integer)" };
-    }
-    return { ok: true, rows: { table: "plugin_timeline", refId: record["comment_id"].toLowerCase(), length } };
+    // The Multica bus sends the comment.created payload from handler/comment.go
+    // createdPayload: input.comment is the CommentResponse (id + content, plus
+    // fields we ignore). Keep only the id and the content length, never the body.
+    const comment = record["comment"];
+    const fields = typeof comment === "object" && comment !== null ? (comment as Record<string, unknown>) : {};
+    if (!isUuid(fields["id"])) return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.comment.id (uuid)" };
+    const content = fields["content"];
+    if (typeof content !== "string") return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.comment.content (string)" };
+    const length = [...content].length;
+    return { ok: true, rows: { table: "plugin_timeline", refId: fields["id"].toLowerCase(), length } };
   }
   if (eventType === "issue.status_changed") {
-    const to = record["to_status"];
+    // Payload from handler/issue.go updatedPayload: input.issue is the full
+    // IssueResponse and input.prev_status is the previous status string.
+    const issue = record["issue"];
+    const fields = typeof issue === "object" && issue !== null ? (issue as Record<string, unknown>) : {};
+    const to = fields["status"];
     if (typeof to !== "string" || to === "" || to.length > 64) {
-      return { ok: false, code: "BAD_INPUT", message: "issue.status_changed needs input.to_status" };
+      return { ok: false, code: "BAD_INPUT", message: "issue.status_changed needs input.issue.status" };
     }
     return { ok: true, rows: { table: "plugin_timeline", refId: to, length: null } };
   }

@@ -67,10 +67,12 @@ export function createPluginMcpServer(memory: TeamMemoryStore, workspaceUuid: st
     if (name === "memory_inject") {
       const issueId = args["issue_id"];
       if (issueId !== undefined && !isUuid(issueId)) return text({ ok: false, error: "issue_id must be a uuid" }, true);
+      const scope = pluginReaderScope(workspaceUuid, issueId);
       const injection = await memory.inject({
         expertId: PLUGIN_EXPERT_ID,
         workspaceId: workspaceRef(workspaceUuid),
         ...(issueId === undefined ? {} : { taskRef: issueRef(issueId) }),
+        scope,
       });
       return text({ ok: true, ...injection });
     }
