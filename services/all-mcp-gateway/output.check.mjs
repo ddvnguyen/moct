@@ -69,3 +69,10 @@ test("capResult caps failed error message/stack", () => {
   const capped = capResult(result);
   assert.ok(JSON.stringify(capped).length <= OUTPUT_CAP_CHARS);
 });
+
+test("capResult drops oversized storeWrites", () => {
+  const capped = capResult({ ok: true, output: [], calls: [], storeWrites: { set: { k: "y".repeat(600_000) }, delete: [] } });
+  assert.ok(JSON.stringify(capped).length <= OUTPUT_CAP_CHARS);
+  assert.equal(capped.storeWrites, undefined);
+  assert.match(capped.storeWritesDropped, /not returned/);
+});

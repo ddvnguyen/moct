@@ -157,6 +157,13 @@ export function capResult(result, capChars = OUTPUT_CAP_CHARS) {
     if (typeof capped.error.stack === "string") capped.error.stack = hardCapString(capped.error.stack, 4096);
   }
 
+  // storeWrites must round-trip intact, so an oversized set is dropped, not cut.
+  const storeCap = Math.floor(capChars / 4);
+  if (capped.storeWrites && jsonLength(capped.storeWrites) > storeCap) {
+    delete capped.storeWrites;
+    capped.storeWritesDropped = `store writes exceeded ${storeCap} chars and were not returned; store only small state`;
+  }
+
   const hasValue = Object.prototype.hasOwnProperty.call(result, "value") && result.value !== undefined;
   if (hasValue) {
     capped.value = truncateValue(result.value, Math.max(0, Math.floor(capChars * 0.35)));
