@@ -1,9 +1,11 @@
 // Context & Memory panel for com.moct.memory-insights (M-1229).
 //
 // Read-only. It shows MOCT memory for the open issue and the run activity the digest
-// hook recorded. The issue is taken by the host from the signed ui call; this file
-// never passes an issue id in the input. Single script, no imports: it runs in a
-// sandboxed frame with no credential, and every call goes over the host bridge.
+// hook recorded. The issue id comes from GET /context (the host only attaches the
+// issue to that call) and is sent as the top-level issue_id of the hook call, the
+// same shape @multica/plugin-sdk hooks.invoke sends; it is never taken from input.
+// Single script, no imports: it runs in a sandboxed frame with no credential, and
+// every call goes over the host bridge.
 
 const pending = new Map();
 const port = globalThis.__multicaPluginBridgePortV2;
@@ -68,8 +70,15 @@ function timelineRow(entry) {
 async function load() {
   render(`<p class="muted">Loading context…</p>`);
   try {
-    // The host signs this call with the issue from the panel context.
-    const result = await call("POST", `/hooks/${encodeURIComponent("task_insights_ui")}`, { trigger: "ui", input: {} });
+    const context = await call("GET", "/context");
+    const issueId = context?.issue?.id;
+    if (typeof issueId !== "string" || issueId === "") throw new Error("This panel is not mounted on an issue.");
+    // The host sets the hook's issue only from this top-level field.
+    const result = await call("POST", `/hooks/${encodeURIComponent("task_insights_ui")}`, {
+      trigger: "ui",
+      issue_id: issueId,
+      input: {},
+    });
     if (result?.status !== "ok") throw new Error(result?.error ?? "The hook did not answer.");
     const data = result.output;
     render(`

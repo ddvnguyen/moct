@@ -58,6 +58,10 @@
         "transport": { "type": "http", "url": "https://moct-plugin.ddvnguyen.com/plugin/hooks/digest" },
         "timeout_ms": 10000
       }
+    ],
+
+    "resources": [
+      { "type": "skill", "key": "moct-memory", "entry": "skills/moct-memory/SKILL.md" }
     ]
   }
 }
