@@ -1,46 +1,46 @@
 // all-mcp-gateway: host-side write-policy boundary for nested tool calls
-// inside codemode. Read-only namespaces pass freely; mutating/host-exec
-// upstreams (termix, github writes, dsh) are gated.
+// inside codemode. Default deny: a call is allowed only when the upstream tool
+// declares `annotations.readOnlyHint === true` or its namespace is on the
+// explicit read-only allow-list below. Everything else (including unknown
+// namespaces added later by config) is gated/denied.
 //
-// beforeToolCall({ namespace, tool, args }) -> { allow: boolean, reason?: string }
+// beforeToolCall({ namespace, tool, args, readOnlyHint, annotations })
+//   -> { allow: boolean, reason?: string }
 
-// Namespaces considered read-only by default (allow freely).
-const READ_ONLY_NAMESPACES = new Set(["stitch", "mmx", "grafana", "searxng", "search"]);
+// Namespaces whose upstream contract is read-only (no mutating tools).
+// Keep this list explicit and conservative; mmx/grafana/stitch expose writes.
+const READ_ONLY_NAMESPACES = new Set(["searxng"]);
 
-// Namespaces that are mutating/host-exec capable and require gating.
-const GATED_NAMESPACES = new Set(["termix", "github", "dsh"]);
-
-// Tool-name patterns treated as reads even inside gated namespaces.
-const READ_TOOL_RE = /^(get|list|search|read|query|describe|status|health|fetch|find|show|inspect|logs?|metrics?|ping)/i;
-
-// Tool-name patterns always considered mutating.
+// Tool-name patterns treated as mutating for denial messaging/classification.
 const WRITE_TOOL_RE = /(^|_)(write|create|update|delete|remove|patch|put|post|run|exec|start|stop|restart|deploy|push|merge|comment|approve|reject|send|trigger|mutate|modify|set|add|install|uninstall)(_|$)/i;
 
-export function classifyTool(namespace, tool) {
-  const ns = String(namespace || "").toLowerCase();
-  if (READ_ONLY_NAMESPACES.has(ns)) return "read";
-  if (GATED_NAMESPACES.has(ns)) {
-    const t = String(tool || "");
-    if (WRITE_TOOL_RE.test(t)) return "write";
-    if (READ_TOOL_RE.test(t)) return "read";
-    // Unknown tools in gated namespaces default to gated (require approval).
-    return "unknown";
-  }
-  // Unknown namespaces default to read-only (allow) but logged.
-  return "read";
+function hasReadOnlyHint(meta = {}) {
+  if (meta.readOnlyHint === true) return true;
+  const annotations = meta.annotations;
+  return Boolean(annotations && annotations.readOnlyHint === true);
 }
 
-export function beforeToolCall({ namespace, tool, args } = {}) {
-  const kind = classifyTool(namespace, tool);
+export function classifyTool(namespace, tool, meta = {}) {
+  const ns = String(namespace || "").toLowerCase();
+  if (hasReadOnlyHint(meta)) return "read";
+  if (READ_ONLY_NAMESPACES.has(ns)) return "read";
+  const t = String(tool || "");
+  if (WRITE_TOOL_RE.test(t)) return "write";
+  // Unknown tools/namespaces are not assumed read-only.
+  return "unknown";
+}
+
+export function beforeToolCall({ namespace, tool, args, readOnlyHint, annotations } = {}) {
+  const kind = classifyTool(namespace, tool, { readOnlyHint, annotations });
   if (kind === "read") return { allow: true };
   // Gated: termix writes are denied at proxy (termix-mcp-proxy is read-only);
-  // github/dsh writes require explicit policy approval (default deny here,
-  // surfaced to caller as a gated denial so codemode can report it).
+  // everything else without an explicit readOnlyHint or allow-listed namespace
+  // is denied by default.
   const ns = String(namespace || "").toLowerCase();
   if (ns === "termix") {
     return { allow: false, reason: `termix is read-only: ${tool} is not permitted` };
   }
-  return { allow: false, reason: `gated: ${namespace}.${tool} requires approval (default deny)` };
+  return { allow: false, reason: `gated: ${namespace}.${tool} requires approval (default deny; mark readOnlyHint or allowlist the namespace)` };
 }
 
 // Allow callers to override policy for specific (namespace, tool) pairs.
@@ -50,7 +50,7 @@ export function setPolicyOverride(namespace, tool, allow) {
 }
 export function clearPolicyOverrides() { overrides.clear(); }
 
-export function beforeToolCallWithOverrides(input) {
+export function beforeToolCallWithOverrides(input = {}) {
   const key = `${input.namespace}::${input.tool}`;
   if (overrides.has(key)) {
     const allow = overrides.get(key);

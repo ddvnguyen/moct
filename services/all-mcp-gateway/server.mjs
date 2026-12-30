@@ -3,7 +3,6 @@ import http from "node:http";
 import fs from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { loadConfig, watchConfig, getConfig, onConfigChange } from "./config.mjs";
@@ -15,14 +14,12 @@ const VERSION = "0.1.0";
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8799);
 const GATE_PORT = Number(process.env.GATE_PORT || 8798);
+const GATE_HOST = process.env.GATE_HOST || "0.0.0.0";
 
-// Access config
-const ACCESS_ISSUER = (process.env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
-const ACCESS_AUDS = (process.env.ACCESS_AUD || "").split(",").map((s) => s.trim()).filter(Boolean);
-const ACCESS_ON = Boolean(ACCESS_ISSUER && ACCESS_AUDS.length);
-const jwks = ACCESS_ON ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/access/certs`)) : null;
+function splitList(raw) {
+  return String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
 
-// Client tokens (tailnet)
 function parseClientTokens(raw) {
   const out = [];
   for (const part of String(raw || "").split(",")) {
@@ -34,10 +31,46 @@ function parseClientTokens(raw) {
   }
   return out;
 }
-const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS || process.env.ALL_MCP_CLIENT_TOKENS);
 
-const OWNER_EMAILS = new Set((process.env.MMX_OWNER_EMAILS || process.env.ALL_MCP_OWNER_EMAILS || "")
-  .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
+// Pure env readers so startup validation and owner checks can be unit tested.
+export function readAccessConfig(env = process.env) {
+  const issuer = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
+  const auds = splitList(env.ACCESS_AUD);
+  const ownerEmails = new Set(splitList(env.MMX_OWNER_EMAILS || env.ALL_MCP_OWNER_EMAILS || "").map((e) => e.toLowerCase()));
+  const accessOn = Boolean(issuer && auds.length > 0);
+  return { issuer, auds, ownerEmails, accessOn };
+}
+
+// Fail closed: when Cloudflare Access is configured, an empty owner allow-list
+// must refuse to start instead of accepting any valid Access JWT.
+export function validateStartupConfig(env = process.env) {
+  const access = readAccessConfig(env);
+  if (access.accessOn && access.ownerEmails.size === 0) {
+    throw new Error(
+      "refusing to start: Cloudflare Access is enabled (ACCESS_TEAM_DOMAIN + ACCESS_AUD) but MMX_OWNER_EMAILS/ALL_MCP_OWNER_EMAILS is empty; any valid Access JWT would be accepted",
+    );
+  }
+  return access;
+}
+
+export function isOwnerEmail(email, env = process.env) {
+  const { ownerEmails } = readAccessConfig(env);
+  const e = String(email || "").toLowerCase();
+  return ownerEmails.size > 0 && ownerEmails.has(e);
+}
+
+let runtime = null;
+function getRuntime() {
+  if (runtime) return runtime;
+  const access = readAccessConfig(process.env);
+  runtime = {
+    ...access,
+    jwks: access.accessOn ? createRemoteJWKSet(new URL(`${access.issuer}/cdn-cgi/access/certs`)) : null,
+    clientTokens: parseClientTokens(process.env.MMX_CLIENT_TOKENS || process.env.ALL_MCP_CLIENT_TOKENS),
+  };
+  return runtime;
+}
+function resetRuntime() { runtime = null; }
 
 const upstream = new UpstreamManager();
 
@@ -60,11 +93,13 @@ function buildSandbox() {
 async function validateJwt(req) {
   const token = req.headers["cf-access-jwt-assertion"];
   if (typeof token !== "string" || !token) return { ok: false, present: false };
-  if (!jwks) return { ok: false, present: true };
+  const cfg = getRuntime();
+  if (!cfg.jwks) return { ok: false, present: true };
   try {
-    const { payload } = await jwtVerify(token, jwks, { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS });
-    const email = (payload.email || "").toLowerCase();
-    if (OWNER_EMAILS.size > 0 && !OWNER_EMAILS.has(email)) return { ok: false, present: true };
+    const { payload } = await jwtVerify(token, cfg.jwks, { issuer: cfg.issuer, audience: cfg.auds });
+    const email = String(payload.email || "").toLowerCase();
+    // Fail closed: an empty owner allow-list authorizes nobody.
+    if (cfg.ownerEmails.size === 0 || !cfg.ownerEmails.has(email)) return { ok: false, present: true };
     return { ok: true, present: true, email };
   } catch {
     return { ok: false, present: true };
@@ -75,10 +110,10 @@ function bearerClient(authHeader) {
   const m = /^Bearer\s+(.+)$/i.exec(authHeader || "");
   if (!m) return null;
   const tok = m[1].trim();
-  return CLIENT_TOKENS.find((c) => c.token === tok) || null;
+  return getRuntime().clientTokens.find((c) => c.token === tok) || null;
 }
 
-async function authenticate(req) {
+async function authenticate(req, { gate = false } = {}) {
   // returns { ok, status, wwwAuthenticate? }
   const jwtRes = await validateJwt(req);
   if (jwtRes.present) {
@@ -87,6 +122,10 @@ async function authenticate(req) {
   const bc = bearerClient(req.headers.authorization);
   if (req.headers.authorization) {
     return bc ? { ok: true } : { ok: false, status: 403 };
+  }
+  if (gate) {
+    // Direct access to the gate listener without credentials fails closed.
+    return { ok: false, status: 403 };
   }
   return { ok: false, status: 401, wwwAuthenticate: 'Bearer realm="OAuth"' };
 }
@@ -124,11 +163,12 @@ function createMcpServer() {
         },
         {
           name: "codemode",
-          description: "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load().",
+          description: "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist.",
           inputSchema: {
             type: "object",
             properties: {
               code: { type: "string", description: "Async JS function body" },
+              store: { type: "object", description: "Persisted store values available to load(key); updates come back in result.storeWrites", additionalProperties: true },
             },
             required: ["code"],
             additionalProperties: false,
@@ -150,9 +190,10 @@ function createMcpServer() {
     }
     if (name === "codemode") {
       const code = String(args?.code || "");
+      const store = args?.store && typeof args.store === "object" && !Array.isArray(args.store) ? args.store : undefined;
       const sb = buildSandbox();
       try {
-        const result = await runCodemode(sb, code, { store: args?.store });
+        const result = await runCodemode(sb, code, { store });
         await sb.close();
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       } catch (err) {
@@ -166,46 +207,55 @@ function createMcpServer() {
   return server;
 }
 
-// HTTP server
-const httpServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  if (url.pathname === "/healthz") {
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("ok");
-    return;
-  }
-  if (url.pathname !== "/mcp") {
-    res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not found\n");
-    return;
-  }
+function createRequestHandler({ gate = false } = {}) {
+  return async (req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    if (url.pathname === "/healthz") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+    if (url.pathname !== "/mcp") {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found\n");
+      return;
+    }
 
-  // authenticate
-  const auth = await authenticate(req);
-  if (!auth.ok) {
-    const headers = { "Content-Type": "text/plain" };
-    if (auth.wwwAuthenticate) headers["WWW-Authenticate"] = auth.wwwAuthenticate;
-    res.writeHead(auth.status, headers);
-    res.end(auth.status === 401 ? "Unauthorized\n" : "Forbidden\n");
-    return;
-  }
+    const auth = await authenticate(req, { gate });
+    if (!auth.ok) {
+      const headers = { "Content-Type": "text/plain" };
+      if (auth.wwwAuthenticate) headers["WWW-Authenticate"] = auth.wwwAuthenticate;
+      res.writeHead(auth.status, headers);
+      res.end(auth.status === 401 ? "Unauthorized\n" : "Forbidden\n");
+      return;
+    }
 
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  const server = createMcpServer();
-  await server.connect(transport);
-  await transport.handleRequest(req, res);
-});
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const server = createMcpServer();
+    await server.connect(transport);
+    await transport.handleRequest(req, res);
+  };
+}
 
-async function main() {
-  // load env file if present
-  const envFile = process.env.ALL_MCP_ENV_FILE || "/etc/all-mcp/env";
+// HTTP servers: internal app listener (loopback) and Access gate listener.
+const httpServer = http.createServer(createRequestHandler({ gate: false }));
+const gateServer = http.createServer(createRequestHandler({ gate: true }));
+
+function loadEnvFile(envFile = process.env.ALL_MCP_ENV_FILE || "/etc/all-mcp/env", targetEnv = process.env) {
   try {
     const raw = fs.readFileSync(envFile, "utf8");
-    for (const line of raw.split(/\n/)) {
+    for (const line of raw.split(/\r?\n/)) {
       const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
-      if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+      if (m && !targetEnv[m[1]]) targetEnv[m[1]] = m[2].replace(/^["']|["']$/g, "");
     }
   } catch {}
+}
+
+async function main() {
+  // load env file before reading Access/client token config
+  loadEnvFile();
+  validateStartupConfig(process.env);
+  resetRuntime();
 
   loadConfig();
   watchConfig();
@@ -218,8 +268,17 @@ async function main() {
     console.log(`tools: search_tools, describe_tool, codemode`);
   });
 
+  if (GATE_PORT && GATE_PORT !== PORT) {
+    gateServer.listen(GATE_PORT, GATE_HOST, () => {
+      console.log(`all-mcp-gateway Access gate listening on ${GATE_HOST}:${GATE_PORT}`);
+    });
+  } else if (GATE_PORT === PORT) {
+    console.warn("GATE_PORT equals PORT; Access gate listener not started");
+  }
+
   const shutdown = async () => {
     await upstream.close();
+    gateServer.close();
     httpServer.close(() => process.exit(0));
   };
   process.on("SIGTERM", shutdown);

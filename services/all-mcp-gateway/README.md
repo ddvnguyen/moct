@@ -8,22 +8,53 @@ servers, powered by `@earendil-works/pi-codemode` (QuickJS WASM sandbox).
 
 ```bash
 cd services/all-mcp-gateway && npm ci && npm test
-HOST=127.0.0.1 PORT=8799 node server.mjs
+HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
 ```
+
+## Listeners, tunnel and tailnet access
+
+- **App listener:** `HOST:PORT` (default `127.0.0.1:8799`, loopback only).
+  Handles `/mcp` and `/healthz`; accepts Access JWT or loopback/tailnet client bearer.
+- **Access gate listener:** `GATE_HOST:GATE_PORT` (default `0.0.0.0:8798`).
+  This is the only port exposed outside the container:
+  - Cloudflare Tunnel `all-mcp.ddvnguyen.com` -> `ctrl-mcp` `:8798`
+    (`cloudflared` connects to `10.10.10.60:8798`) with a `Cf-Access-Jwt-Assertion`.
+  - Tailnet MCP clients call `http://<ctrl-mcp tailnet IP>:8798/mcp` with
+    `Authorization: Bearer <token>` where the token is configured in
+    `MMX_CLIENT_TOKENS` / `ALL_MCP_CLIENT_TOKENS` (format `label:token` or `token`).
+  - Requests with no credentials or an invalid JWT/bearer get `403`; the public
+    Cloudflare Access edge returns `401` with `WWW-Authenticate: Bearer realm="OAuth"`
+    for unauthenticated clients.
+- **Fail-closed Access auth:** `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` enable Access
+  JWT validation. If they are set and `MMX_OWNER_EMAILS` /
+  `ALL_MCP_OWNER_EMAILS` is empty, the server refuses to start (an empty owner
+  list never accepts any JWT).
 
 ## Config
 
 - Upstream registry: `/etc/all-mcp/mcpServers.json` (see `mcpServers.example.json`), hot-reloaded.
-- Secrets: `/etc/all-mcp/env` (chmod 600), loaded into process.env; entries may use `${ENV_VAR}`.
+- Secrets: `/etc/all-mcp/env` (chmod 600), loaded into process.env before config is read; entries may use `${ENV_VAR}`.
 - Access: `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `MMX_OWNER_EMAILS` (or `ALL_MCP_*`).
+- Listeners: `HOST`, `PORT`, `GATE_HOST`, `GATE_PORT`.
 
 ## Guardrails
 
-- Output cap: ~10K tokens (40 KB) host-side truncation.
+- Output cap: ~10K tokens (40 KB) host-side cap on the whole `codemode` result —
+  `output` items (text and image data), returned `value`, `calls`, and error
+  message/stack. `return await tools.x()` cannot flood the caller.
 - Worker cap: max 8 concurrent QuickJS workers.
 - Per-call timeout: 60s.
-- `beforeToolCall` write-gating: read-only namespaces pass; termix/github/dsh gated.
-- Auth: Cloudflare Access JWT (403 on invalid) or tailnet client bearer; no creds -> 401 with `WWW-Authenticate: Bearer realm="OAuth"`.
+- `beforeToolCall` write-gating (default deny): a nested tool call is allowed
+  only when the upstream tool declares `annotations.readOnlyHint === true` or
+  its namespace is on the explicit read-only allow-list (`searxng`). `mmx`,
+  `grafana`, `stitch`, and any namespace added later by config stay gated unless
+  their tools opt in with `readOnlyHint`; `termix` writes are denied.
+  `describe_tool` returns tool `annotations` so callers can see `readOnlyHint`.
+- `store`/`load`: pass the current store map as the `store` argument of the
+  `codemode` tool (in its input schema); successful results return
+  `storeWrites` (`{ set, delete }`) for the caller to persist and send back on
+  the next call. Failed executions report no writes.
+- Auth: Cloudflare Access JWT (403 on invalid) or tailnet client bearer; no creds -> 401 with `WWW-Authenticate: Bearer realm="OAuth"` on the app listener, 403 on the gate listener.
 
 ## Tests
 

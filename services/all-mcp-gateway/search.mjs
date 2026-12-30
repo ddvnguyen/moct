@@ -45,6 +45,7 @@ export function describeTools(tools, names) {
         description: t.description || "",
         inputSchema: t.inputSchema || { type: "object" },
         outputSchema: t.outputSchema,
+        annotations: t.annotations,
       });
     }
   }
