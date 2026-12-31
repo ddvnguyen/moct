@@ -108,8 +108,10 @@ def run_sweep(arm_result, *, cooling_until=None, apply=False, as_violator=True):
         clear_calls.append(cid)
         return True, {}
 
-    def fake_sh(*a, **k):
-        raise AssertionError("unexpected shell call in test: %r" % (a,))
+    def fake_sh(args, timeout=90):
+        if args[0:3] == ["multica", "agent", "tasks"]:
+            return 0, "[]", ""
+        raise AssertionError("unexpected shell call in test: %r" % (args,))
 
     s.collect_v2_facts = fake_collect
     s.build_invariant = fake_inv
@@ -119,6 +121,9 @@ def run_sweep(arm_result, *, cooling_until=None, apply=False, as_violator=True):
     s.load_sweep_config = lambda path=None: {}
     s.clear_wait_metadata = fake_clear
     s.sh = fake_sh
+    s.read_breaker_state = lambda: {"sent": {}, "pending": {}}
+    s.write_breaker_state = lambda st: None
+    s.notify_leader = lambda *a, **k: {"ok": True, "agent": s.CLAUDE_ARC_ID, "armed": True}
 
     agent_row = {}
     if cooling_until:

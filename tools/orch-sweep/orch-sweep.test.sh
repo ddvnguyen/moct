@@ -24,7 +24,10 @@ NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 printf '{"flag_on":true,"tiers":[{"name":"seeded","enabled":true,"manual_only":false,"cooldown_until":null,"members":[{"runtime_id":"rt-seed","runtime_status":"online","runtime_last_seen_at":"%s","free_slots":2}]}]}' "$NOW" > "$shim/route.json"
 PATH="$shim:$PATH"
 export PATH
-trap 'rm -rf "$shim"' EXIT
+export ORCH_SWEEP_BREAKER_STATE="$PWD/.test-breaker.$$.json"
+trap 'rm -rf "$shim"; rm -f "$ORCH_SWEEP_BREAKER_STATE"' EXIT
+# Each embedded check is an independent sweep pass: start it with fresh breaker state.
+python3() { rm -f "$ORCH_SWEEP_BREAKER_STATE"; command python3 "$@"; }
 check() { # check <name> <payload-json>
   local name="$1" payload="$2"
   if python3 - "$name" "$payload" <<'EOF'; then
@@ -737,6 +740,8 @@ def fake_sh(args, timeout=90):
         return 0, json.dumps({"id": "epic"}), ""
     if args[0:4] == ["multica", "issue", "metadata", "get"]:
         return 1, "", "key not found"
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 out = s.sweep_v2([issue], T, {}, [], apply=False, limit=6, card_cap=40,
@@ -853,6 +858,8 @@ def fake_sh(args, timeout=90):
         if fail_create[0]:
             return 1, "", "boom"
         return 0, json.dumps({"id": "w1"}), ""
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 
@@ -946,6 +953,8 @@ def fake_sh(args, timeout=90):
         return 0, json.dumps({"id": "w1"}), ""
     if args[0:3] == ["multica", "issue", "get"]:
         return 0, "", ""
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 WRITES = lambda: [c for c in calls if c[0:4] in
@@ -1050,6 +1059,8 @@ def fake_sh(args, timeout=90):
     if args[0:4] == ["multica", "issue", "metadata", "set"]:
         arm_state["v"] = json.loads(args[args.index("--value") + 1])
         return 0, "", ""
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 s.card_wakeups = lambda cid: wakeups[0]
@@ -1134,6 +1145,8 @@ def queue_for(runs):
             return 0, json.dumps({"id": "epic"}), ""
         if args[0:4] == ["multica", "issue", "metadata", "get"]:
             return 1, "", "key not found"
+        if args[0:3] == ["multica", "agent", "tasks"]:
+            return 0, "[]", ""
         raise AssertionError("unexpected call " + repr(args))
     s.sh = fake_sh
     issues = [{"id": "i591", "identifier": "M-591", "status": "wait_for_decision",
@@ -1189,6 +1202,8 @@ def fake_sh(args, timeout=90):
             {"target_type": "agent", "target_id": lead, "status": "queued"}]}), ""
     if args[0:4] == ["multica", "issue", "wakeup", "create"]:
         return 0, json.dumps({"id": "lw1"}), ""
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 s.card_wakeups = lambda cid: wakeups[0]
@@ -1271,6 +1286,8 @@ def sweep_with(runs):
             return 0, json.dumps({"id": "epic"}), ""
         if args[0:4] == ["multica", "issue", "metadata", "get"]:
             return 1, "", "key not found"
+        if args[0:3] == ["multica", "agent", "tasks"]:
+            return 0, "[]", ""
         raise AssertionError("unexpected call " + repr(args))
     s.sh = fake_sh
     return s.sweep_v2([issue], T, {}, [], apply=False, limit=6, card_cap=40,
@@ -2525,7 +2542,7 @@ ready_route = lambda rid: {
 unready_route = lambda rid: {"flag_on": False, "tiers": []}
 
 issues = [
-    {"id": "i-m269", "identifier": "M-269", "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
+    {"id": "i-m269", "identifier": s.LEADER_CARD, "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
      "last_activity_at": iso(T - timedelta(minutes=5)), "metadata": {}},
     # Overdue via custom wait_timeout_min=15 (elapsed 25m)
     {"id": "i-over", "identifier": "M-10", "status": "in_progress", "assignee_id": "a1",
@@ -2618,7 +2635,7 @@ def fake_sh(args, timeout=90):
 s.sh = fake_sh
 s.ACTIVITY = None
 issues = [
-    {"id": "i-m269", "identifier": "M-269", "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
+    {"id": "i-m269", "identifier": s.LEADER_CARD, "status": "in_progress", "assignee_id": s.CLAUDE_ARCHITECT_ID,
      "last_activity_at": iso(T - timedelta(minutes=5)), "metadata": {}},
     {"id": "i-merr", "identifier": "M-50", "status": "in_progress", "assignee_id": "a-bad",
      "last_activity_at": iso(T - timedelta(minutes=70)), "metadata": {}},
@@ -2834,6 +2851,8 @@ def fake_sh(args, timeout=90):
     if args[0:4] == ["multica", "issue", "metadata", "set"]:
         arm_state["v"] = json.loads(args[args.index("--value") + 1])
         return 0, "", ""
+    if args[0:3] == ["multica", "agent", "tasks"]:
+        return 0, "[]", ""
     raise AssertionError("unexpected call " + repr(args))
 s.sh = fake_sh
 s.card_wakeups = lambda cid: wakeups[0]
@@ -2873,6 +2892,8 @@ def sweep_with():
             return 0, json.dumps({"id": "epic"}), ""
         if args[0:4] == ["multica", "issue", "metadata", "get"]:
             return 1, "", "key not found"
+        if args[0:3] == ["multica", "agent", "tasks"]:
+            return 0, "[]", ""
         raise AssertionError("unexpected call " + repr(args))
     s.sh = fake_sh
     issue = {"id": "i1", "identifier": "M-1", "status": "blocked",
