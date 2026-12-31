@@ -207,6 +207,9 @@ BREAKER_HEALTH_REPEAT_MIN = 6 * 60
 BREAKER_WAIT_REPEAT_MIN = 4 * 60
 BREAKER_PERM_ERR_RE = re.compile(r"permission|architect role|archived|not allowed|forbidden", re.I)
 ARM_REFUSALS = []            # arm_wake refusals of this pass, for the breaker
+# arm_wake results that are not a failed create (M-1301 quiet outcomes included).
+NOT_A_CREATE_FAILURE = ("armed", "dry_run", "refused", "member_held",
+                        "mention_dedup", "mention_stalled", "mention_deferred")
 # M-86 fix (2026-12-17, 3x misfire): standing index/report cards are never
 # D2 violators. The D2 "todo/start-it-now" rule is for engineer work with a
 # deliverable; index cards take no ticks, have nothing to start, and the
@@ -2090,7 +2093,7 @@ def build_control_plane_errors(board, v2, names, scfg, agent_row=None, t=None, a
         # wakeup-create-failed: any v2 create that did not arm.
         v2 = v2 or {}
         for a in (v2.get("actions") or []):
-            if isinstance(a, dict) and not a.get("armed") and not a.get("dry_run") and not a.get("refused") and a.get("cause"):
+            if isinstance(a, dict) and a.get("cause") and not any(a.get(k) for k in NOT_A_CREATE_FAILURE):
                 errors.append({"kind": "wakeup-create-failed",
                                "detail": f"{a.get('card')}:{a.get('cause')}:{str(a.get('error') or 'create failed')[:120]}"})
         for e in (v2.get("escalations") or []):
@@ -3658,6 +3661,12 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None,
     # defeat the 72 h idle rule).
     if is_architect_target(agent_id):
         act["wakeup_kind"] = "mention"
+        # A mention starts a run at once, so it cannot carry a delayed wake
+        # (quota reset): post nothing now, a later tick mentions when due.
+        delay = flags[flags.index("--after") + 1] if "--after" in flags else ""
+        if delay.endswith("m") and int(delay[:-1]) > 1:
+            act.update({"mention_deferred": True, "defer_min": int(delay[:-1])})
+            return act
         marker, merr = read_mention_marker(card_id)
         if merr and merr != "absent":
             # Unknown whether this card was already mentioned: fail closed
@@ -4246,11 +4255,21 @@ def reviewer_quota_guard(fact, names=None, all_prs=None, t=None, apply=False, li
         fc, _, cd_min, cd_until = classify_failure(r.get("error"))
         if fc not in ("provider_quota_limit", "provider_rate_limit"):
             continue
+        failed_at = parse_ts(r.get("completed_at") or r.get("created_at"))
         # This is a quota failure by a reviewer agent
         if newest_reviewer_quota_run is None:
             newest_reviewer_quota_run = r
             newest_reviewer_quota_class = fc
             newest_reviewer_quota_reset = cd_until
+            if failed_at and failed_at.tzinfo:
+                if cd_min:
+                    newest_reviewer_quota_reset = (
+                        failed_at + timedelta(minutes=cd_min)).isoformat()
+                elif cd_until:  # clock time: first occurrence after the failure
+                    reset_at = parse_ts(cd_until)
+                    while reset_at - timedelta(days=1) > failed_at:
+                        reset_at -= timedelta(days=1)
+                    newest_reviewer_quota_reset = reset_at.isoformat()
             # Use the first (newest) one; runs are ordered newest-first
             break
 
@@ -4264,7 +4283,7 @@ def reviewer_quota_guard(fact, names=None, all_prs=None, t=None, apply=False, li
         try:
             reset_dt = datetime.fromisoformat(newest_reviewer_quota_reset.replace("Z", "+00:00"))
             delta_min = int((reset_dt - t).total_seconds() / 60)
-            wake_min = max(1, delta_min + COOLDOWN_WAKE_SLACK_MIN)
+            wake_min = delta_min + COOLDOWN_WAKE_SLACK_MIN if delta_min > 0 else 1
         except Exception:
             pass
     if wake_min is None:
@@ -4991,7 +5010,7 @@ def wake_result_accounting(card, a):
                 "error": str(a)}
     if a.get("armed") or a.get("dry_run"):
         return None
-    if a.get("member_held") or a.get("mention_dedup") or a.get("mention_stalled"):
+    if not a.get("refused") and any(a.get(k) for k in NOT_A_CREATE_FAILURE):
         return None
     entry = {"card": card, "cause": a.get("cause")}
     if a.get("refused"):
@@ -5163,8 +5182,8 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
                                         "budget_before": a.get("budget_before"),
                                         "error": a.get("error")})
                     covered[v["card"]] = "escalation:" + a["refused"]
-                elif a.get("mention_dedup"):
-                    covered[v["card"]] = "wakeup:mention-dedup"
+                elif a.get("mention_dedup") or a.get("mention_deferred"):
+                    covered[v["card"]] = "wakeup:mention-" + ("dedup" if a.get("mention_dedup") else "deferred")
                 elif a.get("armed") or a.get("dry_run"):
                     covered[v["card"]] = "wakeup:reviewer-quota-guard"
                 else:
@@ -5189,8 +5208,8 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
                                     "budget_before": a.get("budget_before"),
                                     "error": a.get("error")})
                 covered[v["card"]] = "escalation:" + a["refused"]
-            elif a.get("mention_dedup"):
-                covered[v["card"]] = "wakeup:mention-dedup"
+            elif a.get("mention_dedup") or a.get("mention_deferred"):
+                covered[v["card"]] = "wakeup:mention-" + ("dedup" if a.get("mention_dedup") else "deferred")
             elif a.get("armed") or a.get("dry_run"):
                 covered[v["card"]] = "wakeup:" + str(a.get("wakeup_kind"))
             else:

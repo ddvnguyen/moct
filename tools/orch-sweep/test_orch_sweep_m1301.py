@@ -31,6 +31,7 @@ loader = importlib.machinery.SourceFileLoader("m1301", PATH)
 spec = importlib.util.spec_from_loader("m1301", loader)
 s = importlib.util.module_from_spec(spec)
 loader.exec_module(s)
+REAL_ARM_WAKE = s.arm_wake  # later cases stub s.arm_wake
 
 T = datetime(2026, 1, 12, 12, 0, 0, tzinfo=timezone.utc)
 ARC = s.CLAUDE_ARC_ID
@@ -659,6 +660,34 @@ pb = [e for e in errs if e.get("kind") == "permission-blocked"]
 check("control-plane-permission-blocked-truncates-message-120",
       len(pb) == 1 and long_err[:120] in pb[0]["detail"]
       and long_err[:121] not in pb[0]["detail"], str(pb))
+
+# ------------------------------ delayed wakes never become immediate mentions
+for who, label in ((ARC, "cooldown"), (ARCH, "reviewer-quota-guard")):
+    st = arm_env()
+    a = REAL_ARM_WAKE("M-5", "iid-5", label, ["--after", "45m"], True, 3, T, agent_id=who,
+                   status="in_progress", names=NAMES)
+    check(label + "-delayed-architect-wake-posts-nothing",
+          a.get("mention_deferred") and not st["comments"] and not st["writes"]
+          and not st["wakeup_creates"] and s.wake_result_accounting("M-5", a) is None,
+          str(a))
+for flag in ("member_held", "mention_dedup", "mention_stalled", "mention_deferred"):
+    errs = s.build_control_plane_errors(
+        [], {"actions": [{"card": "M-6", "cause": "resume", "armed": False, flag: True}]},
+        NAMES, {}, {}, T, autopilots=[])
+    check("control-plane-quiet-" + flag,
+          not [e for e in errs if e.get("kind") == "wakeup-create-failed"], str(errs))
+
+_runs = s.card_runs
+for ago, want_due in ((10, False), (120, True)):
+    s.card_runs = lambda _i, ago=ago: [{
+        "status": "failed", "agent_id": ARCH, "error": "usage limit reached",
+        "completed_at": (T - timedelta(minutes=ago)).strftime("%Y-%m-%dT%H:%M:%SZ")}]
+    g = s.reviewer_quota_guard(
+        {"card": "M-7", "id": "iid-7", "assignee_id": ENG,
+         "prs": [{"state": "OPEN", "repo": "r", "n": 1, "head": "abc"}]}, names=NAMES, t=T)
+    check("quota-guard-due-from-failure-time-%dm" % ago,
+          g is not None and (g["wake_min"] == 1) is want_due, str(g and g["wake_min"]))
+s.card_runs = _runs
 
 print(f"\n# passed={npass} failed={nfail}")
 raise SystemExit(1 if nfail else 0)
