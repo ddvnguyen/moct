@@ -59,6 +59,9 @@ case "$DRY_RUN_IN" in 1|true|TRUE|yes|YES) DRY_RUN=1 ;; *) DRY_RUN=0 ;; esac
 
 if [ -z "$LANE" ]; then usage >&2; exit 2; fi
 case "$LANE" in x|z) ;; *) echo "unknown lane '$LANE' (x|z)" >&2; exit 2 ;; esac
+# M-1307: downstream scripts (dsh-customizations-deploy.sh) read LANE from the
+# environment; export the parsed lane instead of keeping it a shell variable.
+export LANE
 case "$REF" in integration|stable|snapshot) ;; *) echo "unknown ref '$REF'" >&2; exit 2 ;; esac
 if [ "$DATE" = "-" ]; then DATE=""; fi
 if [ "$REF" = "snapshot" ]; then

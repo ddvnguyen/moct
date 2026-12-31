@@ -107,4 +107,73 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
     expect(res.stderr).not.toContain("dsh-version-guard.py");
     expect(res.stdout).toContain("reached-build");
   });
+
+  it("exports LANE so the customizations deploy receives the parsed lane (M-1307)", () => {
+    const fixture = mkdtempSync(path.join(tmpdir(), "m1307-lane-"));
+    dirs.push(fixture);
+    const write = (rel: string, body: string) => {
+      const file = path.join(fixture, rel);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, body);
+      chmodSync(file, 0o755);
+    };
+    write("deploy/train-repos.json", JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }));
+    write("deploy/dsh-customizations.json", JSON.stringify({ repos: [{ packages: [] }] }));
+    write("scripts/deploy/dsh-replay-lanes.sh", "echo abc\n");
+    // Mirrors the downstream guard in dsh-customizations-deploy.sh: LANE comes
+    // from the environment, not from a flag.
+    write(
+      "scripts/deploy/dsh-customizations-deploy.sh",
+      [
+        "#!/bin/sh",
+        'LANE="${LANE:-}"',
+        'case "$LANE" in x|z) ;; *) echo "LANE must be x or z (got \'${LANE:-unset}\')" >&2; exit 1 ;; esac',
+        'echo "reached-customizations LANE=$LANE"',
+        "",
+      ].join("\n"),
+    );
+    const work = path.join(fixture, "work");
+    mkdirSync(work);
+    write("work/clouds/dsh-z/data/home/profiles/web/package.json", JSON.stringify({ dependencies: {} }));
+    write("bin/hostname", "#!/bin/sh\necho dsh-z\n");
+    write("bin/pnpm", "#!/bin/sh\nexit 0\n");
+    write("bin/curl", "#!/bin/sh\nprintf 200\n");
+    write("bin/journalctl", "#!/bin/sh\nexit 0\n");
+    write(
+      "bin/git",
+      [
+        "#!/bin/sh",
+        'case "$1" in',
+        '  ls-remote) echo "abc ref" ;;',
+        '  clone)',
+        '    for d; do :; done',
+        '    mkdir -p "$d"',
+        '    echo \'{"version":"0.3.0-rc.5"}\' > "$d/package.json"',
+        '    if [ "$(basename "$d")" = deploy-scripts ]; then',
+        '      mkdir -p "$d/scripts/deploy"',
+        '      printf "#!/bin/sh\\necho reached-release-deploy\\n" > "$d/scripts/deploy/dsh-deploy.sh"',
+        "    fi ;;",
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    const res = spawnSync(
+      "bash",
+      ["scripts/deploy/dsh-lane-deploy.sh", "--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "0"],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          WORK_ROOT: work,
+          MOCT_ROOT: fixture,
+          PATH: [path.join(fixture, "bin"), process.env.PATH].join(path.delimiter),
+        },
+      },
+    );
+    expect(res.stderr).not.toContain("LANE must be x or z");
+    expect(res.stdout).toContain("reached-customizations LANE=z");
+    expect(res.stdout).toContain("reached-release-deploy");
+    expect(res.status).toBe(0);
+  });
 });
