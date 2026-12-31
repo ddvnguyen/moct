@@ -34,6 +34,12 @@ HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
 
 - Upstream registry: `/etc/all-mcp/mcpServers.json` (see `mcpServers.example.json`), hot-reloaded.
 - Secrets: `/etc/all-mcp/env` (chmod 600), loaded into process.env before config is read; entries may use `${ENV_VAR}`.
+  `STITCH_API_KEY` is not stored in that file: it is delivered from Infisical (vault) into the
+  gateway's environment at service start, and must never be written to `/etc/all-mcp/env` or the repo.
+- Unset secrets: an upstream whose `${ENV_VAR}` resolves to unset or empty is skipped
+  (logged as `upstream <ns> skipped: unset secret(s) ...`), never connected unauthenticated.
+  Other upstreams are unaffected. It connects on the next config reload (the watched
+  `mcpServers.json` changing, or a restart) once the secret is present.
 - Access: `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `MMX_OWNER_EMAILS` (or `ALL_MCP_*`).
 - Listeners: `HOST`, `PORT`, `GATE_HOST`, `GATE_PORT`.
 

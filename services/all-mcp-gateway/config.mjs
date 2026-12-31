@@ -12,21 +12,33 @@ export const DEFAULT_CONFIG_PATH = process.env.ALL_MCP_CONFIG || "/etc/all-mcp/m
 const RELOAD_DEBOUNCE_MS = 250;
 
 let current = { mcpServers: {} };
+let missing = {}; // namespace -> [ENV_VAR names referenced by ${...} but unset or empty]
 let listeners = [];
 let watcher = null;
 let debounceTimer = null;
 
-function expandEnv(value) {
+function expandEnv(value, absent) {
   if (typeof value === "string") {
-    return value.replace(/\$\{([^}]+)\}/g, (_, name) => process.env[name] || "");
+    return value.replace(/\$\{([^}]+)\}/g, (_, name) => {
+      const resolved = process.env[name];
+      if (!resolved) { absent.add(name); return ""; }
+      return resolved;
+    });
   }
-  if (Array.isArray(value)) return value.map(expandEnv);
+  if (Array.isArray(value)) return value.map((v) => expandEnv(v, absent));
   if (value && typeof value === "object") {
     const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = expandEnv(v);
+    for (const [k, v] of Object.entries(value)) out[k] = expandEnv(v, absent);
     return out;
   }
   return value;
+}
+
+// Namespaces whose entries reference unset secrets. The upstream manager skips
+// these instead of connecting unauthenticated, and they connect on the next
+// reload once the secret is present in the environment.
+export function getMissingSecrets() {
+  return Object.fromEntries(Object.entries(missing).map(([ns, names]) => [ns, [...names]]));
 }
 
 export function loadConfig(filePath = DEFAULT_CONFIG_PATH) {
@@ -36,6 +48,7 @@ export function loadConfig(filePath = DEFAULT_CONFIG_PATH) {
   } catch (err) {
     if (err && err.code === "ENOENT") {
       current = { mcpServers: {} };
+      missing = {};
       return current;
     }
     throw err;
@@ -49,10 +62,14 @@ export function loadConfig(filePath = DEFAULT_CONFIG_PATH) {
   if (!parsed || typeof parsed !== "object") throw new Error(`invalid config in ${filePath}`);
   const servers = (parsed.mcpServers && typeof parsed.mcpServers === "object") ? parsed.mcpServers : {};
   const expanded = {};
+  const absentByNs = {};
   for (const [ns, entry] of Object.entries(servers)) {
-    expanded[ns] = expandEnv(entry);
+    const absent = new Set();
+    expanded[ns] = expandEnv(entry, absent);
+    if (absent.size) absentByNs[ns] = [...absent].sort();
   }
   current = { mcpServers: expanded };
+  missing = absentByNs;
   return current;
 }
 
