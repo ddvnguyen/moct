@@ -2307,9 +2307,13 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                          + ", ".join(str(v) for v in consts["scoring_versions"]))
         if consts["before_runs"] <= 0:
             short.append("rsi before window has no agent runs")
-        elif consts["coverage"] < RSI_COVERAGE_MIN:
-            short.append(f"rsi coverage {consts['coverage']:.0%} of before-window runs "
-                         f"({consts['after_runs']}/{consts['before_runs']}, < 70%)")
+        # Coverage gate on the weighted cell coverage each RSI component
+        # standardizes over (not run volume): unseen cells cover 0%.
+        for comp in RSI_GATE_COMPONENTS:
+            cov = comp_rows[comp].get("coverage")
+            if cov is not None and cov < RSI_COVERAGE_MIN:
+                short.append(f"rsi {comp} coverage {cov:.0%} of before cell mix "
+                             f"(< {RSI_COVERAGE_MIN:.0%})")
     # Sparse metrics (days_in_review is None on a day with no done card) still need
     # enough observations to score: 5 non-null days inside the 14-day span (M-867).
     for comp in components_used:
@@ -2493,10 +2497,21 @@ def _rsi_role_items(payload, list_key, map_key, item_key):
     return out
 
 
+def rsi_scoring_versions(payload):
+    """Scoring versions covered by one rollup window (list form, legacy scalar fallback)."""
+    svs = payload.get("scoring_versions")
+    if isinstance(svs, list):
+        return [v for v in svs if v is not None]
+    sv = payload.get("scoring_version")
+    return [sv] if sv is not None else []
+
+
 def rsi_rows_from_cells(payload, day):
     """Turn one `view=cells` payload into daily JSONL rows of `{sum, n}` counts."""
-    sv = payload.get("scoring_version")
+    svs = rsi_scoring_versions(payload)
+    sv = svs[0] if len(svs) == 1 else payload.get("scoring_version")
     rows = [{"kind": "meta", "date": day, "scoring_version": sv,
+             "scoring_versions": svs,
              "since": payload.get("since"), "until": payload.get("until"),
              "digest_bypass": payload.get("digest_bypass"),
              "digest_bypass_rate": payload.get("digest_bypass_rate"),
@@ -2505,6 +2520,7 @@ def rsi_rows_from_cells(payload, day):
              "violations_unsourced": payload.get("violations_unsourced") or []}]
     for c in payload.get("cells") or []:
         row = {"kind": "cell", "date": day, "scoring_version": sv,
+               "scoring_versions": svs,
                "complexity_tier": c.get("complexity_tier") or "unknown",
                "agent_role": c.get("agent_role") or "unknown",
                "quality_bucket": c.get("quality_bucket") or "unknown"}
@@ -2526,7 +2542,29 @@ def rsi_rows_from_cells(payload, day):
                          "name": s.get("name") or "",
                          "attached_runs": s.get("attached_runs") or 0,
                          "used_runs": s.get("used_runs") or 0})
+    for c in payload.get("context_cells") or []:
+        if not isinstance(c, dict):
+            continue
+        lift = c.get("lift") or {}
+        rows.append({"kind": "context", "date": day,
+                     "model_id": c.get("model_id") or "unknown",
+                     "agent_role": c.get("agent_role") or "unknown",
+                     "init_context_bucket": c.get("init_context_bucket") or "unknown",
+                     "l5_tokens_bucket": c.get("l5_tokens_bucket") or "unknown",
+                     "lift": {"sum": lift.get("sum") or 0, "n": lift.get("n") or 0}})
     return rows
+
+
+def _rsi_has_scored_run(payload):
+    """False when every cell metric has n == 0 (no scored runs in the window)."""
+    for c in payload.get("cells") or []:
+        if not isinstance(c, dict):
+            continue
+        for k in RSI_CELL_METRICS:
+            m = c.get(k)
+            if isinstance(m, dict) and (m.get("n") or 0) > 0:
+                return True
+    return False
 
 
 def rsi_fetch_day(day):
@@ -2537,6 +2575,8 @@ def rsi_fetch_day(day):
         return None, err
     if not (data.get("cells") or []):
         return None, "no scored runs in window"
+    if not _rsi_has_scored_run(data):
+        return None, "no scored runs in window (all cell metrics are NULL / n=0)"
     return rsi_rows_from_cells(data, day), None
 
 
@@ -2669,14 +2709,23 @@ def rsi_before_file_days(rsi_rows, start, window_days=RSI_BEFORE_DAYS):
 def rsi_gate_constants(rsi_rows, start, end=None, window_days=RSI_BEFORE_DAYS):
     """Window run counts (infra excluded), scoring versions and file-day count."""
     before, after, _b0 = _rsi_windows(rsi_rows, start, end, window_days)
-    # Infra failures are excluded from quality: weights and coverage count
-    # agent_runs (total - infra_failures), never total_runs.
+    # Infra failures are excluded from quality: counts use agent_runs
+    # (total - infra_failures), never total_runs. Coverage is NOT run volume:
+    # the gate checks each component's weighted cell coverage from
+    # `rsi_standardized_series` (an after window of unseen cells covers 0%).
     before_runs = sum(max(0, int(r.get("agent_runs") or 0)) for r in before)
     after_runs = sum(max(0, int(r.get("agent_runs") or 0)) for r in after)
-    versions = sorted({r.get("scoring_version") for r in before + after},
-                      key=lambda v: (v is None, str(v)))
+    versions = set()
+    for r in before + after:
+        vs = r.get("scoring_versions")
+        if isinstance(vs, list):
+            versions.update(v for v in vs if v is not None)
+        else:
+            v = r.get("scoring_version")
+            if v is not None:
+                versions.add(v)
+    versions = sorted(versions, key=str)
     return {"before_runs": before_runs, "after_runs": after_runs,
-            "coverage": (after_runs / before_runs) if before_runs else 0.0,
             "scoring_versions": versions,
             "before_file_days": rsi_before_file_days(rsi_rows, start, window_days)}
 
@@ -2684,10 +2733,15 @@ def rsi_gate_constants(rsi_rows, start, end=None, window_days=RSI_BEFORE_DAYS):
 def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_DAYS):
     """Daily values of one metric standardized to the BEFORE-window cell mix.
 
-    Weights are each cell's share of before-window non-infra runs (agent_runs);
-    every before and after day is weighted by that fixed mix, so a workload mix
-    shift alone (same per-cell values, different run mix) yields gain 0.
-    NULL metrics (n == 0) are skipped, never counted as 0.
+    Weights are each cell's share of before-window non-infra runs (agent_runs).
+    A day's value is the before standardized mean plus the weight-averaged
+    per-cell deviation from that cell's before mean, normalized over the cells
+    present that day: `before_mean + sum(w*(v - cell_before_mean))/sum(w)`.
+    A cell missing on a day therefore contributes zero deviation instead of
+    re-weighting the remaining cells, so a workload mix shift (same per-cell
+    values, different run mix) yields gain 0 and a day missing a cell keeps the
+    same baseline. NULL metrics (n == 0) are skipped, never counted as 0.
+    Coverage is the before-mix weight of cells that have a usable after value.
     """
     before, after, _b0 = _rsi_windows(rsi_rows, start, end, window_days)
     weights, total = {}, 0
@@ -2700,7 +2754,23 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         total += w
     if total <= 0:
         return {"before": [], "after": [], "before_days": 0, "after_points": 0,
-                "coverage": 0.0, "before_weight": 0}
+                "coverage": 0.0, "before_weight": 0, "before_mean": None}
+    csum, cn = defaultdict(float), defaultdict(float)
+    for r in before:
+        k = rsi_cell_key(r)
+        v = rsi_metric_value(r.get(field))
+        w = weights.get(k, 0)
+        if v is None or w <= 0:
+            continue
+        a = float(max(0, int(r.get("agent_runs") or 0)))
+        csum[k] += a * v
+        cn[k] += a
+    cell_mean = {k: csum[k] / cn[k] for k in csum if cn[k] > 0}
+    if not cell_mean:
+        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+                "coverage": 0.0, "before_weight": total, "before_mean": None}
+    known_w = sum(weights[k] for k in cell_mean)
+    before_mean = sum(weights[k] * cell_mean[k] for k in cell_mean) / known_w
     by_day = defaultdict(list)
     for r in before + after:
         by_day[r["date"]].append(r)
@@ -2708,13 +2778,14 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
     def day_value(rows):
         num = den = 0.0
         for r in rows:
+            k = rsi_cell_key(r)
             v = rsi_metric_value(r.get(field))
-            w = weights.get(rsi_cell_key(r), 0)
-            if v is None or w <= 0:
+            w = weights.get(k, 0)
+            if v is None or w <= 0 or k not in cell_mean:
                 continue
-            num += w * v
+            num += w * (v - cell_mean[k])
             den += w
-        return (num / den) if den > 0 else None
+        return (before_mean + num / den) if den > 0 else None
 
     bvals, avals = [], []
     for day in sorted(by_day):
@@ -2724,10 +2795,12 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         (bvals if day < start else avals).append(v)
     after_cells = {rsi_cell_key(r) for r in after
                    if rsi_metric_value(r.get(field)) is not None
-                   and weights.get(rsi_cell_key(r), 0) > 0}
+                   and weights.get(rsi_cell_key(r), 0) > 0
+                   and rsi_cell_key(r) in cell_mean}
     cov = sum(weights[k] for k in after_cells) / total
     return {"before": bvals, "after": avals, "before_days": len(bvals),
-            "after_points": len(avals), "coverage": cov, "before_weight": total}
+            "after_points": len(avals), "coverage": cov, "before_weight": total,
+            "before_mean": before_mean}
 
 
 def metric_gain(direction, z):
@@ -2810,8 +2883,10 @@ def latest_harness_commit(metrics_dir):
     return None
 
 
-def scorecard_block(summary, err, since, until, funnel, unverified_claim_sampled=None):
+def scorecard_block(summary, err, since, until, funnel, unverified_claim_sampled=None,
+                    prune=None):
     """Merge the `view=summary` payload with the sim/ funnel into the Curator digest soup."""
+    prune = prune if prune is not None else {"status": "unavailable", "reason": "no metrics dir"}
     block = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
              "tool": "mmx-scan", "mode": "scorecard",
              "window": {"since": since.isoformat(timespec="seconds"),
@@ -2837,6 +2912,7 @@ def scorecard_block(summary, err, since, until, funnel, unverified_claim_sampled
                 "active_wip_by_role": summary.get("active_wip_by_role") or {},
                 "violations": summary.get("violations") or {},
                 "violations_unsourced": summary.get("violations_unsourced") or [],
+                "prune_set": prune,
                 "bottom_runs": bottom,
                 "by_complexity": summary.get("by_complexity") or [],
                 "by_quality": summary.get("by_quality") or [],
@@ -2853,6 +2929,7 @@ def scorecard_block(summary, err, since, until, funnel, unverified_claim_sampled
         "l0_agent_fail_rate": summary.get("l0_agent_fail_rate") if summary else None,
     }
     block["sim"] = funnel
+    block["prune_set"] = prune
     bottom = (summary or {}).get("bottom_runs") or []
     sampled = (f"sampled {unverified_claim_sampled}/{len(bottom)}"
                if unverified_claim_sampled is not None else f"sampled n/{len(bottom)}")
@@ -2892,6 +2969,13 @@ def render_scorecard(block):
         for b in d.get("bottom_runs") or []:
             lines.append(f"- bottom run `{b.get('task_id')}` issue `{b.get('issue_id')}` "
                          f"lift {b.get('harness_lift')}")
+        ps = block.get("prune_set") or {}
+        if ps.get("status") == "ok":
+            cands = ", ".join(f"{c.get('kind')}:{c.get('agent_role')}:{c.get('name')}"
+                               for c in ps.get("candidates") or [])
+            lines.append(f"- prune_set candidates: {cands or 'none'}")
+        else:
+            lines.append(f"- prune_set: {ps.get('status')} ({ps.get('reason') or ''})")
     lines.append(f"- unverified_claim: {block['unverified_claim']['sampled']} (never a rate)")
     return "\n".join(lines)
 
@@ -2917,8 +3001,19 @@ def scorecard(a):
         current = next((r.get("harness_commit") for r in reversed(hist) if r.get("harness_commit")),
                        None)
     funnel = sim_funnel(sim_dir, current_harness=current, repo=repo)
+    if summary and summary.get("prune_set") is not None:
+        ps = summary["prune_set"]
+        prune = (ps if isinstance(ps, dict) and "status" in ps
+                 else {"status": "ok", "source": "summary", "candidates": ps or []})
+    else:
+        mdir = metrics_dir or os.environ.get("MMX_METRICS_DIR")
+        rsi_dir = None
+        if mdir:
+            rsi_dir = (mdir if os.path.basename(mdir.rstrip("/")) == "rsi"
+                       else os.path.join(mdir, "rsi"))
+        prune = prune_set(rsi_dir)
     block = scorecard_block(summary, err, since, until, funnel,
-                            getattr(a, "unverified_claim_sampled", None))
+                            getattr(a, "unverified_claim_sampled", None), prune=prune)
     print(render_scorecard(block) if getattr(a, "markdown", False)
           else json.dumps(block, indent=1, ensure_ascii=False))
 
