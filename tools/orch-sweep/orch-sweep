@@ -4219,6 +4219,31 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
     return ping
 
 
+def wake_result_accounting(card, a):
+    """M-1264: account for ONE arm_wake result from the wait-met loop.
+
+    Returns an escalation entry when the wake was refused or the create failed
+    (the card must NOT count as covered), or None when the wake armed or dry-
+    ran. Shaped like the violator loop's refusal escalation so
+    build_control_plane_errors can surface it (e.g. reason=permission-blocked).
+    """
+    if not isinstance(a, dict):
+        return {"card": card, "cause": None, "reason": "wakeup-create-failed",
+                "error": str(a)}
+    if a.get("armed") or a.get("dry_run"):
+        return None
+    entry = {"card": card, "cause": a.get("cause")}
+    if a.get("refused"):
+        entry.update({"reason": a["refused"],
+                      "escalate": bool(a.get("escalate")),
+                      "logged": bool(a.get("escalation_logged")),
+                      "budget_before": a.get("budget_before")})
+        return entry
+    entry["reason"] = "wakeup-create-failed"
+    entry["error"] = a.get("error")
+    return entry
+
+
 def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos, wip,
              wait_timeout_min=DEFAULT_WAIT_TIMEOUT_MIN, wait_gh_fn=None,
              wait_http_fn=None, escalation_route_fn=None):
@@ -4254,8 +4279,12 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
 
     # M-705: wake cards whose delegated `wait` condition is now met (respecting
     # quota-cooling, stale refusal, and per-card wake budget) and clear `wait`.
+    # M-1264: escalations are produced by BOTH this loop (refused/failed wakes)
+    # and the violator loop, so initialize them before the wait-met pass.
+    actions, escalations, covered = [], [], {}
     wait_actions = []
     met_wait_cards = set()
+    wait_refused_cards = set()  # M-1264: wait-met cards whose wake was refused
     for f in live_facts:
         we = f.get("wait_eval") or {}
         if we.get("state") != "met":
@@ -4273,7 +4302,15 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
                 wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                                      "detail": we.get("detail"), "wake": a,
                                      "wait_cleared": False})
-                met_wait_cards.add(f["card"])
+                # M-1264: only an armed/dry-run wake covers the card; a refusal
+                # escalates and leaves it uncovered (and unreachable by the
+                # violator loop — see wait_refused_cards below).
+                esc = wake_result_accounting(f["card"], a)
+                if esc:
+                    escalations.append(esc)
+                    wait_refused_cards.add(f["card"])
+                else:
+                    met_wait_cards.add(f["card"])
             else:
                 wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                                      "detail": we.get("detail"),
@@ -4289,10 +4326,20 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
         wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                              "detail": we.get("detail"), "wake": a,
                              "wait_cleared": cleared})
-        met_wait_cards.add(f["card"])
+        # M-1264: same accounting as the cooldown branch above.
+        esc = wake_result_accounting(f["card"], a)
+        if esc:
+            escalations.append(esc)
+            wait_refused_cards.add(f["card"])
+        else:
+            met_wait_cards.add(f["card"])
 
-    actions, escalations, covered = [], [], {}
     for v in inv["violators"]:
+        # M-1264: a wait-met card whose wake was refused already escalated in
+        # the wait-met loop; skip it here so the same card is never woken (and
+        # escalated) twice, and never counted as covered.
+        if v["card"] in wait_refused_cards:
+            continue
         if v["card"] in met_wait_cards:
             covered[v["card"]] = "wakeup:wait-met"
             continue
