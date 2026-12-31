@@ -1149,6 +1149,30 @@ ok = _rows is None and "no scored runs" in _err and len(_calls) == 1
 fail += not ok
 print(("ok  " if ok else "FAIL"), "rsi: no scored runs -> unavailable, nothing to write", _rows, _err)
 
+# Cells present but every metric n == 0 (all-unscored / infra-only runs) must
+# also report unavailable and write NO file, never zeros.
+_calls = []
+
+
+def _rsi_all_null(args, allow_fail=False):
+    _calls.append(list(args))
+    if "rsi-rollup" in args:
+        return {"cells": [{"complexity_tier": "C3", "agent_role": "engineer",
+                           "quality_bucket": "mid", "total_runs": 5, "infra_failures": 5,
+                           "agent_runs": 0, "raw_score": {"sum": 0, "n": 0},
+                           "lift": {"sum": 0, "n": 0}}],
+                "since": "x", "until": "y"}, ""
+    return [], ""
+
+
+mod.cli = _rsi_all_null
+_rows, _err = mod.rsi_fetch_day("2026-12-30")
+mod.cli = _orig_cli
+ok = _rows is None and "no scored runs" in _err and len(_calls) == 1
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi: all-n=0 cells -> unavailable, no file, never zeros",
+      _rows, _err)
+
 # cells payload -> daily {sum, n} rows (cells, skills, mcp) for metrics/rsi/.
 _payload = {"since": "2026-12-29T00:00:00Z", "until": "2026-12-30T00:00:00Z",
             "scoring_version": "v1",
@@ -1159,15 +1183,37 @@ _payload = {"since": "2026-12-29T00:00:00Z", "until": "2026-12-30T00:00:00Z",
             "skills": [{"role": "engineer", "skills": [
                 {"name": "unused", "injected_runs": 8, "loaded_runs": 0}]}],
             "mcp_servers": [{"role": "engineer", "mcp_servers": [
-                {"name": "dead-mcp", "attached_runs": 8, "used_runs": 0}]}]}
+                {"name": "dead-mcp", "attached_runs": 8, "used_runs": 0}]}],
+            "context_cells": [{"model_id": "m1", "agent_role": "engineer",
+                               "init_context_bucket": "1-100k", "l5_tokens_bucket": "0",
+                               "lift": {"sum": 40, "n": 8}}]}
 rows = mod.rsi_rows_from_cells(_payload, "2026-12-30")
 cell = next(r for r in rows if r["kind"] == "cell")
+ctx = next((r for r in rows if r["kind"] == "context"), None)
 ok = (cell["raw_score"] == {"sum": 560, "n": 8} and cell["lift"] == {"sum": 80, "n": 8}
       and cell["worktime_ratio"] == {"sum": 0, "n": 0} and cell["agent_runs"] == 8
       and any(r["kind"] == "skill" and r["name"] == "unused" for r in rows)
-      and any(r["kind"] == "mcp" and r["name"] == "dead-mcp" for r in rows))
+      and any(r["kind"] == "mcp" and r["name"] == "dead-mcp" for r in rows)
+      and ctx is not None and ctx["model_id"] == "m1" and ctx["agent_role"] == "engineer"
+      and ctx["init_context_bucket"] == "1-100k" and ctx["l5_tokens_bucket"] == "0"
+      and ctx["lift"] == {"sum": 40, "n": 8})
 fail += not ok
-print(("ok  " if ok else "FAIL"), "rsi: cells payload -> {sum,n} day rows", rows if not ok else "")
+print(("ok  " if ok else "FAIL"), "rsi: cells payload -> {sum,n} + context day rows",
+      rows if not ok else "")
+
+# scoring_versions list from the server marks mixed-version windows.
+_sv_rows = mod.rsi_rows_from_cells({
+    "scoring_versions": ["v1", "v2"],
+    "cells": [{"complexity_tier": "C3", "agent_role": "engineer", "quality_bucket": "mid",
+               "total_runs": 2, "agent_runs": 2, "raw_score": {"sum": 140, "n": 2},
+               "lift": {"sum": 20, "n": 2}}]}, "2026-12-30")
+_sv_cell = next(r for r in _sv_rows if r["kind"] == "cell")
+_sv_consts = mod.rsi_gate_constants(_sv_rows, "2026-12-31")
+ok = (_sv_cell.get("scoring_versions") == ["v1", "v2"]
+      and _sv_consts["scoring_versions"] == ["v1", "v2"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi: scoring_versions list read from cells payload",
+      _sv_cell.get("scoring_versions"), _sv_consts.get("scoring_versions") if not ok else "")
 
 # NULL metrics are missing, never 0.
 ok = (mod.rsi_metric_value({"sum": 0, "n": 0}) is None
@@ -1208,6 +1254,23 @@ ok = (abs(_bmean - 15.0) < 1e-9 and abs(_amean - 15.0) < 1e-9 and abs(_naive - 1
 fail += not ok
 print(("ok  " if ok else "FAIL"), "rsi: mix shift standardized to before mix -> gain 0",
       _bmean, _amean, _naive, _jmix["components"]["harness_lift"].get("gain") if not ok else "")
+
+# Days missing a cell keep the before baseline: identical per-cell lift with a
+# cell absent from the after window must not jump (no renormalizing to present cells).
+_ms_rows = []
+for _day in days(14, "2026-11-01"):
+    _ms_rows.append(rsi_cell(_day, "C3", "engineer", "mid", 50, 1.0))
+    _ms_rows.append(rsi_cell(_day, "C4", "engineer", "mid", 50, 3.0))
+for _day in days(14, "2026-11-15"):
+    _ms_rows.append(rsi_cell(_day, "C4", "engineer", "mid", 50, 3.0))
+_ms = mod.rsi_standardized_series(_ms_rows, "2026-11-15", "2026-11-28", "lift")
+_ms_b = sum(_ms["before"]) / len(_ms["before"])
+_ms_a = sum(_ms["after"]) / len(_ms["after"])
+ok = (abs(_ms_b - 2.0) < 1e-9 and abs(_ms_a - 2.0) < 1e-9
+      and abs(_ms["before_mean"] - 2.0) < 1e-9 and _ms["coverage"] == 0.5)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi: missing cell keeps before baseline (no renormalize)",
+      _ms_b, _ms_a, _ms.get("before_mean"), _ms["coverage"] if not ok else "")
 
 # Direction: higher-is-better vs lower-is-better.
 ok = (mod.RSI_GATE_METRICS["harness_lift"]["direction"] == "higher"
@@ -1272,13 +1335,38 @@ fail += not ok
 print(("ok  " if ok else "FAIL"), "rsi gate: mixed scoring_version -> pending",
       _jver["verdict"], _jver["reasons"] if not ok else "")
 
-# Coverage under 70% of before-window runs -> pending.
+# Coverage gate is weighted CELL coverage, not run volume.
+_bcov_mix = {("C3", "engineer", "mid"): 50, ("C4", "engineer", "mid"): 30,
+             ("C5", "engineer", "high"): 20}
+_acov_mix = {("C3", "engineer", "mid"): 50}
 _jcov = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
-                       rsi_rows=rsi_gate_rows(after_runs_scale=0.2))
-ok = _jcov["verdict"] == "pending" and any("coverage" in r for r in _jcov["reasons"])
+                       rsi_rows=rsi_gate_rows(before_mix=_bcov_mix, after_mix=_acov_mix))
+ok = (_jcov["verdict"] == "pending"
+      and any("coverage" in r for r in _jcov["reasons"])
+      and abs(_jcov["components"]["harness_lift"]["coverage"] - 0.5) < 1e-9)
 fail += not ok
-print(("ok  " if ok else "FAIL"), "rsi gate: <70% coverage -> pending",
+print(("ok  " if ok else "FAIL"), "rsi gate: <70% weighted cell coverage -> pending",
       _jcov["verdict"], _jcov["reasons"] if not ok else "")
+
+# Probe: an after window of ONLY unseen cells covers 0% even with 200% run volume.
+_junseen = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
+                          rsi_rows=rsi_gate_rows(after_mix={("C9", "engineer", "mid"): 100}))
+ok = (_junseen["verdict"] == "pending"
+      and any("coverage" in r for r in _junseen["reasons"])
+      and _junseen["components"]["harness_lift"]["coverage"] == 0.0)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: unseen cells cover 0% -> pending",
+      _junseen["verdict"], _junseen["reasons"] if not ok else "")
+
+# Probe: same mix at lower run volume (7 days) still covers 100% of the cells
+# (coverage must not compare run counts).
+_jlow = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
+                       rsi_rows=rsi_gate_rows(after_runs_scale=0.2))
+ok = (_jlow["components"]["harness_lift"]["coverage"] == 1.0
+      and not any("coverage" in r for r in _jlow["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: same mix lower volume is 100% cell coverage",
+      _jlow["verdict"], _jlow["reasons"] if not ok else "")
 
 # Fewer than 14 before-days of rsi files keeps today's components.
 _jfb = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
@@ -1459,6 +1547,12 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
     mod.cli = _sc_cli
     _md_dir = os.path.join(_d, "metrics")
     os.makedirs(_md_dir, exist_ok=True)
+    os.makedirs(os.path.join(_md_dir, "rsi"), exist_ok=True)
+    for _day in days(14, "2026-12-18"):
+        with open(os.path.join(_md_dir, "rsi", f"{_day}.jsonl"), "w") as fh:
+            fh.write(json.dumps({"kind": "skill", "date": _day, "agent_role": "engineer",
+                                 "name": "dead-skill", "injected_runs": 2,
+                                 "loaded_runs": 0}) + "\n")
     with open(os.path.join(_md_dir, "2026-12-31.jsonl"), "w") as fh:
         fh.write(json.dumps({"date": "2026-12-31", "agent": mod.WORKSPACE_ROW,
                              "harness_commit": _c2}) + "\n")
@@ -1481,6 +1575,9 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
           and _block["funnel"]["approved_unapplied_drift"] == 1
           and _block["funnel"]["digest_bypass_rate"] == 0.2
           and len(_block["digest"]["bottom_runs"]) == 3
+          and _block["prune_set"]["status"] == "ok"
+          and [c["name"] for c in _block["prune_set"]["candidates"]] == ["dead-skill"]
+          and _block["digest"]["prune_set"] == _block["prune_set"]
           and _block["unverified_claim"]["sampled"] == "sampled n/3"
           and "count" not in _block["unverified_claim"]
           and "rate" not in _block["unverified_claim"])
@@ -1493,10 +1590,32 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
     with redirect_stdout(_buf):
         mod.scorecard(_a)
     _md = _buf.getvalue()
-    ok = "proposals_open: 1" in _md and "unverified_claim: sampled n/3 (never a rate)" in _md
+    ok = ("proposals_open: 1" in _md and "unverified_claim: sampled n/3 (never a rate)" in _md
+          and "prune_set candidates:" in _md and "dead-skill" in _md)
     fail += not ok
-    print(("ok  " if ok else "FAIL"), "scorecard: markdown digest renders funnel + sampled claim",
+    print(("ok  " if ok else "FAIL"),
+          "scorecard: markdown digest renders funnel + prune_set + sampled claim",
           _md if not ok else "")
+
+    # prune_set comes from the summary when the payload carries it.
+    _SUMMARY_PS = dict(_SUMMARY, prune_set=[{
+        "kind": "mcp", "agent_role": "engineer", "name": "from-summary",
+        "attached_runs": 30, "used_runs": 0}])
+    mod.cli = lambda args, allow_fail=False: (_SUMMARY_PS, "") if "rsi-rollup" in args else ([], "")
+    _a.markdown = False
+    _a.metrics = os.path.join(_d, "no-metrics-dir")
+    _buf = io.StringIO()
+    with redirect_stdout(_buf):
+        mod.scorecard(_a)
+    _ps_block = json.loads(_buf.getvalue())
+    mod.cli = _orig_cli
+    _a.metrics = _md_dir
+    ok = (_ps_block["prune_set"]["status"] == "ok"
+          and _ps_block["prune_set"].get("source") == "summary"
+          and [c["name"] for c in _ps_block["prune_set"]["candidates"]] == ["from-summary"])
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "scorecard: prune_set taken from summary when present",
+          _ps_block.get("prune_set") if not ok else "")
 
     # unavailable endpoint: status unavailable, funnel still from sim, no zeros.
     mod.cli = lambda args, allow_fail=False: (None, "mmx_run_scoring off")
