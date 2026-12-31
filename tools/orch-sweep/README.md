@@ -511,7 +511,8 @@ bash tools/orch-sweep/orch-sweep.test.sh
 cp tools/orch-sweep/orch-sweep /mnt/workspace/bin/orch-sweep
 cp tools/orch-sweep/orch-sweep-gate /mnt/workspace/bin/orch-sweep-gate
 cp tools/orch-sweep/orch-sweep.json /mnt/workspace/bin/orch-sweep.json
-/mnt/workspace/bin/orch-sweep --apply --dry-run | python3 -c "import json,sys; d=json.load(sys.stdin); print('leader_ping:', d['v2']['leader_ping']); print('control_plane_errors:', d.get('control_plane_errors'))"
+# read-only check (no --apply). There is no --dry-run flag: --apply writes.
+/mnt/workspace/bin/orch-sweep | python3 -c "import json,sys; d=json.load(sys.stdin); print('leader_ping:', d['v2']['leader_ping']); print('control_plane_errors:', d.get('control_plane_errors'))"
 ```
 
 `orch-sweep` and `orch-sweep-gate` must be installed **side by side** — the
