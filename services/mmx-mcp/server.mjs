@@ -28,6 +28,7 @@ import * as contextTools from "./context-tools.mjs";
 import * as control from "./control.mjs";
 import * as basalt from "./basalt.mjs";
 import * as admin from "./admin.mjs";
+import * as rsiTools from "./rsi-tools.mjs";
 import { iconFile, iconEntries } from "./icons.mjs";
 import { withWorkspace, resolveWorkspace, WorkspaceError, gatewayUrlProblem } from "./workspaces.mjs";
 
@@ -303,6 +304,7 @@ async function toolTable() {
   for (const t0 of contextTools.CONTEXT_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of control.CONTROL_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const t0 of admin.ADMIN_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of rsiTools.RSI_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
