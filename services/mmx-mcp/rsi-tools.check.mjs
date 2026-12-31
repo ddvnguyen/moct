@@ -42,13 +42,13 @@ test("rsi_scorecard calls rsi-rollup with query params", async () => {
 test("run_scores calls run-scores with filters", async () => {
   calls.length = 0;
   reply = () => ({ status: 200, body: { run_scores: [], count: 0 } });
-  const out = await tool("run_scores").run({ limit: 10, role: "Engineer", complexity: "low", summary_only: false });
+  const out = await tool("run_scores").run({ limit: 10, role: "engineer", complexity: "C1", summary_only: false });
   assert.equal(out.count, 0);
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /\/api\/workspaces\/ws-1\/metrics\/run-scores/);
   assert.match(calls[0].url, /limit=10/);
-  assert.match(calls[0].url, /role=Engineer/);
-  assert.match(calls[0].url, /complexity=low/);
+  assert.match(calls[0].url, /role=engineer/);
+  assert.match(calls[0].url, /complexity=C1/);
   assert.match(calls[0].url, /summary_only=false/);
 });
 

@@ -51,7 +51,7 @@ export const RSI_TOOLS = [
       inputSchema: schema({
         since: str("Window start (RFC3339). Default: 24h ago."),
         until: str("Window end (RFC3339), exclusive."),
-        view: str("summary (default, <=4 KB) or cells (full stratification, no size cap)."),
+        view: { type: "string", enum: ["summary", "cells"], description: "summary (default, <=4 KB) or cells (full stratification, no size cap)." },
       }),
     },
     async run(a) {
@@ -73,8 +73,8 @@ export const RSI_TOOLS = [
       inputSchema: schema({
         limit: int("Max rows (default 50, max 100)."),
         issue_id: str("Issue UUID or human identifier filter."),
-        role: str("Agent role filter."),
-        complexity: str("Complexity tier filter."),
+        role: str("Agent role filter, lowercase as stored (e.g. engineer, architect)."),
+        complexity: str("Complexity tier filter: C1, C2, C3, C4 or C5."),
         since: str("Since RFC3339."),
         summary_only: bool("Summary only (default true)."),
       }),
