@@ -523,7 +523,16 @@ def run_sweep_v2(fact, viol_rows, *, arm_stub=None, apply=True, issue_status=Non
     s.load_sweep_config = lambda path=None: {}
     s.clear_wait_metadata = fake_clear
     s.sh = lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected sh %r" % (a,)))
-    s.sh_json = lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected sh_json %r" % (a,)))
+
+    def fake_sh_json(args, timeout=90):
+        if args[0:3] == ["multica", "agent", "tasks"]:
+            return []
+        raise AssertionError("unexpected sh_json %r" % (args,))
+
+    s.sh_json = fake_sh_json
+    s.read_breaker_state = lambda: {"sent": {}, "pending": {}}
+    s.write_breaker_state = lambda st: None
+    s.notify_leader = lambda *a, **k: {"ok": True, "agent": s.CLAUDE_ARC_ID, "armed": True}
     s.ACTIVITY = None
     out = s.sweep_v2([issue], T, NAMES, [], apply, 6, 40, {}, [], {})
     return out, calls
