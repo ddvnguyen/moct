@@ -66,6 +66,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -223,6 +224,8 @@ WAIT_HEALTH_RE = re.compile(r"^health:(https?://[^\s#]+)(?:#(\S+))?$")
 GATE_ALLOWED_ACTIONS = ("wake", "reassign", "escalate", "noop")
 WAKE_KIND_FLAGS = ("after", "at", "until-pr", "until-issue", "until-children-done",
                    "until-status", "every", "cron")
+MENTION_MARKER_KEY = "wake_mention"  # per-card metadata: last mention (status/assignee/at)
+MENTION_REARM_MIN = LEADER_REARM_MIN  # 6 h: still stalled -> leader queue, no second comment
 CAUSE_INSTRUCTION = {
     "resume": "{card}: no live run and no live wakeup. Resume the task now, then hand off, "
               "advance it with evidence, or arm an expiring wakeup.",
@@ -2045,8 +2048,12 @@ def build_control_plane_errors(board, v2, names, scfg, agent_row=None, t=None, a
                 errors.append({"kind": "wakeup-create-failed",
                                "detail": f"{e.get('card')}:{str(e.get('error') or 'create failed')[:120]}"})
             if isinstance(e, dict) and e.get("reason") == "permission-blocked":
+                _em = str(e.get("error") or "").strip()
+                _detail = f"{e.get('card')}: wakeup creation refused (permission)"
+                if _em:
+                    _detail += f": {_em[:120]}"
                 errors.append({"kind": "permission-blocked",
-                               "detail": f"{e.get('card')}: wakeup creation refused (permission); escalated"})
+                               "detail": _detail + "; escalated"})
         ping = (v2.get("leader_ping") or {})
         if ping.get("reason") in ("arm-failed",):
             errors.append({"kind": "wakeup-create-failed",
@@ -2858,7 +2865,8 @@ def arm_incomplete_turns_recovery(result, issues_by_id, apply, limit, t):
         # Recovery wake: resume the card now. One-shot, budget-enforced.
         w = arm_wake(card, iid, "resume", ["--after", "1m"],
                      apply, limit, t, agent_id=target,
-                     assignee_type=a.get("assignee_type"))
+                     assignee_type=a.get("assignee_type"),
+                     status=((issues_by_id or {}).get(iid) or {}).get("status"))
         a["recovery_wake"] = w
         if apply and w.get("armed"):
             processed_now.append(rid)
@@ -3116,9 +3124,172 @@ def wake_kind_of(flags):
     return next((f[2:] for f in flags if f.startswith("--") and f[2:] in WAKE_KIND_FLAGS), "?")
 
 
-def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None, assignee_type=None):
+def is_architect_target(agent_id):
+    """Architect Role / Claude Arc / archived architects: never wakeup-create."""
+    return bool(agent_id) and agent_id in (
+        (ARCHITECT_ROLE_ID, CLAUDE_ARC_ID, LIVE_ARCHITECT_ROLE_ID)
+        + tuple(ARCHIVED_ARCHITECT_IDS))
+
+
+def mention_label(target_id, names=None):
+    info = (names or {}).get(target_id) or {}
+    name = re.sub(r"[\[\]()\r\n]+", " ", str(info.get("name") or "")).strip()
+    if name:
+        return name
+    known = {
+        CLAUDE_ARC_ID: "Claude Arc",
+        ARCHITECT_ROLE_ID: "Architect",
+        LIVE_LEAD_ROLE_ID: "Claude Arc",
+        LIVE_ARCHITECT_ROLE_ID: "Architect",
+    }
+    return known.get(target_id) or (target_id or "agent")[:8]
+
+
+def mention_markup(target_id, names=None):
+    return f"[@{mention_label(target_id, names)}](mention://agent/{target_id})"
+
+
+def extract_server_error(raw):
+    """Pull the server's message out of CLI stderr/stdout before truncating."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    candidates = [raw] + list(reversed(lines))
+    for cand in candidates:
+        start = cand.find("{") if cand is raw else 0
+        if start == -1:
+            continue
+        try:
+            obj = json.loads(cand[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            for k in ("error", "message", "detail"):
+                v = obj.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+                if isinstance(v, dict):
+                    for k2 in ("message", "detail", "error"):
+                        v2 = v.get(k2)
+                        if isinstance(v2, str) and v2.strip():
+                            return v2.strip()
+    for line in reversed(lines):
+        s = line
+        if s.lower().startswith("error:"):
+            s = s[6:].strip()
+        if s:
+            return s
+    return raw
+
+
+def read_mention_marker(card_id):
+    """(marker, error) of the last resume mention on this card."""
+    d = sh_json(["multica", "issue", "metadata", "get", card_id, "--key", MENTION_MARKER_KEY])
+    if isinstance(d, dict) and "__error__" in d:
+        err = d["__error__"]
+        return {}, ("absent" if "not found" in err.lower() else err[:120])
+    val = d.get("value") if isinstance(d, dict) else d
+    if val in (None, ""):
+        return {}, None
+    try:
+        obj = json.loads(val) if isinstance(val, str) else val
+    except json.JSONDecodeError:
+        return {}, "bad-json"
+    return (obj, None) if isinstance(obj, dict) else ({}, "bad-shape")
+
+
+def write_mention_marker(card_id, status, assignee_id, t):
+    payload = json.dumps({"status": status or "", "assignee_id": assignee_id or "",
+                          "at": t.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                         separators=(",", ":"), ensure_ascii=False)
+    rc, _, err = sh(["multica", "issue", "metadata", "set", card_id,
+                     "--key", MENTION_MARKER_KEY, "--value", payload,
+                     "--type", "string"])
+    return rc == 0, (err.strip()[:150] if rc != 0 else None)
+
+
+def post_mention(card, card_id, cause, target_id, apply, t=None, names=None, body=None):
+    """Post ONE @mention comment on card_id targeting target_id (M-1301).
+
+    A delivered mention returns armed=True, wakeup_kind='mention' (the platform
+    enqueues a run for the mentioned agent, so `wait` clears and recovery runs
+    are marked processed). A blocked dispatch in the comment-add --output json
+    trigger_outcomes returns armed=False with its reason. The body file is
+    written under the current sweep workdir and removed after the call; never
+    /tmp.
+    """
+    text = body if body is not None else (
+        mention_markup(target_id, names) + "\n\n" +
+        CAUSE_INSTRUCTION.get(cause, "{card}: continue.").format(card=card))
+    rec = {"card": card, "cause": cause, "wakeup_kind": "mention",
+           "mention_target": target_id, "armed": False}
+    if not apply:
+        rec.update({"dry_run": True, "mention": text[:300]})
+        return rec
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(prefix=".orch-sweep-mention-", suffix=".md",
+                                    dir=os.getcwd())
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        rc, out, err = sh(["multica", "issue", "comment", "add", card_id,
+                           "--content-file", path, "--output", "json"], timeout=60)
+    except Exception as exc:  # noqa: BLE001 - a failed write must not crash a tick
+        rec["error"] = repr(exc)[:200]
+        return rec
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if rc != 0:
+        rec["error"] = extract_server_error(err.strip() or out.strip())[:200] or "comment add failed"
+        return rec
+    outcomes = []
+    try:
+        resp = json.loads(out) if out.strip() else {}
+    except (json.JSONDecodeError, TypeError):
+        resp = {}
+    if isinstance(resp, dict):
+        outcomes = resp.get("trigger_outcomes") or []
+        if not outcomes and isinstance(resp.get("comment"), dict):
+            outcomes = resp["comment"].get("trigger_outcomes") or []
+    outcomes = [o for o in outcomes if isinstance(o, dict)]
+    outcome = next((o for o in outcomes
+                    if o.get("target_id") == target_id or o.get("agent_id") == target_id),
+                   None)
+    if outcome is None:
+        agent_outcomes = [o for o in outcomes
+                          if str(o.get("target_type") or "agent").lower() == "agent"
+                          and not o.get("target_id")]
+        if len(agent_outcomes) == 1:
+            outcome = agent_outcomes[0]
+        elif len(outcomes) == 1:
+            outcome = outcomes[0]
+        else:
+            outcome = next((o for o in outcomes
+                            if str(o.get("status") or "").lower() == "blocked"), None)
+    if outcome is not None:
+        status = str(outcome.get("status") or "").lower()
+        reason = str(outcome.get("reason_code") or outcome.get("reason") or "").strip()
+        if status == "blocked" or (reason and status not in ("queued", "coalesced", "steered", "deferred")):
+            rec["reason_code"] = reason or "blocked"
+            msg = outcome.get("message") or outcome.get("detail") or outcome.get("error")
+            rec["error"] = (f"mention blocked: {rec['reason_code']}" +
+                            (f" - {msg}" if msg else ""))[:200]
+            return rec
+        rec["dispatch_status"] = outcome.get("status")
+    rec["armed"] = True
+    return rec
+
+
+def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None,
+             assignee_type=None, status=None, names=None):
     """The single arming path: budget check, then (only with --apply) one
-    `wakeup create` and the per-card budget write. Dry run writes nothing.
+    `wakeup create` (or one @mention comment for architect-tier targets) and
+    the per-card budget write. Dry run writes nothing.
     `agent_id` is the card's assignee: without it the platform would wake the
     tick's own agent instead of the card owner."""
     refusal = wake_refusal(card_id)
@@ -3142,6 +3313,13 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None, assign
         if _ntv and str(_ntv).strip().lower() not in ("0", "false", "no", "null"):
             return {"card": card, "cause": cause, "wakeup_kind": wake_kind_of(flags),
                     "armed": False, "refused": "no-tick-flag"}
+    # M-1301: a member-held card is never woken (the platform rejects it) and
+    # is not a refusal escalation: it goes to the v2 leader queue (member_held).
+    if str(assignee_type or "").lower() == "member":
+        return {"card": card, "cause": cause, "wakeup_kind": wake_kind_of(flags),
+                "armed": False, "member_held": True, "agent_id": agent_id,
+                "dry_run": not apply}
+    orig_agent_id = agent_id
     budget, b_err = read_wake_budget(card_id)
     used = budget_used(budget, t)
     act = {"card": card, "cause": cause, "wakeup_kind": wake_kind_of(flags),
@@ -3174,29 +3352,66 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None, assign
     if ({"--event", "--every", "--cron"} & set(flags)) and "--max-fires" not in flags:
         flags = flags + ["--max-fires", str(WAKE_MAX_FIRES_DEFAULT)]
     # M-686 (M-927: live Lead): never arm a wakeup targeting Architect
-    # Role/Claude Arc/archived Architects; redirect to live Lead Role instead.
+    # Role/Claude Arc/archived Architects; redirect to the live lead (Claude
+    # Arc) and deliver it as a mention instead (M-1301).
     # Owner decisions 01a24ee3/01a24ee6: never auto-wake the Architect Role.
     if agent_id in (ARCHITECT_ROLE_ID, CLAUDE_ARC_ID, LIVE_ARCHITECT_ROLE_ID) + ARCHIVED_ARCHITECT_IDS:
         agent_id = INCOMPLETE_LEADER_ID
         act["redirected_from_architect"] = True
-    # M-86 fix: never arm a wakeup targeting a member (human) — the platform
-    # rejects it with a permission error (rc=3). Member-assigned cards (e.g.
-    # M-86, owned by the Owner) wake the live Lead Role instead. Callers pass
-    # the issue's assignee_type; a member target redirects before create.
-    if agent_id and assignee_type == "member":
-        act["redirected_from_member"] = agent_id
-        agent_id = INCOMPLETE_LEADER_ID
     # M-927: never arm a wakeup targeting an archived/deleted agent; redirect
-    # to the live Lead Role so wakeup-create does not fail with rc=3.
-    if agent_id and not is_live_agent(agent_id, names if "names" in dir() else None):
+    # to the live lead so wakeup-create does not fail with rc=3.
+    if agent_id and not is_live_agent(agent_id, names if names else None):
         # Strict roster check needs names; arm_wake has no roster param, so
         # check the known-dead ids directly (archived pools + legacy lead).
         if agent_id in (set(ARCHIVED_ARCHITECT_IDS) | set(LEAD_POOL) | set(REVIEWERS_ORDER) | set(ARCHITECT_POOL) | {"9ecc1dde-1c4b-4f58-a9ef-1fcf59fb8545", "88908ce5-231a-450c-a2a1-5212e028a1eb"} - {LIVE_LEAD_ROLE_ID, LIVE_ARCHITECT_ROLE_ID, LIVE_ENGINEER_ROLE_ID, INCOMPLETE_LEADER_ID}):
             act["redirected_from_archived"] = agent_id
             agent_id = INCOMPLETE_LEADER_ID
+    act["agent_id"] = agent_id
+    # M-1301: the server refuses wakeups aimed at architect-tier agents
+    # (Architect Role, Claude Arc). Deliver a single @mention comment instead:
+    # one per (card, status, assignee); still stalled after 6 h -> leader
+    # queue, never a second comment (repeat comments refresh activity and
+    # defeat the 72 h idle rule).
+    if is_architect_target(agent_id):
+        act["wakeup_kind"] = "mention"
+        marker, _merr = read_mention_marker(card_id)
+        same = (marker.get("status") == (status or "")
+                and marker.get("assignee_id") == (orig_agent_id or ""))
+        if same:
+            last = parse_ts(marker.get("at"))
+            age_min = None
+            if last is not None and last.tzinfo and t is not None:
+                age_min = (t - last).total_seconds() / 60.0
+            if age_min is None or age_min < MENTION_REARM_MIN:
+                act.update({"mention_dedup": True,
+                            "dedup_age_min": round(age_min, 1) if age_min is not None else None})
+                return act
+            act.update({"mention_stalled": True, "dedup_age_min": round(age_min, 1)})
+            return act
+        if not apply:
+            rec = post_mention(card, card_id, cause, agent_id, False, t=t, names=names)
+            act.update(rec)
+            act["dry_run"] = True
+            return act
+        rec = post_mention(card, card_id, cause, agent_id, True, t=t, names=names)
+        act.update(rec)
+        if not rec.get("armed"):
+            return act
+        ok_m, merr = write_mention_marker(card_id, status, orig_agent_id, t)
+        act["mention_marker_written"] = ok_m
+        if merr:
+            act["mention_marker_write_error"] = merr
+        nb = {"d": budget_day(t), "n": used + 1, "last": t.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if budget.get("esc") == nb["d"]:
+            nb["esc"] = budget["esc"]
+        ok, werr = write_wake_budget(card_id, nb)
+        act["budget_after"] = used + 1
+        act["budget_written"] = ok
+        if werr:
+            act["budget_write_error"] = werr
+        return act
     if agent_id:
         flags = flags + ["--agent-id", agent_id]
-    act["agent_id"] = agent_id
     args = ["multica", "issue", "wakeup", "create", card_id] + flags + \
            ["--instruction", instruction, "--output", "json"]
     act["instruction"] = instruction
@@ -3205,9 +3420,16 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None, assign
         return act
     rc, out, err = sh(args, timeout=60)
     if rc != 0:
-        _err = (err.strip() or out.strip())[:200]
-        act["error"] = _err
-        if "permission" in _err.lower() or "invocation_not_allowed" in _err.lower():
+        _raw = err.strip() or out.strip()
+        _msg = extract_server_error(err.strip()) if err.strip() else ""
+        if not _msg and out.strip():
+            _msg = extract_server_error(out.strip())
+        _msg = _msg or _raw
+        act["error"] = _msg[:200]
+        _low = _msg.lower()
+        if ("permission" in _low or "invocation_not_allowed" in _low
+                or "worker agents cannot call issue_wakeup create" in _low
+                or "issue_wakeup create" in _low):
             act["refused"] = "permission-blocked"
             act["escalate"] = True
         return act
@@ -3895,11 +4117,13 @@ def collect_v2_facts(issue, t, all_prs, tcache, chcache, agent_row, dcache=None,
 
 
 def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row, names,
-                     model_error_ledger=None):
+                     model_error_ledger=None, stalled_mentions=None):
     """Everything the Leader must judge, batched: asks, decisions, plans,
-    reassignments, verdicts, overdue waits, model errors, and cut_next."""
+    reassignments, verdicts, overdue waits, model errors, cut_next, member-held
+    cards and stalled mention resumes."""
     q = {"owner_asks": [], "decisions": [], "plans": [], "reassign": [],
-         "verdicts": [], "cut_next": [], "overdue_waits": [], "model_errors": []}
+         "verdicts": [], "cut_next": [], "overdue_waits": [], "model_errors": [],
+         "member_held": [], "mention_stalled": []}
     by_card = {f["card"]: f for f in facts}
     clusters = {}
     for b in blocked:
@@ -3970,12 +4194,41 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         q["cut_next"].append({"agents": list(idle_engineers),
                               "names": [(names.get(a) or {}).get("name") for a in idle_engineers],
                               "reason": "idle engineer(s), no todo on the board"})
+    # M-1301: member-held cards are never woken (the platform rejects human
+    # targets); they are Leader work (reassign/wait), not a refusal escalation.
+    for f in facts:
+        if str(f.get("assignee_type") or "").lower() != "member":
+            continue
+        card = f.get("card")
+        if not card or card == LEADER_CARD or fact_stale(f):
+            continue
+        if card in (f.get("standing_cards") or set()):
+            continue
+        q["member_held"].append({"card": card, "status": f.get("status"),
+                                  "assignee_id": f.get("assignee_id"),
+                                  "reason": "member_assigned"})
+    # M-1301: a card whose architect-tier mention already went out and is
+    # still stalled after 6 h goes to the Leader, never a second comment.
+    seen_stalled = set()
+    for sm in (stalled_mentions or []):
+        if not isinstance(sm, dict):
+            continue
+        card = sm.get("card")
+        if not card or card in seen_stalled:
+            continue
+        seen_stalled.add(card)
+        q["mention_stalled"].append({"card": card, "status": sm.get("status"),
+                                      "assignee_id": sm.get("assignee_id"),
+                                      "agent_id": sm.get("agent_id"),
+                                      "age_min": sm.get("age_min"),
+                                      "reason": "mention-stalled"})
     q["items"] = sum(len(v) for v in q.values())
     return q
 
 
 QUEUE_KINDS = ("owner_asks", "decisions", "plans", "reassign", "verdicts",
-               "cut_next", "overdue_waits", "model_errors")
+               "cut_next", "overdue_waits", "model_errors", "member_held",
+               "mention_stalled")
 
 
 def leader_queue_identity(queue):
@@ -4145,7 +4398,8 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
     elif not card_id:
         ping["reason"] = "leader-card-unreadable"
         return ping
-    ping["card"] = LEADER_CARD
+    if not ping.get("fallback"):
+        ping["card"] = LEADER_CARD
     refusal = wake_refusal(card_id)
     if refusal:  # M-704: the Leader card is no exception to the 3-day rule
         ping["reason"] = "leader-" + refusal
@@ -4170,6 +4424,8 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
 
     ages = [(t - parse_ts(w.get("created_at"))).total_seconds() / 60.0 for w in mine
             if parse_ts(w.get("created_at"))]
+    if last_at and last_at.tzinfo:
+        ages.append((t - last_at).total_seconds() / 60.0)
     if ages and min(ages) < LEADER_PING_MIN:
         ping.update({"reason": "spaced", "last_min_ago": round(min(ages), 1)})
         return ping
@@ -4187,20 +4443,45 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
                 cards = [x.get("card") or x.get("agent") or "idle-engineers" for x in queue[k]]
             bits.append(f"{k} {len(queue[k])} ({', '.join(str(c) for c in cards[:4])})")
     text = f"Leader queue from orch-sweep (1 tick): {queue['items']} items - " + "; ".join(bits)
-    flags = ["--agent-id", lead, "--kind", "at", "--after", "1m",
-             "--instruction", text[:600]]
-    ping.update({"instruction": text[:600], "dry_run": not apply})
-    if not apply:
-        ping["reason"] = "would-arm"
-        return ping
-    rc, out, err = sh(["multica", "issue", "wakeup", "create", card_id] + flags +
-                      ["--output", "json"], timeout=60)
-    ping["arm"] = rc == 0
-    ping["reason"] = "armed" if rc == 0 else "arm-failed"
-    if rc != 0:
-        ping["error"] = (err.strip() or out.strip())[:200]
-        return ping
-    ok, werr = write_leader_arm(card_id, {"sig": sig, "at": t.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    # M-1301: the server refuses wakeups aimed at architect-tier agents
+    # (Claude Arc / Architect Role). Deliver the Leader queue as one @mention
+    # comment on the same carrier card via the shared mention helper, keeping
+    # the queue-signature 6 h gate and LEADER_PING_MIN spacing above.
+    mention_transport = is_architect_target(lead)
+    carrier_ident = ping.get("card") or LEADER_CARD
+    arm_at = t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    arm_state_payload = {"sig": sig, "at": arm_at}
+    if mention_transport:
+        body = mention_markup(lead, names) + "\n\n" + text[:600]
+        arm_state_payload["wakeup_kind"] = "mention"
+        ping.update({"instruction": text[:600], "dry_run": not apply,
+                     "wakeup_kind": "mention", "transport": "mention",
+                     "mention_target": lead, "mention": body[:300]})
+        if not apply:
+            ping["reason"] = "would-arm"
+            return ping
+        rec = post_mention(carrier_ident, card_id, "leader-queue", lead, True,
+                           t=t, names=names, body=body)
+        ping.update(rec)
+        ping["arm"] = bool(rec.get("armed"))
+        ping["reason"] = "armed" if ping["arm"] else "arm-failed"
+        if not ping["arm"]:
+            return ping
+    else:
+        flags = ["--agent-id", lead, "--kind", "at", "--after", "1m",
+                 "--instruction", text[:600]]
+        ping.update({"instruction": text[:600], "dry_run": not apply})
+        if not apply:
+            ping["reason"] = "would-arm"
+            return ping
+        rc, out, err = sh(["multica", "issue", "wakeup", "create", card_id] + flags +
+                          ["--output", "json"], timeout=60)
+        ping["arm"] = rc == 0
+        ping["reason"] = "armed" if rc == 0 else "arm-failed"
+        if rc != 0:
+            ping["error"] = (err.strip() or out.strip())[:200]
+            return ping
+    ok, werr = write_leader_arm(card_id, arm_state_payload)
     ping["arm_state_written"] = ok
     if werr:
         ping["arm_state_write_error"] = werr
@@ -4232,12 +4513,15 @@ def wake_result_accounting(card, a):
                 "error": str(a)}
     if a.get("armed") or a.get("dry_run"):
         return None
+    if a.get("member_held") or a.get("mention_dedup") or a.get("mention_stalled"):
+        return None
     entry = {"card": card, "cause": a.get("cause")}
     if a.get("refused"):
         entry.update({"reason": a["refused"],
                       "escalate": bool(a.get("escalate")),
                       "logged": bool(a.get("escalation_logged")),
-                      "budget_before": a.get("budget_before")})
+                      "budget_before": a.get("budget_before"),
+                      "error": a.get("error")})
         return entry
     entry["reason"] = "wakeup-create-failed"
     entry["error"] = a.get("error")
@@ -4285,6 +4569,17 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     wait_actions = []
     met_wait_cards = set()
     wait_refused_cards = set()  # M-1264: wait-met cards whose wake was refused
+    wait_queued_cards = set()   # M-1301: member-held / stalled-mention -> Leader queue
+    stalled_mentions = {}
+
+    def _note_queue_result(f, a):
+        if a.get("mention_stalled"):
+            stalled_mentions[f.get("card")] = {
+                "card": f.get("card"), "status": f.get("status"),
+                "assignee_id": f.get("assignee_id"),
+                "agent_id": a.get("mention_target") or a.get("agent_id"),
+                "age_min": a.get("dedup_age_min")}
+
     for f in live_facts:
         we = f.get("wait_eval") or {}
         if we.get("state") != "met":
@@ -4298,19 +4593,25 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
             if cd.get("action") == "wake":
                 a = arm_wake(f["card"], f.get("id"), "cooldown", cd["flags"],
                              apply, limit, t, agent_id=target_id,
-                             assignee_type=f.get("assignee_type"))
+                             assignee_type=f.get("assignee_type"),
+                             status=f.get("status"), names=names)
                 wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                                      "detail": we.get("detail"), "wake": a,
                                      "wait_cleared": False})
-                # M-1264: only an armed/dry-run wake covers the card; a refusal
-                # escalates and leaves it uncovered (and unreachable by the
-                # violator loop — see wait_refused_cards below).
-                esc = wake_result_accounting(f["card"], a)
-                if esc:
-                    escalations.append(esc)
-                    wait_refused_cards.add(f["card"])
+                if a.get("member_held") or a.get("mention_stalled"):
+                    _note_queue_result(f, a)
+                    wait_queued_cards.add(f["card"])
+                    covered[f["card"]] = "leader-queue"
                 else:
-                    met_wait_cards.add(f["card"])
+                    # M-1264: only an armed/dry-run wake covers the card; a refusal
+                    # escalates and leaves it uncovered (and unreachable by the
+                    # violator loop — see wait_refused_cards below).
+                    esc = wake_result_accounting(f["card"], a)
+                    if esc:
+                        escalations.append(esc)
+                        wait_refused_cards.add(f["card"])
+                    else:
+                        met_wait_cards.add(f["card"])
             else:
                 wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                                      "detail": we.get("detail"),
@@ -4319,26 +4620,34 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
             continue
         a = arm_wake(f["card"], f.get("id"), "wait-met", ["--after", "1m"],
                      apply, limit, t, agent_id=target_id,
-                     assignee_type=f.get("assignee_type"))
+                     assignee_type=f.get("assignee_type"),
+                     status=f.get("status"), names=names)
         cleared = False
         if apply and a.get("armed") and f.get("id"):
             cleared, _ = clear_wait_metadata(f["id"])
         wait_actions.append({"card": f["card"], "spec": we.get("spec"),
                              "detail": we.get("detail"), "wake": a,
                              "wait_cleared": cleared})
-        # M-1264: same accounting as the cooldown branch above.
-        esc = wake_result_accounting(f["card"], a)
-        if esc:
-            escalations.append(esc)
-            wait_refused_cards.add(f["card"])
+        if a.get("member_held") or a.get("mention_stalled"):
+            _note_queue_result(f, a)
+            wait_queued_cards.add(f["card"])
+            covered[f["card"]] = "leader-queue"
         else:
-            met_wait_cards.add(f["card"])
+            # M-1264: same accounting as the cooldown branch above.
+            esc = wake_result_accounting(f["card"], a)
+            if esc:
+                escalations.append(esc)
+                wait_refused_cards.add(f["card"])
+            else:
+                met_wait_cards.add(f["card"])
 
     for v in inv["violators"]:
         # M-1264: a wait-met card whose wake was refused already escalated in
         # the wait-met loop; skip it here so the same card is never woken (and
         # escalated) twice, and never counted as covered.
         if v["card"] in wait_refused_cards:
+            continue
+        if v["card"] in wait_queued_cards:
             continue
         if v["card"] in met_wait_cards:
             covered[v["card"]] = "wakeup:wait-met"
@@ -4351,15 +4660,22 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
         if drv.get("action") == "wake":
             a = arm_wake(v["card"], f.get("id"), drv.get("cause"), drv.get("flags") or [],
                          apply, limit, t, agent_id=f.get("assignee_id"),
-                         assignee_type=f.get("assignee_type"))
+                         assignee_type=f.get("assignee_type"),
+                         status=f.get("status"), names=names)
             actions.append(a)
-            if a.get("refused"):
+            if a.get("member_held") or a.get("mention_stalled"):
+                _note_queue_result(f, a)
+                covered[v["card"]] = "leader-queue"
+            elif a.get("refused"):
                 escalations.append({"card": v["card"], "cause": a.get("cause"),
                                     "reason": a["refused"],
                                     "escalate": bool(a.get("escalate")),
                                     "logged": bool(a.get("escalation_logged")),
-                                    "budget_before": a.get("budget_before")})
+                                    "budget_before": a.get("budget_before"),
+                                    "error": a.get("error")})
                 covered[v["card"]] = "escalation:" + a["refused"]
+            elif a.get("mention_dedup"):
+                covered[v["card"]] = "wakeup:mention-dedup"
             elif a.get("armed") or a.get("dry_run"):
                 covered[v["card"]] = "wakeup:" + str(a.get("wakeup_kind"))
             else:
@@ -4379,7 +4695,8 @@ def sweep_v2(issues, t, names, all_prs, apply, limit, card_cap, agent_row, todos
     has_model_err = any(v["proposed"].get("action") == "escalate-model" for v in inv["violators"])
     me_ledger = read_model_error_ledger() if has_model_err else {}
     queue = leader_queue_for(live_facts, blocked, inv, idle, len(todos), agent_row, names,
-                             model_error_ledger=me_ledger)
+                             model_error_ledger=me_ledger,
+                             stalled_mentions=list(stalled_mentions.values()))
     ping = ping_leader(queue, issues, t, apply, agent_row, names,
                        escalation_route_fn=escalation_route_fn,
                        model_error_ledger=me_ledger)

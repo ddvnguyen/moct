@@ -264,7 +264,7 @@ fi
 # or assign. This verifies one detected run produces one handoff action and a
 # second no-delta run routes to the Leader without replaying the first action.
 if python3 - <<'EOF'; then
-import importlib.machinery, importlib.util, json
+import importlib.machinery, importlib.util, json, re
 loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
 spec = importlib.util.spec_from_loader("s", loader)
 s = importlib.util.module_from_spec(spec); loader.exec_module(s)
@@ -283,6 +283,8 @@ def seeded_cli(args, timeout=90):
         return []
     if args[0:4] == ["multica", "issue", "wakeup", "list"]:
         return []
+    if args[0:4] == ["multica", "issue", "metadata", "get"]:
+        return {"__error__": "rc=1 key not found"}
     raise AssertionError("unexpected CLI call: " + repr(args))
 s.sh_json = seeded_cli
 s.load_incomplete_turns_state = lambda: (state, None)
@@ -291,6 +293,14 @@ def arm(result, apply=True):
     def fake_sh(args, timeout=90):
         if args[0:4] == ["multica", "issue", "wakeup", "create"]:
             return 0, json.dumps({"id": "w1"}), ""
+        if args[0:4] == ["multica", "issue", "comment", "add"]:
+            path = args[args.index("--content-file") + 1]
+            with open(path, encoding="utf-8") as fh:
+                body = fh.read()
+            m = re.search(r"mention://agent/([0-9a-f-]+)", body)
+            target = m.group(1) if m else None
+            return 0, json.dumps({"trigger_outcomes": [
+                {"target_type": "agent", "target_id": target, "status": "queued"}]}), ""
         if args[0:4] == ["multica", "issue", "metadata", "set"]:
             return 0, "", ""
         raise AssertionError("unexpected CLI call: " + repr(args))
@@ -1006,6 +1016,7 @@ issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
 q = {"owner_asks": [{"cluster": "PR#200", "cards": ["M-31"]}], "decisions": [],
      "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
 calls, wakeups, arm_state = [], [[]], {"v": None}
+mentions = {}
 
 
 def platform_wakeup_ok(args):
@@ -1024,6 +1035,14 @@ def fake_sh(args, timeout=90):
     if args[0:4] == ["multica", "issue", "wakeup", "create"]:
         assert platform_wakeup_ok(args), "platform: select at least one supported event " + repr(args)
         return 0, json.dumps({"id": "lw1"}), ""
+    if args[0:4] == ["multica", "issue", "comment", "add"]:
+        assert "--content-file" in args, "mention must use --content-file: " + repr(args)
+        path = args[args.index("--content-file") + 1]
+        with open(path, encoding="utf-8") as fh:
+            body = fh.read()
+        mentions[args[4]] = body
+        return 0, json.dumps({"trigger_outcomes": [
+            {"target_type": "agent", "target_id": lead, "status": "queued"}]}), ""
     if args[0:4] == ["multica", "issue", "metadata", "get"]:
         if arm_state["v"] is None:
             return 1, "", "key not found"
@@ -1039,17 +1058,22 @@ s.card_wakeups = lambda cid: wakeups[0]
 ping = s.ping_leader({"items": 0}, [], T, True, {}, {})
 assert ping["arm"] is False and ping["reason"] == "queue-empty" and calls == []
 
-# non-empty, nothing pending: one wake on the epic, addressed to the Leader
+# non-empty, nothing pending: one mention on the epic to the Leader (M-1301:
+# architect-tier leaders are never wakeup-create targets)
 dry = s.ping_leader(q, issues, T, False, {}, {})
 assert dry["arm"] is False and dry["reason"] == "would-arm", dry
 assert not [c for c in calls if c[0:4] in (["multica", "issue", "wakeup", "create"],
+                                           ["multica", "issue", "comment", "add"],
                                            ["multica", "issue", "metadata", "set"])], calls
 ping = s.ping_leader(q, issues, T, True, {}, {})
-assert ping["arm"] is True and ping["reason"] == "armed"
-arm = next(c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"])
-assert arm[4] == "epic" and arm[arm.index("--agent-id") + 1] == lead, arm
-assert arm[arm.index("--kind") + 1] == "at", arm
-assert "Leader queue from orch-sweep" in arm[arm.index("--instruction") + 1]
+assert ping["arm"] is True and ping["reason"] == "armed", ping
+assert ping.get("wakeup_kind") == "mention", ping
+assert not [c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"]], calls
+add = next(c for c in calls if c[0:4] == ["multica", "issue", "comment", "add"])
+assert add[4] == "epic", add
+body = mentions["epic"]
+assert f"mention://agent/{lead}" in body, body
+assert "Leader queue from orch-sweep" in body, body
 
 # a pending Leader wakeup means the queue is already delivered
 calls.clear()
@@ -1070,7 +1094,7 @@ wakeups[0] = [{"id": "w", "agent_id": lead, "enabled": False, "disabled_at": Non
 calls.clear()
 ping = s.ping_leader(q, issues, T, True, {}, {})
 assert ping["arm"] is True and ping["reason"] == "armed", ping
-assert len([c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"]]) == 1, calls
+assert len([c for c in calls if c[0:4] == ["multica", "issue", "comment", "add"]]) == 1, calls
 print("PASS v2 leader ping: batched, once per 60 min, skipped when pending or empty")
 EOF
   npass=$((npass+1)); echo "ok - v2-leader-ping"
@@ -1160,6 +1184,9 @@ def fake_sh(args, timeout=90):
     if args[0:4] == ["multica", "issue", "metadata", "set"]:
         state["v"] = json.loads(args[args.index("--value") + 1])
         return 0, "", ""
+    if args[0:4] == ["multica", "issue", "comment", "add"]:
+        return 0, json.dumps({"trigger_outcomes": [
+            {"target_type": "agent", "target_id": lead, "status": "queued"}]}), ""
     if args[0:4] == ["multica", "issue", "wakeup", "create"]:
         return 0, json.dumps({"id": "lw1"}), ""
     raise AssertionError("unexpected call " + repr(args))
@@ -1174,7 +1201,8 @@ assert state["v"]["at"] == "2026-11-29T09:00:00Z", state
 calls.clear()
 p2 = s.ping_leader(q("M-1", idle=999), issues, T + timedelta(hours=2), True, {}, {})
 assert not p2["arm"] and p2["reason"] == "unchanged-queue", p2
-assert not [c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"]]
+assert not [c for c in calls if c[0:4] in (["multica", "issue", "wakeup", "create"],
+                                           ["multica", "issue", "comment", "add"])]
 # a changed card arms under the 60-min spacing and replaces the identity
 p3 = s.ping_leader(q("M-2"), issues, T + timedelta(hours=2), True, {}, {})
 assert p3["arm"] and p3["reason"] == "armed", p3
@@ -1183,7 +1211,7 @@ assert state["v"]["sig"] == s.leader_queue_identity(q("M-2"))
 calls.clear()
 p4 = s.ping_leader(q("M-2"), issues, T + timedelta(hours=9), True, {}, {})
 assert p4["arm"] and p4["reason"] == "armed", p4
-assert any(c[0:4] == ["multica", "issue", "wakeup", "create"] for c in calls)
+assert any(c[0:4] == ["multica", "issue", "comment", "add"] for c in calls)
 print("PASS M-652 leader re-arm: unchanged 6h gate, changed card arms, idle noise excluded")
 EOF
   npass=$((npass+1)); echo "ok - m652-queue-rearm"
@@ -2786,11 +2814,17 @@ lead = s.LEAD_POOL[0]
 issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
 q = {"owner_asks": [{"cluster": "PR#200", "cards": ["M-31", "M-42"]}], "decisions": [],
      "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
-calls, wakeups, arm_state = [], [[]], {"v": None}
+calls, wakeups, arm_state, mentions = [], [[]], {"v": None}, []
 
 
 def fake_sh(args, timeout=90):
     calls.append(args)
+    if args[0:4] == ["multica", "issue", "comment", "add"]:
+        path = args[args.index("--content-file") + 1]
+        with open(path, encoding="utf-8") as fh:
+            mentions.append(fh.read())
+        return 0, json.dumps({"trigger_outcomes": [
+            {"target_type": "agent", "target_id": lead, "status": "queued"}]}), ""
     if args[0:4] == ["multica", "issue", "wakeup", "create"]:
         return 0, json.dumps({"id": "lw1"}), ""
     if args[0:4] == ["multica", "issue", "metadata", "get"]:
@@ -2804,8 +2838,8 @@ def fake_sh(args, timeout=90):
 s.sh = fake_sh
 s.card_wakeups = lambda cid: wakeups[0]
 ping = s.ping_leader(q, issues, T, True, {}, {})
-arm = next(c for c in calls if c[0:4] == ["multica", "issue", "wakeup", "create"])
-instr = arm[arm.index("--instruction") + 1]
+assert mentions, calls
+instr = mentions[0]
 assert "idle-engineers" not in instr, instr
 assert "M-31" in instr and "M-42" in instr, instr
 print("PASS M-726 ping_leader names real card ids")
