@@ -1,5 +1,6 @@
 // all-mcp-gateway: connect to upstream MCP servers via @earendil-works/pi-mcp.
 import { McpClient, StreamableHttpTransport, StdioTransport } from "@earendil-works/pi-mcp";
+import { getMissingSecrets } from "./config.mjs";
 
 export class UpstreamManager {
   constructor() {
@@ -24,10 +25,18 @@ export class UpstreamManager {
     return normalized;
   }
 
-  async connectAll(config) {
+  async connectAll(config, missing = getMissingSecrets()) {
     const servers = (config && config.mcpServers) || {};
     const results = [];
     for (const [ns, entry] of Object.entries(servers)) {
+      const absent = missing[ns];
+      if (absent && absent.length) {
+        // Unset secret: leave this upstream out (other upstreams stay up) and
+        // connect it on the next reload once the secret is present.
+        console.error(`upstream ${ns} skipped: unset secret(s) ${absent.join(", ")}`);
+        results.push({ namespace: ns, ok: false, skipped: true, missing: absent });
+        continue;
+      }
       try {
         const tools = await this.connectOne(ns, entry);
         results.push({ namespace: ns, ok: true, count: tools.length });
@@ -39,13 +48,13 @@ export class UpstreamManager {
     return results;
   }
 
-  async reconnectAll(config) {
+  async reconnectAll(config, missing = getMissingSecrets()) {
     // close existing
     for (const [ns, { client }] of this.clients) {
       try { await client.close(); } catch {}
     }
     this.clients.clear();
-    return this.connectAll(config);
+    return this.connectAll(config, missing);
   }
 
   allTools() {

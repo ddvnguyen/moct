@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test server.check.mjs policy.check.mjs output.check.mjs sandbox.check.mjs config.check.mjs search.check.mjs"
+    "test": "node --test server.check.mjs policy.check.mjs output.check.mjs sandbox.check.mjs config.check.mjs search.check.mjs upstream.check.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

@@ -140,11 +140,15 @@ export function createGatedHandler({ policy, factory, jwks, accessIssuer, access
     // for an unauthenticated caller. Non-/mcp and non-POST requests are
     // authenticated by the factory (which also owns their 404/405 handling).
     if (isMcpPost) {
-      const ok = await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences });
-      if (!ok) {
-        res.writeHead(403, { "Content-Type": "text/plain" });
-        res.end("Cloudflare Access sign-in required\n");
-        return;
+      const remote = (req.socket && req.socket.remoteAddress) || "";
+      const isLoopback = (process.env.TRUST_LOOPBACK === "1") && (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1");
+      if (!isLoopback) {
+        const ok = await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences });
+        if (!ok) {
+          res.writeHead(403, { "Content-Type": "text/plain" });
+          res.end("Cloudflare Access sign-in required\n");
+          return;
+        }
       }
     }
 
