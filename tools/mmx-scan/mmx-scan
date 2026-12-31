@@ -850,6 +850,20 @@ def signals(a):
                 None, None, s["detail"])
     items.sort(key=lambda x: (x["card"], x["at"] or ""))
     flow_counts = dict(Counter(i["kind"] for i in items))
+    # --- M-1281: RSI score ingest — ONE `view=summary` call per window --------
+    rsi, rsi_err = rsi_rollup(since, until, "summary")
+    rsi_out = {"status": "ok", **rsi} if rsi else {"status": "unavailable", "reason": rsi_err}
+    metrics_dir = getattr(a, "metrics", None) or os.environ.get("MMX_METRICS_DIR")
+    rsi_dir = None
+    if metrics_dir:
+        rsi_dir = (metrics_dir if os.path.basename(metrics_dir.rstrip("/")) == "rsi"
+                   else os.path.join(metrics_dir, "rsi"))
+    if rsi and rsi.get("prune_set") is not None:
+        ps = rsi["prune_set"]
+        ps_out = (ps if isinstance(ps, dict) and "status" in ps
+                  else {"status": "ok", "source": "summary", "candidates": ps or []})
+    else:
+        ps_out = prune_set(rsi_dir)
     out = {"at": until.isoformat(timespec="seconds"), "tool": "mmx-scan", "mode": "signals",
            "window": {"since": since.isoformat(timespec="seconds"),
                       "until": until.isoformat(timespec="seconds")},
@@ -863,7 +877,17 @@ def signals(a):
                                   if isinstance(stalled, list) else stalled),
            "scheduler_errors": scheduler,
            "paused_system_autopilots": paused,
-           "dangling_agent_uuids": dangling}
+           "dangling_agent_uuids": dangling,
+           # M-1281 RSI signals (one summary call + stored rsi days).
+           "rsi": rsi_out,
+           "violations": rsi.get("violations") if rsi else None,
+           "violations_unsourced": rsi.get("violations_unsourced") if rsi else None,
+           "bottom_runs": rsi.get("bottom_runs") if rsi else None,
+           "l0_infra_fail_rate": rsi.get("l0_infra_fail_rate") if rsi else None,
+           "l0_agent_fail_rate": rsi.get("l0_agent_fail_rate") if rsi else None,
+           "digest_bypass_rate": rsi.get("digest_bypass_rate") if rsi else None,
+           "active_wip_by_role": rsi.get("active_wip_by_role") if rsi else None,
+           "prune_set": ps_out}
     print(render_signals(out) if a.markdown else json.dumps(out, indent=1, ensure_ascii=False))
 
 
@@ -971,6 +995,31 @@ def render_signals(o):
     if isinstance(dg, list):
         for d in dg[:10]:
             lines.append(f"  - `{d['uuid'][:8]}` {d['status']}: {', '.join(d['sources'][:3])}")
+    # M-1281 RSI section (one summary call + stored rsi days).
+    rsi = o.get("rsi")
+    lines += ["", "RSI:"]
+    if isinstance(rsi, dict) and rsi.get("status") == "ok":
+        lines.append(f"- runs: {rsi.get('total_runs')} (infra {rsi.get('infra_failures')}, "
+                     f"agent {rsi.get('agent_runs')}), raw {rsi.get('avg_raw_score')}, "
+                     f"adj {rsi.get('avg_model_adj')}")
+        v = o.get("violations") or {}
+        lines.append("- violations: " + (", ".join(
+            f"{k} {x.get('count')}/{x.get('checked')}" for k, x in sorted(v.items())) or "none"))
+        br = o.get("bottom_runs") or []
+        if br:
+            lines.append("- bottom runs: " + ", ".join(
+                f"`{b.get('task_id')}` lift {b.get('harness_lift')}" for b in br[:3]))
+    else:
+        reason = rsi.get("reason") if isinstance(rsi, dict) else "not run"
+        lines.append(f"- rsi: unavailable ({reason})")
+    ps = o.get("prune_set")
+    if isinstance(ps, dict) and ps.get("status") == "ok":
+        c = ps.get("candidates") or []
+        lines.append(f"- prune_set candidates: {len(c)}"
+                     + (": " + ", ".join(f"{x['kind']} `{x['name']}` ({x['agent_role']})"
+                                          for x in c[:10]) if c else ""))
+    elif isinstance(ps, dict):
+        lines.append(f"- prune_set: {ps.get('status')} ({ps.get('reason') or ''})")
     return "\n".join(lines)
 
 
@@ -1617,9 +1666,39 @@ def nightly(a):
         write_jsonl(os.path.join(met, f"{day}.jsonl"), snapshot_day(day, sha, a.curator_agent))
     if days:
         commit_if_changed(repo, met, f"mmx-harness: metrics {', '.join(days[-a.max_days:])} (harness {sha[:10]})")
+    # --- M-1281: RSI rollup ingest — ONE `view=cells` call per missing day ----
+    # Written under metrics/rsi/ (never metrics/*.jsonl, where gate_judge would
+    # treat a non-_workspace row as an agent). Off endpoint / error / no scored
+    # runs writes NO file and reports `rsi: unavailable` with the reason.
+    rsi_dir = os.path.join(met, "rsi")
+    rsi_days = []
+    d = start
+    while d < today:
+        if a.force or not os.path.exists(os.path.join(rsi_dir, f"{d.isoformat()}.jsonl")):
+            rsi_days.append(d.isoformat())
+        d += timedelta(days=1)
+    rsi_report = {"status": "skipped", "view": "cells", "written": [], "unavailable": {}}
+    for day in rsi_days[-a.max_days:]:
+        rows, err = rsi_fetch_day(day)
+        if err:
+            rsi_report["unavailable"][day] = err
+            continue
+        rsi_write_day(rsi_dir, day, rows)
+        rsi_report["written"].append(day)
+    if rsi_report["unavailable"] and not rsi_report["written"]:
+        rsi_report["status"] = "unavailable"
+        rsi_report["reason"] = next(iter(rsi_report["unavailable"].values()))
+    elif rsi_report["unavailable"]:
+        rsi_report["status"] = "partial"
+    elif rsi_report["written"]:
+        rsi_report["status"] = "ok"
+    if rsi_report["written"]:
+        commit_if_changed(repo, rsi_dir,
+                          f"mmx-harness: rsi metrics {', '.join(rsi_report['written'])} (harness {sha[:10]})")
     if a.push:
         git(repo, "push", "-q", "origin", f"HEAD:{a.push}")
     print(json.dumps({"incumbent_changed": changed, "harness_commit": sha, "snapshot_days": days[-a.max_days:],
+                      "rsi": rsi_report,
                       "head": git(repo, "rev-parse", "HEAD"), "pushed": a.push or None}))
 
 
@@ -2128,8 +2207,20 @@ def gate_series(rows, metric, start, end):
 
 
 def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, seed=7,
-               min_cards=10, max_days=14):
-    """Judge one adopted edit. Pure function over snapshot rows (reused by tests)."""
+               min_cards=10, max_days=14, rsi_rows=None):
+    """Judge one adopted edit. Pure function over snapshot rows (reused by tests).
+
+    M-1281: when the before window holds >= 14 days of `metrics/rsi` files, the
+    stratified RSI components (`harness_lift`, `worktime_ratio`,
+    `cost_per_complexity`, `identity_score`, each with its own direction and
+    standardized to the before-window cell mix) replace `tokens_per_card`;
+    otherwise today's components stay. `components_used` is recorded in the
+    verdict, and two `scoring_version` values in one window make it pending.
+    """
+    rsi_rows = rsi_rows or []
+    use_rsi = rsi_before_file_days(rsi_rows, start) >= RSI_BEFORE_DAYS and bool(_rsi_cells(rsi_rows))
+    legacy_components = [c for c in components if not (use_rsi and c == "tokens_per_card")]
+    components_used = list(legacy_components) + (list(RSI_GATE_COMPONENTS) if use_rsi else [])
     per_agent = defaultdict(list)
     for r in rows:
         if r["agent"] != WORKSPACE_ROW:
@@ -2141,28 +2232,53 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                       if r["agent"] != WORKSPACE_ROW and r["date"] >= start
                       and (not end or r["date"] <= end))
     comp_rows, wobble, details = {}, {}, {}
-    for comp in components:
+    for comp in legacy_components:
         metric = GATE_METRICS[comp]
         before, after = gate_series(rows, metric, start, end)
         after_val = statistics.fmean(after) if after else None
         z = gate_z(before, after_val)
         band = gate_bootstrap_band(before, iters, seed)
-        gain = None if z is None else -z  # all three components are lower-is-better
-        comp_rows[comp] = {"metric": metric, "before_days": len(before),
+        gain = None if z is None else -z  # legacy components are lower-is-better
+        comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
                            "after_days": len(after_days), "before_mean": statistics.fmean(before)
                            if before else None, "after_mean": after_val, "z": z, "band": band,
                            "gain": gain}
         wobble[comp] = band
         details[comp] = {"before": before, "after_mean": after_val}
-    gains = [comp_rows[c]["gain"] for c in components]
+    rsi_info, observed_lift, consts = None, None, None
+    if use_rsi:
+        consts = rsi_gate_constants(rsi_rows, start, end)
+        rsi_info = consts
+        for comp in RSI_GATE_COMPONENTS:
+            spec = RSI_GATE_METRICS[comp]
+            series = rsi_standardized_series(rsi_rows, start, end, spec["field"])
+            before, after = series["before"], series["after"]
+            after_val = statistics.fmean(after) if after else None
+            z = gate_z(before, after_val)
+            band = gate_bootstrap_band(before, iters, seed)
+            gain = metric_gain(spec["direction"], z)
+            comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
+                               "before_days": series["before_days"], "after_days": len(after_days),
+                               "after_points": series["after_points"],
+                               "before_mean": statistics.fmean(before) if before else None,
+                               "after_mean": after_val, "z": z, "band": band, "gain": gain,
+                               "coverage": series["coverage"]}
+            wobble[comp] = band
+            details[comp] = {"before": before, "after_mean": after_val}
+        hl = comp_rows.get("harness_lift", {})
+        if hl.get("before_mean") is not None and hl.get("after_mean") is not None:
+            observed_lift = hl["after_mean"] - hl["before_mean"]
+    gains = [comp_rows[c]["gain"] for c in components_used]
     composite = statistics.fmean(gains) if all(g is not None and math.isfinite(g) for g in gains) \
         else None
-    comp_band = statistics.fmean([w for w in wobble.values() if w is not None]) \
-        if any(w is not None for w in wobble.values()) else None
+    comp_band = statistics.fmean([wobble[c] for c in components_used if wobble.get(c) is not None]) \
+        if any(wobble.get(c) is not None for c in components_used) else None
     per_agent_gain = {}
     # Board-level components (Flow-Liveness) cannot be attributed to one agent;
-    # per-agent gains average the attributable components only (M-929).
-    per_agent_comps = [c for c in components if GATE_METRICS[c] not in WORKSPACE_ONLY_METRICS]
+    # stratified RSI metrics are window-level too, so per-agent gains average
+    # only the attributable legacy components (M-929, M-1281).
+    per_agent_comps = [c for c in components_used
+                       if c in GATE_METRICS and GATE_METRICS[c] not in WORKSPACE_ONLY_METRICS]
     for agent, rs in sorted(per_agent.items()):
         gs = []
         for comp in per_agent_comps:
@@ -2185,13 +2301,22 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                             and (not end or r["date"] <= end)})
     if before_days_span < 14:
         short.append(f"before window has {before_days_span} days (< 14)")
+    if use_rsi:
+        if len(consts["scoring_versions"]) > 1:
+            short.append("mixed scoring_version values in one verdict: "
+                         + ", ".join(str(v) for v in consts["scoring_versions"]))
+        if consts["before_runs"] <= 0:
+            short.append("rsi before window has no agent runs")
+        elif consts["coverage"] < RSI_COVERAGE_MIN:
+            short.append(f"rsi coverage {consts['coverage']:.0%} of before-window runs "
+                         f"({consts['after_runs']}/{consts['before_runs']}, < 70%)")
     # Sparse metrics (days_in_review is None on a day with no done card) still need
     # enough observations to score: 5 non-null days inside the 14-day span (M-867).
-    for comp in components:
+    for comp in components_used:
         if comp_rows[comp]["before_days"] < 5:
             short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
                          f"non-null days (< 5)")
-    early_regress = [c for c in components
+    early_regress = [c for c in components_used
                      if comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
                      and comp_rows[c]["gain"] < -comp_rows[c]["band"]]
     reasons = []
@@ -2214,14 +2339,16 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
         reasons.append(f"composite {composite:.3f} inside noise band ±{comp_band:.3f}")
     # Non-compensatory check, reported even when the verdict is already decided.
     if verdict == "kept":
-        for c in components:
+        for c in components_used:
             if comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None \
                     and comp_rows[c]["gain"] < -comp_rows[c]["band"]:
                 verdict = "rejected"
                 reasons.append(f"guard {c} worse beyond its band "
                                f"({comp_rows[c]['gain']:.3f} < -{comp_rows[c]['band']:.3f})")
     return {"verdict": verdict, "composite_gain": composite, "composite_band": comp_band,
-            "components": comp_rows, "per_agent_gain": per_agent_gain,
+            "components": comp_rows, "components_used": components_used,
+            "rsi": rsi_info, "observed_lift": observed_lift,
+            "per_agent_gain": per_agent_gain,
             "after_days": len(after_days), "after_cards": after_cards, "reasons": reasons}
 
 
@@ -2241,8 +2368,10 @@ def gate(a):
         print(json.dumps({"attempt": a.attempt, "already_judged": j}, indent=1))
         return
     rows = load_metrics(a.metrics)
+    rsi_dir = getattr(a, "rsi", None) or os.path.join(a.metrics, "rsi")
+    rsi_rows = rsi_load_rows(rsi_dir)
     start = a.start or t.get("adopted_at", "")[:10]
-    judged = gate_judge(rows, start, a.end)
+    judged = gate_judge(rows, start, a.end, rsi_rows=rsi_rows)
     out = {"attempt": a.attempt, "component": t.get("component"), "round": t.get("round"),
            "adopted": (t.get("adopted_at", "")[:10]), "start": start, "end": a.end, **judged}
     if a.write and judged["verdict"] == "pending":
@@ -2256,6 +2385,8 @@ def gate(a):
                                "composite_gain": judged["composite_gain"],
                                "composite_band": judged["composite_band"],
                                "components": judged["components"],
+                               "components_used": judged["components_used"],
+                               "rsi": judged["rsi"],
                                "per_agent_gain": judged["per_agent_gain"],
                                "after": {"days": judged["after_days"], "cards": judged["after_cards"]},
                                "reasons": judged["reasons"], "decided_at": now,
@@ -2275,10 +2406,521 @@ def gate(a):
                         "delta_S": judged["composite_gain"], "delta_C": t.get("delta_c"),
                         "accepted": judged["verdict"] == "kept",
                         "outcome": judged["verdict"], "stall_flag": False})
+            # M-1281: optional prediction object (prediction-checked SIM).
+            pred = t.get("predicted") or {}
+            prediction = {}
+            if t.get("predicted_lift") is not None:
+                prediction["predicted_lift"] = t["predicted_lift"]
+            elif pred.get("metric") == "harness_lift":
+                prediction["predicted_lift"] = pred.get("delta")
+            if t.get("predicted_cost_delta") is not None:
+                prediction["predicted_cost_delta"] = t["predicted_cost_delta"]
+            mqb = t.get("model_quality_bucket") or (t.get("provenance") or {}).get("model_quality_bucket")
+            if mqb is not None:
+                prediction["model_quality_bucket"] = mqb
+            if judged.get("observed_lift") is not None:
+                prediction["observed_lift"] = judged["observed_lift"]
+            row["prediction"] = prediction or None
             prior = history_rows(hist)
             row["stall_flag"] = history_stall(prior + [dict(row, type="edit")], plane)["stall_flag"]
             out["history"] = {"path": hist, "row": history_append(hist, row)}
     print(json.dumps(out, indent=1))
+
+
+# ---------------------------------------------------------------------------
+# M-1281: RSI rollup ingest, stratified gate, prune candidates & scorecard.
+# Server contract: the "Rollup contract" of M-1280. `rsi-rollup --view cells`
+# returns `{sum, n}` cell counts per (complexity_tier, agent_role,
+# quality_bucket); `--view summary` is the <= 4 KB Curator digest. Score
+# ingest is ONE call per window (never a per-run get_run loop); an endpoint
+# that is off, errors, or has no scored runs reports `rsi: unavailable` and
+# writes NO file (never zeros).
+# ---------------------------------------------------------------------------
+
+RSI_CELL_METRICS = ("raw_score", "model_adj_score", "lift", "adjusted_score",
+                    "worktime_ratio", "cost_per_complexity", "turns_ratio",
+                    "identity_score", "first_pass_clean")
+RSI_CELL_COUNTS = ("total_runs", "infra_failures", "agent_runs", "agent_failures",
+                   "fast_path_runs")
+# Each stratified gate metric declares its own direction (M-1281): a higher
+# harness_lift / identity_score is better, a higher worktime_ratio /
+# cost_per_complexity is worse. Legacy components are all lower-is-better.
+RSI_GATE_METRICS = {
+    "harness_lift": {"field": "lift", "direction": "higher"},
+    "worktime_ratio": {"field": "worktime_ratio", "direction": "lower"},
+    "cost_per_complexity": {"field": "cost_per_complexity", "direction": "lower"},
+    "identity_score": {"field": "identity_score", "direction": "higher"},
+}
+RSI_GATE_COMPONENTS = tuple(RSI_GATE_METRICS)
+RSI_BEFORE_DAYS = 14        # before-window days of rsi files needed to switch
+RSI_COVERAGE_MIN = 0.70     # after-window non-infra runs / before-window runs
+PRUNE_MIN_ATTACHED_RUNS = 20
+PRUNE_WINDOW_DAYS = 14
+PRUNE_MIN_DAYS = 7
+
+
+def rsi_rollup(since, until, view="summary"):
+    """One CLI call for a [since, until) window. Returns (payload, None) or (None, reason)."""
+    args = ["metrics", "rsi-rollup", "--since", since.isoformat(timespec="seconds"),
+            "--until", until.isoformat(timespec="seconds"), "--view", view,
+            "--output", "json"]
+    data, err = cli(args, allow_fail=True)
+    if not isinstance(data, dict) or data.get("error"):
+        reason = (err or "").strip() or "empty response from rsi-rollup"
+        return None, reason[:240]
+    if data.get("unavailable"):
+        return None, str(data.get("unavailable"))[:240]
+    return data, None
+
+
+def _rsi_role_items(payload, list_key, map_key, item_key):
+    """(role, items) from the list form ([{role, item_key: [...]}]) or the map form."""
+    out = []
+    lst = payload.get(list_key)
+    if isinstance(lst, list):
+        for entry in lst:
+            if isinstance(entry, dict):
+                items = entry.get(item_key) or []
+                if items:
+                    out.append((entry.get("role") or "unknown", items))
+        if out:
+            return out
+    mp = payload.get(map_key)
+    if isinstance(mp, dict):
+        for role, items in mp.items():
+            if isinstance(items, list) and items:
+                out.append((role or "unknown", items))
+    return out
+
+
+def rsi_rows_from_cells(payload, day):
+    """Turn one `view=cells` payload into daily JSONL rows of `{sum, n}` counts."""
+    sv = payload.get("scoring_version")
+    rows = [{"kind": "meta", "date": day, "scoring_version": sv,
+             "since": payload.get("since"), "until": payload.get("until"),
+             "digest_bypass": payload.get("digest_bypass"),
+             "digest_bypass_rate": payload.get("digest_bypass_rate"),
+             "active_wip_by_role": payload.get("active_wip_by_role") or {},
+             "violations": payload.get("violations") or {},
+             "violations_unsourced": payload.get("violations_unsourced") or []}]
+    for c in payload.get("cells") or []:
+        row = {"kind": "cell", "date": day, "scoring_version": sv,
+               "complexity_tier": c.get("complexity_tier") or "unknown",
+               "agent_role": c.get("agent_role") or "unknown",
+               "quality_bucket": c.get("quality_bucket") or "unknown"}
+        for k in RSI_CELL_COUNTS:
+            row[k] = c.get(k) or 0
+        for k in RSI_CELL_METRICS:
+            m = c.get(k) or {}
+            row[k] = {"sum": m.get("sum") or 0, "n": m.get("n") or 0}
+        rows.append(row)
+    for role, arr in _rsi_role_items(payload, "skills", "skills_by_role", "skills"):
+        for s in arr:
+            rows.append({"kind": "skill", "date": day, "agent_role": role,
+                         "name": s.get("name") or "",
+                         "injected_runs": s.get("injected_runs") or 0,
+                         "loaded_runs": s.get("loaded_runs") or 0})
+    for role, arr in _rsi_role_items(payload, "mcp_servers", "mcp_servers_by_role", "mcp_servers"):
+        for s in arr:
+            rows.append({"kind": "mcp", "date": day, "agent_role": role,
+                         "name": s.get("name") or "",
+                         "attached_runs": s.get("attached_runs") or 0,
+                         "used_runs": s.get("used_runs") or 0})
+    return rows
+
+
+def rsi_fetch_day(day):
+    """One `view=cells` call for a UTC day. Returns (rows, None) or (None, reason)."""
+    since, until = day_bounds(day)
+    data, err = rsi_rollup(since, until, "cells")
+    if err:
+        return None, err
+    if not (data.get("cells") or []):
+        return None, "no scored runs in window"
+    return rsi_rows_from_cells(data, day), None
+
+
+def rsi_write_day(rsi_dir, day, rows):
+    path = os.path.join(rsi_dir, f"{day}.jsonl")
+    write_jsonl(path, rows)
+    return path
+
+
+def rsi_day_files(rsi_dir):
+    if not rsi_dir or not os.path.isdir(rsi_dir):
+        return []
+    return sorted(f[:-6] for f in os.listdir(rsi_dir)
+                  if re.match(r"^\d{4}-\d{2}-\d{2}\.jsonl$", f))
+
+
+def rsi_load_rows(rsi_dir, days=None):
+    """Read stored `metrics/rsi/<day>.jsonl` rows (torn lines skipped, never fatal)."""
+    rows = []
+    for day in (days if days is not None else rsi_day_files(rsi_dir)):
+        path = os.path.join(rsi_dir, f"{day}.jsonl")
+        if not os.path.isfile(path):
+            continue
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(r, dict):
+                    r.setdefault("date", day)
+                    rows.append(r)
+    return rows
+
+
+def prune_set_candidates(rows, window_days, min_attached=PRUNE_MIN_ATTACHED_RUNS):
+    """0-use candidates only, per role: >= min_attached runs attached, 0 used."""
+    skills, mcp = {}, {}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        kind, role = r.get("kind"), r.get("agent_role") or "unknown"
+        if kind == "skill":
+            a = skills.setdefault((role, r["name"]), {"injected_runs": 0, "loaded_runs": 0})
+            a["injected_runs"] += int(r.get("injected_runs") or 0)
+            a["loaded_runs"] += int(r.get("loaded_runs") or 0)
+        elif kind == "mcp":
+            a = mcp.setdefault((role, r["name"]), {"attached_runs": 0, "used_runs": 0})
+            a["attached_runs"] += int(r.get("attached_runs") or 0)
+            a["used_runs"] += int(r.get("used_runs") or 0)
+    cands = []
+    for (role, name), a in sorted(skills.items()):
+        if a["injected_runs"] >= min_attached and a["loaded_runs"] == 0:
+            cands.append({"kind": "skill", "agent_role": role, "name": name,
+                          "injected_runs": a["injected_runs"], "loaded_runs": 0,
+                          "runs": a["injected_runs"], "window_days": window_days})
+    for (role, name), a in sorted(mcp.items()):
+        if a["attached_runs"] >= min_attached and a["used_runs"] == 0:
+            cands.append({"kind": "mcp", "agent_role": role, "name": name,
+                          "attached_runs": a["attached_runs"], "used_runs": 0,
+                          "runs": a["attached_runs"], "window_days": window_days})
+    cands.sort(key=lambda c: (-c["runs"], c["kind"], c["agent_role"], c["name"]))
+    return cands
+
+
+def prune_set(rsi_dir=None, window_days=PRUNE_WINDOW_DAYS, min_days=PRUNE_MIN_DAYS,
+              min_attached=PRUNE_MIN_ATTACHED_RUNS):
+    """Prune candidates from the stored `metrics/rsi` day files (candidates only).
+
+    A skill/MCP qualifies only at 0 uses over 7-14 days with >= 20 attached runs,
+    per role. Nothing is auto-detached. Fewer than 7 stored days is reported as
+    insufficient-days rather than guessed.
+    """
+    if not rsi_dir or not os.path.isdir(rsi_dir):
+        return {"status": "unavailable",
+                "reason": "no metrics dir (pass --metrics <mmx-harness/metrics>)"}
+    days = rsi_day_files(rsi_dir)[-window_days:]
+    if len(days) < min_days:
+        return {"status": "insufficient-days", "days": len(days), "min_days": min_days,
+                "reason": f"{len(days)} rsi day file(s), need >= {min_days}"}
+    rows = rsi_load_rows(rsi_dir, days)
+    return {"status": "ok", "source": "metrics/rsi", "window_days": len(days),
+            "days": [days[0], days[-1]], "min_attached_runs": min_attached,
+            "candidates": prune_set_candidates(rows, len(days), min_attached)}
+
+
+def rsi_cell_key(row):
+    return (row.get("complexity_tier") or "unknown", row.get("agent_role") or "unknown",
+            row.get("quality_bucket") or "unknown")
+
+
+def rsi_metric_value(m):
+    """`{sum, n}` -> mean, or None when n == 0 (a NULL metric is missing, never 0)."""
+    if not isinstance(m, dict):
+        return None
+    n = m.get("n") or 0
+    if n <= 0:
+        return None
+    try:
+        return float(m.get("sum") or 0) / float(n)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rsi_cells(rsi_rows):
+    return [r for r in (rsi_rows or [])
+            if isinstance(r, dict) and r.get("kind", "cell") == "cell" and r.get("date")]
+
+
+def _rsi_windows(rsi_rows, start, end=None, window_days=RSI_BEFORE_DAYS):
+    s = datetime.fromisoformat(start).date()
+    b0 = (s - timedelta(days=window_days)).isoformat()
+    cells = _rsi_cells(rsi_rows)
+    before = [r for r in cells if b0 <= r["date"] < start]
+    after = [r for r in cells if r["date"] >= start and (not end or r["date"] <= end)]
+    return before, after, b0
+
+
+def rsi_before_file_days(rsi_rows, start, window_days=RSI_BEFORE_DAYS):
+    """Distinct days with rsi rows in the before window (>= 14 switches the gate)."""
+    s = datetime.fromisoformat(start).date()
+    b0 = (s - timedelta(days=window_days)).isoformat()
+    return len({r.get("date") for r in (rsi_rows or [])
+                if isinstance(r, dict) and r.get("date") and b0 <= r["date"] < start})
+
+
+def rsi_gate_constants(rsi_rows, start, end=None, window_days=RSI_BEFORE_DAYS):
+    """Window run counts (infra excluded), scoring versions and file-day count."""
+    before, after, _b0 = _rsi_windows(rsi_rows, start, end, window_days)
+    # Infra failures are excluded from quality: weights and coverage count
+    # agent_runs (total - infra_failures), never total_runs.
+    before_runs = sum(max(0, int(r.get("agent_runs") or 0)) for r in before)
+    after_runs = sum(max(0, int(r.get("agent_runs") or 0)) for r in after)
+    versions = sorted({r.get("scoring_version") for r in before + after},
+                      key=lambda v: (v is None, str(v)))
+    return {"before_runs": before_runs, "after_runs": after_runs,
+            "coverage": (after_runs / before_runs) if before_runs else 0.0,
+            "scoring_versions": versions,
+            "before_file_days": rsi_before_file_days(rsi_rows, start, window_days)}
+
+
+def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_DAYS):
+    """Daily values of one metric standardized to the BEFORE-window cell mix.
+
+    Weights are each cell's share of before-window non-infra runs (agent_runs);
+    every before and after day is weighted by that fixed mix, so a workload mix
+    shift alone (same per-cell values, different run mix) yields gain 0.
+    NULL metrics (n == 0) are skipped, never counted as 0.
+    """
+    before, after, _b0 = _rsi_windows(rsi_rows, start, end, window_days)
+    weights, total = {}, 0
+    for r in before:
+        w = max(0, int(r.get("agent_runs") or 0))
+        if w <= 0:
+            continue
+        k = rsi_cell_key(r)
+        weights[k] = weights.get(k, 0) + w
+        total += w
+    if total <= 0:
+        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+                "coverage": 0.0, "before_weight": 0}
+    by_day = defaultdict(list)
+    for r in before + after:
+        by_day[r["date"]].append(r)
+
+    def day_value(rows):
+        num = den = 0.0
+        for r in rows:
+            v = rsi_metric_value(r.get(field))
+            w = weights.get(rsi_cell_key(r), 0)
+            if v is None or w <= 0:
+                continue
+            num += w * v
+            den += w
+        return (num / den) if den > 0 else None
+
+    bvals, avals = [], []
+    for day in sorted(by_day):
+        v = day_value(by_day[day])
+        if v is None:
+            continue
+        (bvals if day < start else avals).append(v)
+    after_cells = {rsi_cell_key(r) for r in after
+                   if rsi_metric_value(r.get(field)) is not None
+                   and weights.get(rsi_cell_key(r), 0) > 0}
+    cov = sum(weights[k] for k in after_cells) / total
+    return {"before": bvals, "after": avals, "before_days": len(bvals),
+            "after_points": len(avals), "coverage": cov, "before_weight": total}
+
+
+def metric_gain(direction, z):
+    """Sign gain by the metric's declared direction (higher- or lower-is-better)."""
+    if z is None:
+        return None
+    return z if direction == "higher" else -z
+
+
+# --- scorecard: summary payload + sim/ funnel into the Curator digest block ---
+
+def sim_funnel(sim_dir, current_harness=None, repo=None):
+    """Funnel counts from the SIM record: proposals open, approved drift.
+
+    proposals_open = SIM attempts with no verdict yet (awaiting a gate verdict).
+    approved_unapplied_drift = `kept` (approved) attempts whose edit commit is
+    not in the current harness (git ancestry when `repo` is a git checkout, else
+    an exact/prefix match against `current_harness`); an approved attempt that
+    cannot be compared is counted as unverified, never as drift.
+    """
+    if not sim_dir or not os.path.isdir(sim_dir):
+        return {"status": "unavailable", "reason": "no sim dir"}
+    idx = sim_index_data(sim_dir)
+    adir = os.path.join(sim_dir, "attempts")
+    open_ids = [a["id"] for a in idx["attempts"] if not a.get("verdict")]
+    drift, unverified = [], 0
+    for a in idx["attempts"]:
+        if a.get("verdict") not in ("kept", "approved"):
+            continue
+        path = os.path.join(adir, f"{a['id']}.json")
+        hc = _sim_read(path).get("harness_commit") if os.path.isfile(path) else None
+        applied = _commit_in_harness(repo, hc, current_harness)
+        if applied is True:
+            continue
+        if applied is False:
+            drift.append(a["id"])
+        else:
+            unverified += 1
+    return {"status": "ok", "proposals_open": len(open_ids), "proposals_open_ids": open_ids,
+            "approved_unapplied_drift": len(drift),
+            "approved_unapplied_drift_ids": drift, "approved_unverified": unverified,
+            "problems_open": idx.get("open_problems", 0),
+            "live_components": idx.get("live_components", [])}
+
+
+def _commit_in_harness(repo, attempt_commit, current_harness):
+    """True/False when the attempt commit is (not) in the current harness, None if unknown."""
+    if not attempt_commit or not current_harness:
+        return None
+    a, b = str(attempt_commit).strip(), str(current_harness).strip()
+    if a == b or b.startswith(a) or a.startswith(b):
+        return True
+    if repo:
+        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            return True
+        if p.returncode == 1:
+            return False
+    return None
+
+
+def latest_harness_commit(metrics_dir):
+    """`harness_commit` of the most recent metrics day file, else None."""
+    if not metrics_dir or not os.path.isdir(metrics_dir):
+        return None
+    files = sorted(f for f in os.listdir(metrics_dir) if re.match(r"^\d{4}-\d{2}-\d{2}\.jsonl$", f))
+    for f in reversed(files):
+        with open(os.path.join(metrics_dir, f)) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(r, dict) and r.get("harness_commit"):
+                    return r["harness_commit"]
+    return None
+
+
+def scorecard_block(summary, err, since, until, funnel, unverified_claim_sampled=None):
+    """Merge the `view=summary` payload with the sim/ funnel into the Curator digest soup."""
+    block = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "tool": "mmx-scan", "mode": "scorecard",
+             "window": {"since": since.isoformat(timespec="seconds"),
+                        "until": until.isoformat(timespec="seconds")}}
+    if not summary:
+        block.update({"status": "unavailable", "reason": err or "rsi unavailable",
+                      "rsi": {"status": "unavailable", "reason": err or "rsi unavailable"}})
+    else:
+        bottom = summary.get("bottom_runs") or []
+        block.update({
+            "status": "ok",
+            "rsi": {"status": "ok", **summary},
+            "digest": {
+                "total_runs": summary.get("total_runs"),
+                "agent_runs": summary.get("agent_runs"),
+                "infra_failures": summary.get("infra_failures"),
+                "mean_raw_score": summary.get("avg_raw_score"),
+                "mean_model_adj": summary.get("avg_model_adj"),
+                "mean_adjusted_score": summary.get("avg_adjusted_score"),
+                "l0_infra_fail_rate": summary.get("l0_infra_fail_rate"),
+                "l0_agent_fail_rate": summary.get("l0_agent_fail_rate"),
+                "digest_bypass_rate": summary.get("digest_bypass_rate"),
+                "active_wip_by_role": summary.get("active_wip_by_role") or {},
+                "violations": summary.get("violations") or {},
+                "violations_unsourced": summary.get("violations_unsourced") or [],
+                "bottom_runs": bottom,
+                "by_complexity": summary.get("by_complexity") or [],
+                "by_quality": summary.get("by_quality") or [],
+                "by_role": summary.get("by_role") or [],
+                "roles_omitted": summary.get("roles_omitted") or 0,
+            }})
+    ok = isinstance(funnel, dict) and funnel.get("status") == "ok"
+    block["funnel"] = {
+        "proposals_open": funnel.get("proposals_open") if ok else None,
+        "approved_unapplied_drift": funnel.get("approved_unapplied_drift") if ok else None,
+        "digest_bypass_rate": summary.get("digest_bypass_rate") if summary else None,
+        "active_wip_by_role": (summary.get("active_wip_by_role") if summary else None) or {},
+        "l0_infra_fail_rate": summary.get("l0_infra_fail_rate") if summary else None,
+        "l0_agent_fail_rate": summary.get("l0_agent_fail_rate") if summary else None,
+    }
+    block["sim"] = funnel
+    bottom = (summary or {}).get("bottom_runs") or []
+    sampled = (f"sampled {unverified_claim_sampled}/{len(bottom)}"
+               if unverified_claim_sampled is not None else f"sampled n/{len(bottom)}")
+    block["unverified_claim"] = {
+        "sampled": sampled, "of": len(bottom),
+        "bottom_run_ids": [b.get("task_id") for b in bottom if isinstance(b, dict)],
+        "note": "Judgement calls (unverified_claim) come only from the Curator's one batch "
+                "over the bottom 3 runs; reported as 'sampled n/3', never as a rate."}
+    return block
+
+
+def render_scorecard(block):
+    w = block["window"]
+    lines = [f"## MMX scorecard {w['since'][:16]} .. {w['until'][:16]} UTC", ""]
+    if block["status"] != "ok":
+        lines += [f"rsi: unavailable ({block.get('reason')})", ""]
+    else:
+        d = block["digest"]
+        lines += [
+            f"- runs: {d['total_runs']} total / {d['agent_runs']} agent (infra {d['infra_failures']})",
+            f"- mean raw score: {d['mean_raw_score']}  model-adj: {d['mean_model_adj']}  "
+            f"adjusted: {d['mean_adjusted_score']}",
+            f"- L0 infra fail rate: {d['l0_infra_fail_rate']}  agent fail rate: {d['l0_agent_fail_rate']}",
+            "", "RSI funnel:"]
+    f = block["funnel"]
+    lines += [f"- proposals_open: {f['proposals_open']}",
+              f"- approved_unapplied_drift: {f['approved_unapplied_drift']}",
+              f"- digest_bypass_rate: {f['digest_bypass_rate']}",
+              f"- active_wip_by_role: {json.dumps(f['active_wip_by_role'], sort_keys=True)}",
+              f"- l0_infra_fail_rate vs l0_agent_fail_rate: {f['l0_infra_fail_rate']} vs "
+              f"{f['l0_agent_fail_rate']}"]
+    if block["status"] == "ok":
+        d = block["digest"]
+        v = d.get("violations") or {}
+        lines.append("- violations: " + (", ".join(f"{k} {x.get('count')}/{x.get('checked')}"
+                                                   for k, x in sorted(v.items())) or "none"))
+        for b in d.get("bottom_runs") or []:
+            lines.append(f"- bottom run `{b.get('task_id')}` issue `{b.get('issue_id')}` "
+                         f"lift {b.get('harness_lift')}")
+    lines.append(f"- unverified_claim: {block['unverified_claim']['sampled']} (never a rate)")
+    return "\n".join(lines)
+
+
+def scorecard(a):
+    until = datetime.now(timezone.utc)
+    since = until - timedelta(hours=a.hours)
+    summary, err = rsi_rollup(since, until, "summary")
+    metrics_dir = getattr(a, "metrics", None)
+    sim_dir = getattr(a, "sim", None)
+    repo = getattr(a, "repo", None)
+    if not sim_dir and repo:
+        sim_dir = os.path.join(repo, getattr(a, "sim_dir", "sim") or "sim")
+    if not sim_dir and metrics_dir:
+        cand = os.path.join(metrics_dir, os.pardir, os.pardir, "sim")
+        sim_dir = cand if os.path.isdir(cand) else None
+    if not repo and sim_dir:
+        parent = os.path.dirname(os.path.abspath(sim_dir))
+        repo = parent if os.path.isdir(os.path.join(parent, ".git")) else None
+    current = latest_harness_commit(metrics_dir)
+    if not current and sim_dir:
+        hist = history_rows(os.path.join(sim_dir, "history.jsonl"))
+        current = next((r.get("harness_commit") for r in reversed(hist) if r.get("harness_commit")),
+                       None)
+    funnel = sim_funnel(sim_dir, current_harness=current, repo=repo)
+    block = scorecard_block(summary, err, since, until, funnel,
+                            getattr(a, "unverified_claim_sampled", None))
+    print(render_scorecard(block) if getattr(a, "markdown", False)
+          else json.dumps(block, indent=1, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------
@@ -2316,6 +2958,10 @@ K_PATTERNS = {
 HISTORY_FIELDS = ("id", "ts", "plane", "round", "component", "layer", "hypothesis",
                   "diff_stat", "harness_commit", "critic_verdict", "delta_S", "delta_C",
                   "accepted", "outcome", "stall_flag")
+# M-1281: optional additive `prediction` object on a history.jsonl row
+# (prediction-checked SIM). Like `signals`, it never touches the 15 locked fields.
+PREDICTION_FIELDS = ("predicted_lift", "predicted_cost_delta", "model_quality_bucket",
+                     "observed_lift")
 EXPERIENCE_DOMAINS = ("dsh-body", "dsh-equipment", "mmx-office", "cross-plane")
 EXPERIENCE_TYPES = ("win", "failure")
 
@@ -2515,16 +3161,31 @@ def _history_append_raw(path, obj):
     return obj
 
 
+def clean_prediction(obj):
+    """Keep only the M-1281 prediction fields of an optional prediction object."""
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        sys.exit("mmx-scan history: prediction must be a JSON object")
+    out = {k: obj.get(k) for k in PREDICTION_FIELDS if k in obj}
+    return out or None
+
+
 def history_append(path, row):
     """Append one edit line with exactly the 15 locked fields (plus `type`).
 
     M-885: an optional additive `signals` object (Obscura/A2UI/AC-evidence
     counts) is written when provided; the 15 locked fields are unchanged.
+    M-1281: an optional additive `prediction` object (predicted_lift,
+    predicted_cost_delta, model_quality_bucket, observed_lift) likewise.
     """
     out = {k: row.get(k) for k in HISTORY_FIELDS}
     out["type"] = "edit"
     if row.get("signals") is not None:
         out["signals"] = row["signals"]
+    prediction = clean_prediction(row.get("prediction"))
+    if prediction:
+        out["prediction"] = prediction
     return _history_append_raw(path, out)
 
 
@@ -2572,6 +3233,14 @@ def history_append_cli(a):
             sys.exit("mmx-scan history: --signals must be a JSON object")
         if not isinstance(signals, dict):
             sys.exit("mmx-scan history: --signals must be a JSON object")
+    prediction = None
+    if getattr(a, "prediction", None):
+        try:
+            prediction = json.loads(a.prediction)
+        except json.JSONDecodeError:
+            sys.exit("mmx-scan history: --prediction must be a JSON object")
+        if not isinstance(prediction, dict):
+            sys.exit("mmx-scan history: --prediction must be a JSON object")
     path = history_path(a)
     row = history_append(path, {
         "id": a.id or f"H-{a.round or 0}-{len(history_rows(path)) + 1}",
@@ -2580,7 +3249,8 @@ def history_append_cli(a):
         "hypothesis": a.hypothesis, "diff_stat": a.diff_stat,
         "harness_commit": a.harness_commit, "critic_verdict": a.critic_verdict,
         "delta_S": a.delta_s, "delta_C": a.delta_c, "accepted": bool(a.accepted),
-        "outcome": a.outcome, "stall_flag": bool(a.stall_flag), "signals": signals})
+        "outcome": a.outcome, "stall_flag": bool(a.stall_flag), "signals": signals,
+        "prediction": prediction})
     print(json.dumps({"history": path, "row": row}, indent=1, ensure_ascii=False))
 
 
@@ -3047,6 +3717,7 @@ def main():
     s.add_argument("--hours", type=float, default=24)
     s.add_argument("--exclude-title", default="MMX curator",
                    help="skip cards whose title starts with this (the curator's own triage cards)")
+    s.add_argument("--metrics", help="mmx-harness metrics dir: reads metrics/rsi/ for prune_set candidates")
     s.add_argument("--markdown", action="store_true")
     yday = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
     n = sub.add_parser("snapshot", help="per-agent metric counts for one UTC day (JSON lines)")
@@ -3142,6 +3813,8 @@ def main():
     hi.add_argument("--outcome")
     hi.add_argument("--stall-flag", action="store_true")
     hi.add_argument("--signals", help="additive JSON object of Obscura/A2UI/AC-evidence telemetry")
+    hi.add_argument("--prediction", help="additive JSON object: predicted_lift, predicted_cost_delta, "
+                    "model_quality_bucket, observed_lift")
     hi.add_argument("--id")
     hi.add_argument("--ts")
     hi.add_argument("--limit", type=int, default=50, help="read: last N rows (0 = all)")
@@ -3189,6 +3862,16 @@ def main():
     t.add_argument("--decided-by", default="claude-architect", help="verdict author for --write")
     t.add_argument("--plane", choices=list(PLANES), help="history plane (default: derived from component)")
     t.add_argument("--no-history", action="store_true", help="--write: do not append to history.jsonl")
+    t.add_argument("--rsi", help="dir of rsi day files (default: <metrics>/rsi)")
+    sc = sub.add_parser("scorecard", help="Curator digest block: rsi-rollup summary + sim/ funnel")
+    sc.add_argument("--hours", type=float, default=24)
+    sc.add_argument("--metrics", help="mmx-harness metrics dir (latest harness_commit; sim default <metrics>/../../sim)")
+    sc.add_argument("--sim", help="sim dir")
+    sc.add_argument("--repo", help="data checkout; sim dir is <repo>/<sim-dir>")
+    sc.add_argument("--sim-dir", default="sim", help="folder inside --repo (default: sim)")
+    sc.add_argument("--unverified-claim-sampled", type=int, dest="unverified_claim_sampled",
+                    help="n from the Curator's one batch over the bottom 3 runs (reported as sampled n/3)")
+    sc.add_argument("--markdown", action="store_true")
     r = sub.add_parser("rounds", help="round scheduler: 10 runs, +1 day, +1 day, then every 3 days")
     r.add_argument("op", choices=["next", "arm"], help="next: print the next round date; arm: arm it as a wakeup")
     r.add_argument("--last-round-date", help="ISO day of the last round held")
@@ -3213,6 +3896,8 @@ def main():
         retro_bundle(a)
     elif a.mode == "gate":
         gate(a)
+    elif a.mode == "scorecard":
+        scorecard(a)
     elif a.mode == "rounds":
         if a.op == "arm" and not a.last_round_date:
             ap.error("rounds arm needs --last-round-date")
