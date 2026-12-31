@@ -3374,7 +3374,12 @@ def arm_wake(card, card_id, cause, flags, apply, limit, t, agent_id=None,
     # defeat the 72 h idle rule).
     if is_architect_target(agent_id):
         act["wakeup_kind"] = "mention"
-        marker, _merr = read_mention_marker(card_id)
+        marker, merr = read_mention_marker(card_id)
+        if merr and merr != "absent":
+            # Unknown whether this card was already mentioned: fail closed
+            # and retry next tick rather than risk a repeat comment.
+            act.update({"refused": "mention-marker-unreadable", "error": merr})
+            return act
         same = (marker.get("status") == (status or "")
                 and marker.get("assignee_id") == (orig_agent_id or ""))
         if same:
@@ -4203,6 +4208,9 @@ def leader_queue_for(facts, blocked, inv, idle_engineers, todo_count, agent_row,
         if not card or card == LEADER_CARD or fact_stale(f):
             continue
         if card in (f.get("standing_cards") or set()):
+            continue
+        # An Owner wait is not Leader work: it is never escalated or pinged.
+        if f.get("status") == "wait_for_decision" or f.get("open_asks"):
             continue
         q["member_held"].append({"card": card, "status": f.get("status"),
                                   "assignee_id": f.get("assignee_id"),

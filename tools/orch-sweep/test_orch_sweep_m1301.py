@@ -445,6 +445,21 @@ check("queue-member-held-registered",
       "member_held" in s.QUEUE_KINDS
       and s.leader_queue_identity(q) == "member_held[M-50]",
       s.leader_queue_identity(q))
+for name, owner_wait in (("status", dict(member_fact, status="wait_for_decision")),
+                         ("ask", dict(member_fact, open_asks=1))):
+    oq = s.leader_queue_for([owner_wait], [], {"violators": []}, [], 1, {}, NAMES)
+    check("queue-member-held-skips-owner-wait-" + name,
+          oq.get("member_held") == [] and oq.get("items") == 0, str(oq))
+_read = s.read_mention_marker
+s.read_mention_marker = lambda card_id: ({}, "rc=1 timeout")
+try:
+    act = s.arm_wake("M-9", "id-9", "resume", ["--after", "1m"], True, 6, s.now(),
+                     agent_id=s.CLAUDE_ARC_ID, assignee_type="agent", status="in_progress")
+finally:
+    s.read_mention_marker = _read
+check("arm-mention-marker-unreadable-no-comment",
+      act.get("armed") is False and act.get("refused") == "mention-marker-unreadable"
+      and not act.get("escalate"), str(act))
 standing_fact = dict(member_fact, standing_cards={"M-50"})
 stale_fact = dict(member_fact, stale=True)
 leader_fact = dict(member_fact, card=s.LEADER_CARD)
