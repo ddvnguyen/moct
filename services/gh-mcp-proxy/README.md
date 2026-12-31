@@ -32,7 +32,7 @@ Same pattern as `multica-x`'s `githubapp.go`: RS256 App JWT
 - never logs the private key, App JWT, token, or mint-failure body
 
 Currently verified live (2026-12-24): App `hydra-z` (ID `3906823`,
-installation `136596398`) mints a token scoped to `hydra_vortex` with
+installation `136596398`) mints a token scoped to `hydra_infer` with
 `{contents, pull_requests, issues, actions, workflows: write}`; that
 token returns `200` on `initialize` and `tools/list` at
 `api.githubcopilot.com/mcp/x/all`. Swapping to a narrower App later is
@@ -51,7 +51,7 @@ ACCESS_TEAM_DOMAIN=https://ddvcloud.cloudflareaccess.com
 ACCESS_AUD=98c5eec4450de326e6ca966acc60531903e2d2971973178308a950180f636267
 GITHUB_APP_ID=3906823
 GITHUB_APP_INSTALLATION_ID=136596398
-GITHUB_MCP_REPOS=hydra_vortex
+GITHUB_MCP_REPOS=hydra_infer
 GITHUB_MCP_PERMISSIONS={"contents":"write","pull_requests":"write","issues":"write","actions":"write","workflows":"write"}
 ```
 
@@ -170,7 +170,7 @@ missing/invalid.
 - [ ] Authenticated `initialize` → `200`, no `WWW-Authenticate` header
 - [ ] `tools/list` shows read and write tools
 - [ ] Gemini lists open PRs, reads a PR diff and Actions CI logs on
-      `hydra_vortex`, and performs one write (comment on a test issue)
+      `hydra_infer`, and performs one write (comment on a test issue)
 - [ ] No key/token material in git, comments, or the journal
   (`journalctl -u gh-mcp-proxy` shows only generic errors)
 

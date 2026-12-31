@@ -147,7 +147,11 @@ export function createProxyServer({
         return;
       }
 
-      if (!(await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences }))) {
+      // Loopback callers (e.g. all-mcp-gateway on the same container) are trusted
+      // internal service-to-service traffic and do not carry an Access JWT.
+      const remote = (req.socket && req.socket.remoteAddress) || "";
+      const isLoopback = (process.env.TRUST_LOOPBACK === "1") && (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1");
+      if (!isLoopback && !(await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences }))) {
         fail(res, 403, "Cloudflare Access sign-in required\n");
         return;
       }
