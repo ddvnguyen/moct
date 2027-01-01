@@ -247,6 +247,12 @@ export class TursoRepository implements Store {
     // on this Turso version a table-valued pragma SELECT poisons the
     // connection for later readers of the same file.
     await repo.migrateMemoryRecordsV9();
+    // Allow the "conflicts" version action on databases created before it
+    // joined the CHECK constraint. Idempotent: current tables return at once.
+    await repo.migrateMemoryVersionsAction();
+    // Clear conflicts_with edges stamped by legacy confirmNew writes (the only
+    // edge kept is a supersede link). Runs once, recorded in meta.
+    await repo.clearLegacyMemoryConflicts();
     // Record every applied schema version (idempotent, one meta row each).
     // FLEET_SCHEMA_SQL is CREATE TABLE IF NOT EXISTS, so opening a fleet.db
     // written by an older build applies the newer tables in place; stamping
@@ -332,6 +338,108 @@ export class TursoRepository implements Store {
       await db.exec(`ALTER TABLE team_memory_records_v9 RENAME TO team_memory_records`);
       await db.exec(`CREATE INDEX IF NOT EXISTS idx_team_memory_records_home ON team_memory_records(workspace_id, home_kind, home_ref, status)`);
       await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_team_memory_records_unique_key ON team_memory_records(workspace_id, unique_key)`);
+    });
+  }
+
+  /**
+   * Rebuild team_memory_versions when its action CHECK predates the
+   * "conflicts" action (PATCH conflictsWith). SQLite cannot alter a CHECK in
+   * place: create the new table, copy every row, drop the old one (which drops
+   * its triggers), rename, and recreate the index and insert-only triggers.
+   * Idempotent: a table that already names the action returns after one read.
+   */
+  private async migrateMemoryVersionsAction(): Promise<void> {
+    const row = (await this.conn().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'")) as
+      | Record<string, unknown>
+      | undefined;
+    const sql = typeof row?.["sql"] === "string" ? (row["sql"] as string) : "";
+    if (sql.length === 0 || sql.includes("'conflicts'")) return;
+    await this.lock("team-room", async () => {
+      const db = this.conn();
+      await db.exec(`CREATE TABLE team_memory_versions_v10 (
+        memory_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('create', 'edit', 'pin', 'unpin', 'priority', 'widen', 'approve', 'supersede',
+            'retract', 'restore', 'expire', 'purge', 'conflicts')),
+        workspace_id TEXT,
+        owner_workspace_id TEXT,
+        type TEXT NOT NULL,
+        home_kind TEXT NOT NULL,
+        home_ref TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        title TEXT,
+        body TEXT,
+        attrs TEXT,
+        priority INTEGER NOT NULL,
+        pinned INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        at TEXT NOT NULL,
+        PRIMARY KEY (memory_id, version)
+      )`);
+      await db.exec(`INSERT INTO team_memory_versions_v10
+        (memory_id, version, action, workspace_id, owner_workspace_id, type, home_kind, home_ref, tags_json,
+         title, body, attrs, priority, pinned, status, actor_kind, actor_id, reason, at)
+       SELECT memory_id, version, action, workspace_id, owner_workspace_id, type, home_kind, home_ref, tags_json,
+         title, body, attrs, priority, pinned, status, actor_kind, actor_id, reason, at
+       FROM team_memory_versions`);
+      await db.exec(`DROP TABLE team_memory_versions`);
+      await db.exec(`ALTER TABLE team_memory_versions_v10 RENAME TO team_memory_versions`);
+      await db.exec(`CREATE INDEX IF NOT EXISTS idx_team_memory_versions_feed ON team_memory_versions(workspace_id, type, at)`);
+      await db.exec(`CREATE TRIGGER IF NOT EXISTS team_memory_versions_no_delete BEFORE DELETE ON team_memory_versions BEGIN
+        SELECT RAISE(ABORT, 'team_memory_versions is INSERT-ONLY');
+      END`);
+      await db.exec(`CREATE TRIGGER IF NOT EXISTS team_memory_versions_purge_only BEFORE UPDATE ON team_memory_versions
+        WHEN (NEW.title IS NOT OLD.title AND NEW.title IS NOT NULL
+                AND NOT (length(CAST(NEW.title AS BLOB)) = length(CAST(OLD.title AS BLOB)) AND trim(NEW.title, '#') = ''))
+            OR (NEW.body IS NOT OLD.body AND NEW.body IS NOT NULL
+                AND NOT (length(CAST(NEW.body AS BLOB)) = length(CAST(OLD.body AS BLOB)) AND trim(NEW.body, '#') = ''))
+            OR (NEW.attrs IS NOT OLD.attrs AND NEW.attrs IS NOT NULL
+                AND NOT (length(CAST(NEW.attrs AS BLOB)) = length(CAST(OLD.attrs AS BLOB)) AND trim(NEW.attrs, '#') = ''))
+            OR NEW.memory_id IS NOT OLD.memory_id OR NEW.version IS NOT OLD.version OR NEW.action IS NOT OLD.action
+            OR NEW.workspace_id IS NOT OLD.workspace_id OR NEW.owner_workspace_id IS NOT OLD.owner_workspace_id OR NEW.type IS NOT OLD.type
+            OR NEW.home_kind IS NOT OLD.home_kind OR NEW.home_ref IS NOT OLD.home_ref OR NEW.tags_json IS NOT OLD.tags_json
+            OR NEW.priority IS NOT OLD.priority OR NEW.pinned IS NOT OLD.pinned OR NEW.status IS NOT OLD.status
+            OR NEW.actor_kind IS NOT OLD.actor_kind OR NEW.actor_id IS NOT OLD.actor_id
+            OR NEW.reason IS NOT OLD.reason OR NEW.at IS NOT OLD.at
+        BEGIN
+            SELECT RAISE(ABORT, 'team_memory_versions is INSERT-ONLY except purge');
+        END`);
+    });
+  }
+
+  /**
+   * One-time migration: drop conflicts_with edges stamped by legacy
+   * confirmNew writes. A supersede link ([supersedes]) is kept; every other
+   * edge is cleared. The meta marker is written in the same transaction, even
+   * with nothing to clear, so edges set later through PATCH survive restarts.
+   * Version rows are untouched.
+   */
+  private async clearLegacyMemoryConflicts(): Promise<void> {
+    const key = "migration:clear_legacy_memory_conflicts";
+    const done = async (): Promise<boolean> => Boolean(await this.conn().get("SELECT value FROM meta WHERE key=?", key));
+    if (await done()) return;
+    await this.lock("team-room", async () => {
+      // Re-check under the write lock: another process may have just run it.
+      if (await done()) return;
+      const db = this.conn();
+      const rows = (await db.all(
+        "SELECT id, supersedes, conflicts_with FROM team_memory_records WHERE conflicts_with IS NOT NULL AND conflicts_with <> '[]'",
+      )) as Record<string, unknown>[];
+      for (const row of rows) {
+        const supersedes = (row["supersedes"] as string | null) ?? null;
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(String(row["conflicts_with"]));
+        } catch {
+          parsed = null;
+        }
+        const keep = supersedes !== null && Array.isArray(parsed) && parsed.length === 1 && parsed[0] === supersedes;
+        if (!keep) await db.run("UPDATE team_memory_records SET conflicts_with = '[]' WHERE id = ?", String(row["id"]));
+      }
+      await db.run("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", key, utcnowIso());
     });
   }
 

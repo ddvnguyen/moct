@@ -470,7 +470,7 @@ CREATE TABLE IF NOT EXISTS team_memory_versions (
     memory_id TEXT NOT NULL,
     version INTEGER NOT NULL,
     action TEXT NOT NULL CHECK (action IN ('create', 'edit', 'pin', 'unpin', 'priority', 'widen', 'approve', 'supersede',
-        'retract', 'restore', 'expire', 'purge')),
+        'retract', 'restore', 'expire', 'purge', 'conflicts')),
     workspace_id TEXT,
     owner_workspace_id TEXT,
     type TEXT NOT NULL,
