@@ -2220,7 +2220,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     rsi_rows = rsi_rows or []
     use_rsi = rsi_before_file_days(rsi_rows, start) >= RSI_BEFORE_DAYS and bool(_rsi_cells(rsi_rows))
     legacy_components = [c for c in components if not (use_rsi and c == "tokens_per_card")]
-    components_used = list(legacy_components) + (list(RSI_GATE_COMPONENTS) if use_rsi else [])
+    components_used = list(legacy_components)
+    active_rsi_components, skipped_rsi_components = [], []
     per_agent = defaultdict(list)
     for r in rows:
         if r["agent"] != WORKSPACE_ROW:
@@ -2248,11 +2249,24 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     rsi_info, observed_lift, consts = None, None, None
     if use_rsi:
         consts = rsi_gate_constants(rsi_rows, start, end)
-        rsi_info = consts
         for comp in RSI_GATE_COMPONENTS:
             spec = RSI_GATE_METRICS[comp]
             series = rsi_standardized_series(rsi_rows, start, end, spec["field"])
             before, after = series["before"], series["after"]
+            # The before window is fixed, so an optional metric with too few days
+            # there can never be judged: skip it instead of pending forever.
+            if not spec.get("required", True) and series["before_days"] < GATE_MIN_BEFORE_DAYS:
+                skipped_rsi_components.append(comp)
+                comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
+                                   "before_days": series["before_days"], "after_days": len(after_days),
+                                   "after_points": series["after_points"],
+                                   "before_mean": None, "after_mean": None, "z": None,
+                                   "band": None, "gain": None, "coverage": series["coverage"],
+                                   "skipped": True,
+                                   "skip_reason": "sparse" if series["before_days"] else "unsourced"}
+                continue
+            active_rsi_components.append(comp)
+            components_used.append(comp)
             after_val = statistics.fmean(after) if after else None
             z = gate_z(before, after_val)
             band = gate_bootstrap_band(before, iters, seed)
@@ -2265,6 +2279,7 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                                "coverage": series["coverage"]}
             wobble[comp] = band
             details[comp] = {"before": before, "after_mean": after_val}
+        rsi_info = dict(consts, skipped_components=list(skipped_rsi_components))
         hl = comp_rows.get("harness_lift", {})
         if hl.get("before_mean") is not None and hl.get("after_mean") is not None:
             observed_lift = hl["after_mean"] - hl["before_mean"]
@@ -2290,9 +2305,12 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             if gs and all(g is not None and math.isfinite(g) for g in gs) else None
     # `pending` is not a verdict: the windows cannot judge the edit yet, so `--write`
     # refuses to store it and the edit stays live for a later round (M-692, SIM P-10).
-    short = []
+    # Hard window preconditions gate every verdict (including early_regress);
+    # per-component checks (coverage, sparse before-days) are evaluated after
+    # early_regress so a confirmed regression on any valid component still rejects.
+    window_short, comp_short = [], []
     if after_cards < min_cards:
-        short.append(f"after window has {after_cards} cards (< {min_cards})")
+        window_short.append(f"after window has {after_cards} cards (< {min_cards})")
     # Use calendar span, not non-null observation count: sparse metrics (e.g. days_in_review)
     # often have None on many days, so observation count is not the right window-length check.
     before_start = (datetime.fromisoformat(start).date() - timedelta(days=14)).isoformat()
@@ -2300,36 +2318,43 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                             if r["agent"] != WORKSPACE_ROW and before_start <= r["date"] < start
                             and (not end or r["date"] <= end)})
     if before_days_span < 14:
-        short.append(f"before window has {before_days_span} days (< 14)")
+        window_short.append(f"before window has {before_days_span} days (< 14)")
     if use_rsi:
         if len(consts["scoring_versions"]) > 1:
-            short.append("mixed scoring_version values in one verdict: "
-                         + ", ".join(str(v) for v in consts["scoring_versions"]))
+            window_short.append("mixed scoring_version values in one verdict: "
+                                + ", ".join(str(v) for v in consts["scoring_versions"]))
         if consts["before_runs"] <= 0:
-            short.append("rsi before window has no agent runs")
-        # Coverage gate on the weighted cell coverage each RSI component
+            window_short.append("rsi before window has no agent runs")
+        # Coverage gate on the weighted cell coverage each sourced RSI component
         # standardizes over (not run volume): unseen cells cover 0%.
-        for comp in RSI_GATE_COMPONENTS:
+        for comp in active_rsi_components:
             cov = comp_rows[comp].get("coverage")
             if cov is not None and cov < RSI_COVERAGE_MIN:
-                short.append(f"rsi {comp} coverage {cov:.0%} of before cell mix "
-                             f"(< {RSI_COVERAGE_MIN:.0%})")
+                comp_short.append(f"rsi {comp} coverage {cov:.0%} of before cell mix "
+                                  f"(< {RSI_COVERAGE_MIN:.0%})")
     # Sparse metrics (days_in_review is None on a day with no done card) still need
     # enough observations to score: 5 non-null days inside the 14-day span (M-867).
     for comp in components_used:
-        if comp_rows[comp]["before_days"] < 5:
-            short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
-                         f"non-null days (< 5)")
+        if comp_rows[comp]["before_days"] < GATE_MIN_BEFORE_DAYS:
+            comp_short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
+                              f"non-null days (< {GATE_MIN_BEFORE_DAYS})")
+    active_rsi_set = set(active_rsi_components)
     early_regress = [c for c in components_used
-                     if comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
+                     if comp_rows[c]["before_days"] >= GATE_MIN_BEFORE_DAYS
+                     and (c not in active_rsi_set or comp_rows[c].get("coverage") is None
+                          or comp_rows[c]["coverage"] >= RSI_COVERAGE_MIN)
+                     and comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
                      and comp_rows[c]["gain"] < -comp_rows[c]["band"]]
     reasons = []
-    if short:
+    if window_short:
         verdict = "pending"
-        reasons.extend(short)
+        reasons.extend(window_short)
     elif early_regress:
         verdict = "rejected"
         reasons.append("regressed beyond its band: " + ", ".join(early_regress))
+    elif comp_short:
+        verdict = "pending"
+        reasons.extend(comp_short)
     elif len(after_days) < max_days:
         verdict = "pending"
         reasons.append(f"after window has {len(after_days)} days (< {max_days})")
@@ -2351,6 +2376,7 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                                f"({comp_rows[c]['gain']:.3f} < -{comp_rows[c]['band']:.3f})")
     return {"verdict": verdict, "composite_gain": composite, "composite_band": comp_band,
             "components": comp_rows, "components_used": components_used,
+            "components_skipped": skipped_rsi_components,
             "rsi": rsi_info, "observed_lift": observed_lift,
             "per_agent_gain": per_agent_gain,
             "after_days": len(after_days), "after_cards": after_cards, "reasons": reasons}
@@ -2390,6 +2416,7 @@ def gate(a):
                                "composite_band": judged["composite_band"],
                                "components": judged["components"],
                                "components_used": judged["components_used"],
+                               "components_skipped": judged.get("components_skipped", []),
                                "rsi": judged["rsi"],
                                "per_agent_gain": judged["per_agent_gain"],
                                "after": {"days": judged["after_days"], "cards": judged["after_cards"]},
@@ -2450,12 +2477,13 @@ RSI_CELL_COUNTS = ("total_runs", "infra_failures", "agent_runs", "agent_failures
 # harness_lift / identity_score is better, a higher worktime_ratio /
 # cost_per_complexity is worse. Legacy components are all lower-is-better.
 RSI_GATE_METRICS = {
-    "harness_lift": {"field": "lift", "direction": "higher"},
-    "worktime_ratio": {"field": "worktime_ratio", "direction": "lower"},
-    "cost_per_complexity": {"field": "cost_per_complexity", "direction": "lower"},
-    "identity_score": {"field": "identity_score", "direction": "higher"},
+    "harness_lift": {"field": "lift", "direction": "higher", "required": True},
+    "worktime_ratio": {"field": "worktime_ratio", "direction": "lower", "required": False},
+    "cost_per_complexity": {"field": "cost_per_complexity", "direction": "lower", "required": False},
+    "identity_score": {"field": "identity_score", "direction": "higher", "required": False},
 }
 RSI_GATE_COMPONENTS = tuple(RSI_GATE_METRICS)
+GATE_MIN_BEFORE_DAYS = 5    # non-null before-window days needed to judge a component (M-867)
 RSI_BEFORE_DAYS = 14        # before-window days of rsi files needed to switch
 RSI_COVERAGE_MIN = 0.70     # after-window non-infra runs / before-window runs
 PRUNE_MIN_ATTACHED_RUNS = 20
