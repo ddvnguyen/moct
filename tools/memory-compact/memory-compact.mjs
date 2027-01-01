@@ -22,6 +22,7 @@
  *   --near-threshold <f>    Title Jaccard similarity for near duplicates (default: 0.7)
  *   --include-decisions     Allow stale detection on unpinned non-owner decisions
  *   --include-rules         Allow duplicate/superseded detection on unpinned non-owner rules
+ *   --include-near          Allow --apply to retract title-only near_duplicate matches (report-only by default)
  *   --max-actions <n>       Cap records retracted when --apply is set
  *   --apply                 Retract candidate records via POST /team/v1/memory/:id/retract
  *   --json                  Emit structured JSON report instead of Markdown
@@ -144,9 +145,10 @@ export function planCompaction(records, opts = {}) {
   }
 
   const protectedRecords = [];
+  const keptIds = new Set();
   const candidatesById = new Map();
   const addCandidate = (record, category, reason, keepId = null) => {
-    if (candidatesById.has(record.id)) return;
+    if (candidatesById.has(record.id) || keptIds.has(record.id)) return;
     const prot = protectionReason(record, { includeRules });
     if (prot !== null) return;
     candidatesById.set(record.id, {
@@ -173,16 +175,18 @@ export function planCompaction(records, opts = {}) {
   for (const r of active) {
     const replacement = supersededByMap.get(r.id);
     if (replacement) {
+      keptIds.add(replacement);
       addCandidate(r, "superseded_ref", `superseded by ${replacement}`, replacement);
     }
   }
 
-  // 2. Exact duplicates (same folded title + body).
+  // 2. Exact duplicates (same type + home.kind + home.ref + folded title/body).
   const byDedupeKey = new Map();
   for (const r of active) {
     if (candidatesById.has(r.id)) continue;
-    const key = dedupeKey(r.title, r.body);
-    if (!key) continue;
+    const textKey = dedupeKey(r.title, r.body);
+    if (!textKey) continue;
+    const key = `${r.type ?? ""}\0${r.home?.kind ?? ""}\0${r.home?.ref ?? ""}\0${textKey}`;
     if (!byDedupeKey.has(key)) byDedupeKey.set(key, []);
     byDedupeKey.get(key).push(r);
   }
@@ -190,16 +194,18 @@ export function planCompaction(records, opts = {}) {
     if (group.length < 2) continue;
     group.sort(compareCanonical);
     const keep = group[0];
+    keptIds.add(keep.id);
     for (const dup of group.slice(1)) {
       addCandidate(dup, "exact_duplicate", `exact duplicate of ${keep.id}`, keep.id);
     }
   }
 
-  // 3. Near duplicates within the same (type, home.kind) bucket.
+  // 3. Near duplicates within the same (type, home.kind, home.ref) bucket.
+  // Title-only near matches are report-only in --apply unless --include-near is set.
   const byBucket = new Map();
   for (const r of active) {
     if (candidatesById.has(r.id)) continue;
-    const bucket = `${r.type ?? ""}:${r.home?.kind ?? ""}`;
+    const bucket = `${r.type ?? ""}\0${r.home?.kind ?? ""}\0${r.home?.ref ?? ""}`;
     if (!byBucket.has(bucket)) byBucket.set(bucket, []);
     byBucket.get(bucket).push(r);
   }
@@ -216,6 +222,7 @@ export function planCompaction(records, opts = {}) {
       const match = kept.find((k) => titleJaccard(k.title, r.title) >= nearThreshold);
       if (match) {
         const score = titleJaccard(match.title, r.title).toFixed(2);
+        keptIds.add(match.id);
         addCandidate(r, "near_duplicate", `near-duplicate title (${score}) of ${match.id}`, match.id);
       } else {
         kept.push(r);
@@ -224,8 +231,9 @@ export function planCompaction(records, opts = {}) {
   }
 
   // 4. Dated run diaries and test probes (M-1148 patterns).
+  // Never retire a record already chosen as keepId by an earlier pass.
   for (const r of active) {
-    if (candidatesById.has(r.id)) continue;
+    if (candidatesById.has(r.id) || keptIds.has(r.id)) continue;
     const title = String(r.title ?? "");
     if (RUN_DIARY_PATTERNS.some((re) => re.test(title))) {
       addCandidate(r, "run_diary", "dated run diary or probe sentinel", null);
@@ -233,11 +241,12 @@ export function planCompaction(records, opts = {}) {
   }
 
   // 5. Stale task / team / channel records.
+  // Never retire a record already chosen as keepId by an earlier pass.
   const staleTypes = new Set(["task", "convention", "branch"]);
   if (includeDecisions) staleTypes.add("decision");
   const staleHomes = new Set(["task", "team", "channel"]);
   for (const r of active) {
-    if (candidatesById.has(r.id)) continue;
+    if (candidatesById.has(r.id) || keptIds.has(r.id)) continue;
     if (!staleTypes.has(r.type) || !staleHomes.has(r.home?.kind)) continue;
     const uses = Number(r.useCount) || 0;
     if (uses > maxStaleUses) continue;
@@ -308,6 +317,7 @@ export function formatReportMarkdown(plan, applyResult = null) {
       `- Retracted: **${applyResult.retracted.length}** (${applyResult.retractedTokens.toLocaleString("en-US")} tokens)`,
       `- Failed: **${applyResult.failed.length}**`,
       `- Skipped (cap): **${applyResult.skipped}**`,
+      `- Skipped (near_duplicate, report-only): **${applyResult.skippedNear ?? 0}**`,
     );
   }
   return lines.join("\n");
@@ -342,7 +352,7 @@ export async function fetchActiveRecords({ baseUrl, workspaceId, expertId = "-",
   return all;
 }
 
-export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxActions = Infinity, fetchImpl = fetch }) {
+export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxActions = Infinity, includeNear = false, fetchImpl = fetch }) {
   if (!token || !token.trim()) {
     throw new Error("MOCT_TEAM_TOKEN (or --token) is required for --apply");
   }
@@ -351,8 +361,13 @@ export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxAc
   const failed = [];
   let retractedTokens = 0;
   let skipped = 0;
+  let skippedNear = 0;
 
   for (const c of plan.candidates) {
+    if (c.category === "near_duplicate" && !includeNear) {
+      skippedNear += 1;
+      continue;
+    }
     if (retracted.length + failed.length >= maxActions) {
       skipped += 1;
       continue;
@@ -378,7 +393,7 @@ export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxAc
     retracted.push(c.id);
     retractedTokens += c.tokens;
   }
-  return { retracted, retractedTokens, failed, skipped };
+  return { retracted, retractedTokens, failed, skipped, skippedNear };
 }
 
 function parseArgs(argv) {
@@ -393,6 +408,7 @@ function parseArgs(argv) {
     nearThreshold: DEFAULT_NEAR_THRESHOLD,
     includeDecisions: false,
     includeRules: false,
+    includeNear: false,
     maxActions: Infinity,
     apply: false,
     json: false,
@@ -417,6 +433,7 @@ function parseArgs(argv) {
       case "--near-threshold": out.nearThreshold = Number(next()); break;
       case "--include-decisions": out.includeDecisions = true; break;
       case "--include-rules": out.includeRules = true; break;
+      case "--include-near": out.includeNear = true; break;
       case "--max-actions": out.maxActions = Number(next()); break;
       case "--apply": out.apply = true; break;
       case "--json": out.json = true; break;
@@ -466,6 +483,7 @@ async function main() {
       workspaceId: args.workspaceId,
       token: args.token,
       maxActions: args.maxActions,
+      includeNear: args.includeNear,
     });
   }
 

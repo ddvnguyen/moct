@@ -4,7 +4,8 @@ Dry-run and apply compaction helper for MOCT team memory (`/team/v1/memory`).
 
 ## Safety invariants
 - **Dry-run by default.** Mutations only happen with `--apply` and a valid `MOCT_TEAM_TOKEN` (no unauthenticated fallback).
-- **Protected records are never retired:** `pinned`, `authorKind === "human"`, `type === "rule"` (unless `--include-rules`), and Owner decisions/directives.
+- **Protected records are never retired:** `pinned`, `authorKind === "human"`, `type === "rule"` (unless `--include-rules`), Owner decisions/directives, and any canonical `keepId` chosen by an earlier pass.
+- **Scoped deduplication:** exact duplicates match on `(type, home.kind, home.ref, title+body)`; near duplicates bucket on `(type, home.kind, home.ref)` and are **report-only** in `--apply` unless `--include-near` is passed.
 - Uses `POST /team/v1/memory/:id/retract` with `baseVersion` and an audit reason so full version history stays intact.
 
 ## Usage
@@ -24,5 +25,5 @@ MOCT_TEAM_TOKEN="..." node tools/memory-compact/memory-compact.mjs \
 
 ## Test
 ```bash
-node --test tools/memory-compact/memory-compact.test.mjs
+pnpm exec vitest run tools/memory-compact/memory-compact.test.mjs
 ```
