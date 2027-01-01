@@ -1377,6 +1377,70 @@ fail += not ok
 print(("ok  " if ok else "FAIL"), "rsi gate: <14 rsi days keeps legacy components",
       _jfb["components_used"] if not ok else "")
 
+# Required vs optional RSI gate metrics: unsourced optional identity_score is
+# skipped and recorded in verdict metadata while sourced components judge.
+ok = (mod.RSI_GATE_METRICS["harness_lift"]["required"] is True
+      and mod.RSI_GATE_METRICS["worktime_ratio"]["required"] is False
+      and mod.RSI_GATE_METRICS["cost_per_complexity"]["required"] is False
+      and mod.RSI_GATE_METRICS["identity_score"]["required"] is False)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: harness_lift required, other RSI metrics optional")
+
+_no_id_rows = rsi_gate_rows(after_lift=20.0, after_wt=0.7, after_cost=0.6)
+for r in _no_id_rows:
+    if r["kind"] == "cell":
+        r["identity_score"] = {"sum": 0, "n": 0}
+_j_noid = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_no_id_rows)
+ok = (_j_noid["verdict"] == "kept"
+      and "identity_score" not in _j_noid["components_used"]
+      and _j_noid["components_skipped"] == ["identity_score"]
+      and _j_noid["rsi"]["skipped_components"] == ["identity_score"]
+      and _j_noid["components"]["identity_score"].get("skipped") is True
+      and "harness_lift" in _j_noid["components_used"]
+      and "worktime_ratio" in _j_noid["components_used"]
+      and "cost_per_complexity" in _j_noid["components_used"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: unsourced optional identity_score skipped -> kept",
+      _j_noid["verdict"], _j_noid.get("components_skipped"), _j_noid["reasons"] if not ok else "")
+
+# early_regress rejects on a valid sourced component even when another sourced
+# component has <70% cell coverage or <5 before-days.
+_reg_cov_rows = rsi_gate_rows(after_wt=2.0)
+for r in _reg_cov_rows:
+    if r["kind"] == "cell" and r["date"] >= "2026-11-15" and r["complexity_tier"] == "C4":
+        r["cost_per_complexity"] = {"sum": 0, "n": 0}  # 50% coverage on cost_per_complexity
+_j_reg_cov = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_reg_cov_rows)
+ok = (_j_reg_cov["verdict"] == "rejected"
+      and _j_reg_cov["components"]["cost_per_complexity"]["coverage"] < mod.RSI_COVERAGE_MIN
+      and any("worktime_ratio" in r for r in _j_reg_cov["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: early_regress rejects despite another component low coverage",
+      _j_reg_cov["verdict"], _j_reg_cov["reasons"] if not ok else "")
+
+_reg_sparse_rows = rsi_gate_rows(after_wt=2.0)
+for r in _reg_sparse_rows:
+    if r["kind"] == "cell" and r["date"] < "2026-11-12":
+        r["cost_per_complexity"] = {"sum": 0, "n": 0}  # only 3 non-null before-days
+_j_reg_sparse = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_reg_sparse_rows)
+ok = (_j_reg_sparse["verdict"] == "rejected"
+      and _j_reg_sparse["components"]["cost_per_complexity"]["before_days"] < 5
+      and any("worktime_ratio" in r for r in _j_reg_sparse["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: early_regress rejects despite another component sparse before-days",
+      _j_reg_sparse["verdict"], _j_reg_sparse["reasons"] if not ok else "")
+
+# Hard window preconditions still gate early_regress -> pending.
+_j_hard_cards = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
+                               min_cards=1000, rsi_rows=rsi_gate_rows(after_wt=2.0))
+_j_hard_ver = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",
+                             rsi_rows=rsi_gate_rows(before_versions=["v1"] * 7 + ["v2"] * 7,
+                                                    after_version="v2", after_wt=2.0))
+ok = (_j_hard_cards["verdict"] == "pending" and any("cards" in r for r in _j_hard_cards["reasons"])
+      and _j_hard_ver["verdict"] == "pending" and any("scoring_version" in r for r in _j_hard_ver["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: hard window preconditions still return pending on regression",
+      _j_hard_cards["verdict"], _j_hard_ver["verdict"] if not ok else "")
+
 # gate --write records components_used and prediction on the history row.
 with tempfile.TemporaryDirectory(dir=HERE) as _d:
     simd = os.path.join(_d, "sim")
