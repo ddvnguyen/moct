@@ -730,6 +730,13 @@ agent_row = {"eng": {"account": "go-hy4", "state": "cooling", "tier": "go-hy4",
 s.card_runs = lambda cid: []
 s.card_wakeups = lambda cid: []
 s.read_open_questions = lambda cid: (0, None)
+# M-1275: children all in_review = Owner-acceptance wait, not a dead wakeup
+_w = {"condition": {"type": "children_done"}, "enabled": True}
+for _sts, _want in ((["in_review", "in_review"], True), (["in_review", "done"], True),
+                    (["in_review", "blocked"], False), (["wait_for_decision"], False)):
+    _got = s.classify_wakeup(_w, "M-1", None, s.datetime.now(s.timezone.utc), {}, {"M-1": _sts})
+    assert _got[0] is _want, (_sts, _got)
+print("PASS M-1275: children_done over in_review-only children stays live")
 s.children_statuses = lambda key: None
 s.target_status = lambda ref: None
 
