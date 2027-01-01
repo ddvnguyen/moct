@@ -860,7 +860,10 @@ def _fake_snap_cli(args, allow_fail=False):
         return {"issues": [], "has_more": False}, ""
     if args[:3] == ["issue", "wakeup", "list"]:
         if args[3] == "s-wake":
-            return [{"id": "w1", "disabled_at": None, "expires_at": (_snap_until + timedelta(hours=1)).isoformat()}], ""
+            return [{"id": "w1", "enabled": True, "disabled_at": None, "expires_at": (_snap_until + timedelta(hours=1)).isoformat()}], ""
+        if args[3] == "s-1d":  # already-fired one-shot: not live
+            return [{"id": "w0", "enabled": False, "disabled_at": None,
+                     "expires_at": None, "fire_count": 1}], ""
         return [], ""
     if args[:2] == ["question", "list"]:
         if args[2] == "s-ask":

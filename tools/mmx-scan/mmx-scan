@@ -938,7 +938,8 @@ def _live_stalled_cards(now, active_runs=None, window_since=None, statuses=None)
             for w in lst:
                 if not isinstance(w, dict):
                     continue
-                if w.get("disabled_at"):
+                # A fired one-shot wakeup is enabled=false with no disabled_at.
+                if w.get("disabled_at") or w.get("enabled") is False:
                     continue
                 exp = ts(w.get("expires_at"))
                 if exp and exp < now:
