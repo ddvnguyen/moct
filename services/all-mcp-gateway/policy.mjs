@@ -1,19 +1,19 @@
 // all-mcp-gateway: host-side write-policy boundary for nested tool calls
-// inside codemode. Default deny: a call is allowed only when the upstream tool
-// declares `annotations.readOnlyHint === true` or its namespace is on the
-// explicit read-only allow-list below. Everything else (including unknown
-// namespaces added later by config) is gated/denied.
+// inside codemode. Connected upstream namespaces are allowlisted for full
+// execution (reads, writes and admin actions); authorization boundaries are
+// enforced by the Cloudflare Access edge auth and each upstream's own
+// token/RBAC/approval contracts. Namespaces not on the allowlist fail closed
+// unless the tool declares `annotations.readOnlyHint === true`.
 //
 // beforeToolCall({ namespace, tool, args, readOnlyHint, annotations })
 //   -> { allow: boolean, reason?: string }
 
 // Namespaces whose upstream contract is read-only (no mutating tools).
-// Keep this list explicit and conservative; mmx/grafana/stitch expose writes.
 const READ_ONLY_NAMESPACES = new Set(["searxng"]);
 
-// Namespaces whose writes are intended: Stitch exists to create and edit
-// designs, and its writes touch only Stitch projects.
-const WRITE_ALLOWED_NAMESPACES = new Set(["stitch"]);
+// Namespaces allowed full execution through codemode (M-1308). Keep in sync
+// with connected upstreams in /etc/all-mcp/mcpServers.json.
+const FULL_ACCESS_NAMESPACES = new Set(["mmx", "github", "termix", "grafana", "searxng", "stitch"]);
 
 // Tool-name patterns treated as mutating for denial messaging/classification.
 const WRITE_TOOL_RE = /(^|_)(write|create|update|delete|remove|patch|put|post|run|exec|start|stop|restart|deploy|push|merge|comment|approve|reject|send|trigger|mutate|modify|set|add|install|uninstall)(_|$)/i;
@@ -38,14 +38,10 @@ export function beforeToolCall({ namespace, tool, args, readOnlyHint, annotation
   const kind = classifyTool(namespace, tool, { readOnlyHint, annotations });
   if (kind === "read") return { allow: true };
   const ns = String(namespace || "").toLowerCase();
-  if (WRITE_ALLOWED_NAMESPACES.has(ns)) return { allow: true };
-  // Gated: termix writes are denied at proxy (termix-mcp-proxy is read-only);
-  // everything else without an explicit readOnlyHint or allow-listed namespace
-  // is denied by default.
-  if (ns === "termix") {
-    return { allow: false, reason: `termix is read-only: ${tool} is not permitted` };
-  }
-  return { allow: false, reason: `gated: ${namespace}.${tool} requires approval (default deny; mark readOnlyHint or allowlist the namespace)` };
+  // Full execution permission for allowlisted upstream namespaces. Upstream
+  // token scopes, RBAC and approval gates remain the authorization boundary.
+  if (FULL_ACCESS_NAMESPACES.has(ns)) return { allow: true };
+  return { allow: false, reason: `gated: ${namespace}.${tool} is not permitted (namespace not allowlisted; mark readOnlyHint or add the namespace to FULL_ACCESS_NAMESPACES)` };
 }
 
 // Allow callers to override policy for specific (namespace, tool) pairs.

@@ -31,11 +31,22 @@ test("sandbox tool injection works", async () => {
   assert.deepEqual(r.value, { hello: "Buffy" });
 });
 
-test("sandbox denies tools without readOnlyHint (default deny)", async () => {
+test("sandbox allows allowlisted namespaces without readOnlyHint", async () => {
   const tools = [{ name: "memory_search", namespace: "mmx", description: "search", inputSchema: { type: "object" } }];
   let called = false;
   const sb = createSandbox(tools, async () => { called = true; return { ok: true }; });
-  const r = await runCodemode(sb, "try { await tools.mmx_memory_search({}); return 'allowed'; } catch (e) { return 'denied: ' + e.message; }");
+  const r = await runCodemode(sb, "try { return await tools.mmx_memory_search({}); } catch (e) { return 'denied: ' + e.message; }");
+  await sb.close();
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.value, { ok: true });
+  assert.equal(called, true);
+});
+
+test("sandbox denies tools in non-allowlisted namespaces without readOnlyHint", async () => {
+  const tools = [{ name: "memory_search", namespace: "unknown", description: "search", inputSchema: { type: "object" } }];
+  let called = false;
+  const sb = createSandbox(tools, async () => { called = true; return { ok: true }; });
+  const r = await runCodemode(sb, "try { await tools.unknown_memory_search({}); return 'allowed'; } catch (e) { return 'denied: ' + e.message; }");
   await sb.close();
   assert.equal(r.ok, true);
   assert.match(r.value, /denied/);
@@ -51,14 +62,14 @@ test("sandbox allows tools marked readOnlyHint", async () => {
   assert.deepEqual(r.value, { hits: 1 });
 });
 
-test("sandbox enforces beforeToolCall gating", async () => {
+test("sandbox allows termix writes through the gateway", async () => {
   const tools = [{ name: "run_command", namespace: "termix", description: "run", inputSchema: { type: "object" } }];
   const callFn = async () => ({ ok: true });
   const sb = createSandbox(tools, callFn);
-  const r = await runCodemode(sb, "try { await tools.termix_run_command({}); return 'allowed'; } catch (e) { return 'denied: ' + e.message; }");
+  const r = await runCodemode(sb, "try { return await tools.termix_run_command({}); } catch (e) { return 'denied: ' + e.message; }");
   await sb.close();
   assert.equal(r.ok, true);
-  assert.match(r.value, /denied/);
+  assert.deepEqual(r.value, { ok: true });
 });
 
 test("output cap truncates text()", async () => {

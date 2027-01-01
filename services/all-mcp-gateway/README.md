@@ -50,12 +50,14 @@ HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
   message/stack. `return await tools.x()` cannot flood the caller.
 - Worker cap: max 8 concurrent QuickJS workers.
 - Per-call timeout: 60s.
-- `beforeToolCall` write-gating (default deny): a nested tool call is allowed
-  only when the upstream tool declares `annotations.readOnlyHint === true` or
-  its namespace is on the explicit read-only allow-list (`searxng`). `mmx`,
-  `grafana`, and any namespace added later by config stay gated unless
-  their tools opt in with `readOnlyHint`; `termix` writes are denied. `stitch`
-  writes are allowed: creating and editing designs is what it is for.
+- `beforeToolCall` policy (full execution for connected upstreams): nested tool
+  calls are allowed for the allow-listed namespaces (`mmx`, `github`, `termix`,
+  `grafana`, `searxng`, `stitch`), including writes and admin actions.
+  Authorization boundaries are enforced by Cloudflare Access edge auth and each
+  upstream's own token scopes, RBAC or approval gate (for example GitHub PAT
+  permissions and Termix approvals). Namespaces not on the allow-list fail
+  closed unless their tool declares `annotations.readOnlyHint === true`; add a
+  new upstream's namespace to `FULL_ACCESS_NAMESPACES` in `policy.mjs`.
   `describe_tool` returns tool `annotations` so callers can see `readOnlyHint`.
 - `store`/`load`: pass the current store map as the `store` argument of the
   `codemode` tool (in its input schema); successful results return
