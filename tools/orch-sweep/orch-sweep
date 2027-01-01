@@ -331,7 +331,7 @@ def until_iso(minutes=None, until=None):
 
 
 # ------------------------------------------------------- failure classifier
-RESET_RE = re.compile(r"weekly limit|session limit", re.I)
+RESET_RE = re.compile(r"weekly limit|session limit|\b\d+-hour limit", re.I)
 RESET_TIME_RE = re.compile(r"resets?\s+(\d{1,2}(?::\d{2})?)\s*(am|pm)", re.I)
 MODEL_NOT_FOUND_RE = re.compile(
     r"model[_\s-]*not[_\s-]*found|unknown\s+model|model\b.{0,40}\bdeprecated"
@@ -369,8 +369,10 @@ def classify_failure(err):
             tmp = mt.group(1)
             if ":" in tmp:
                 mm = int(tmp.split(":")[1])
-            cand = now().astimezone(ICT).replace(hour=hh, minute=mm, second=0)
-            if cand <= now().astimezone(ICT):
+            tz = timezone.utc if re.search(r"\(UTC\)", e, re.I) else ICT
+            base = now().astimezone(tz)
+            cand = base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if cand <= base:
                 cand += timedelta(days=1)
             cand = cand.astimezone(timezone.utc)
             reset_until = cand.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1924,7 +1926,7 @@ DEFAULT_LEDGER = {
          "agents": ["81abd36c-d925-4cf1-a701-08a80dee99e6", "23cdae17-72b6-4c7f-a561-8c190808d201"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "weekly cap; burst order Terra then Luna"},
-        {"account": "claude", "tier": "manager", "agents": ["7895c8ca-aed6-461e-9fea-a115b2681872"],
+        {"account": "claude", "tier": "manager", "agents": [CLAUDE_ARC_ID, "7895c8ca-aed6-461e-9fea-a115b2681872"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "daily cap 20% of weekly; reset times in failure text"},
         {"account": "pi-beam-free", "tier": "tick", "agents": [TICK_AGENT],
@@ -4808,6 +4810,11 @@ def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None, names=N
         if (_is_active(INCOMPLETE_LEADER_ID)
                 and row_state(agent_row.get(INCOMPLETE_LEADER_ID) or {}, t) != "cooling"):
             return INCOMPLETE_LEADER_ID
+    # M-1335: when Claude Arc is cooling in quota_ledger, fall back to Architect
+    # instead of returning None or waking the cooling Claude account.
+    if (_is_active(ARCHITECT_ROLE_ID)
+            and row_state(agent_row.get(ARCHITECT_ROLE_ID) or {}, t) != "cooling"):
+        return ARCHITECT_ROLE_ID
     return None
 
 
