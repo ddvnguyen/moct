@@ -77,19 +77,32 @@ Notes:
 
 ### Infisical runtime secret delivery (ctrl-mcp)
 
-`STITCH_API_KEY` must be delivered at service start from Infisical (vault.ddvnguyen.com) and must never be written
-to `/etc/all-mcp/env` or committed. Recommended systemd pattern (confirm Infisical project/env/path on deploy):
+`STITCH_API_KEY` is delivered at service start from Infisical (vault.ddvnguyen.com) and must never be written
+to `/etc/all-mcp/env` or committed. As deployed on `ctrl-mcp`:
 
-- Fetch into a tmpfs file with an `ExecStartPre=-` step (the leading `-` ignores failure): with
-  `RuntimeDirectory=all-mcp`, write `/run/all-mcp/runtime.env` under `umask 077` using a scoped read-only Infisical
-  machine identity (credential stored `0600` on `ctrl-mcp`), and load it with `EnvironmentFile=-/run/all-mcp/runtime.env`.
+- `all-mcp-fetch-secrets.sh` (this directory) is installed at `/usr/local/bin/` (`0755 root:root`).
+- `/etc/all-mcp/infisical.env` (`0600 root:root`) holds `INFISICAL_URL` (`http://10.10.10.20`), `INFISICAL_CLIENT_ID`,
+  `INFISICAL_CLIENT_SECRET`, `INFISICAL_PROJECT_ID`, `INFISICAL_ENV` (`prod`) and `INFISICAL_SECRET_PATH` (`/`).
+- Machine identity `all-mcp-stitch-reader`: Universal Auth, `viewer` on project `Infra-MMX`. `viewer` is project-wide
+  (every environment), so keep unrelated secrets out of that project or narrow the role first.
+- Drop-in `all-mcp-gateway.service.d/stitch.conf`:
+  ```ini
+  [Service]
+  CacheDirectory=all-mcp-bun
+  RuntimeDirectory=all-mcp
+  Environment=BUN_INSTALL_CACHE_DIR=/var/cache/all-mcp-bun
+  Environment=TMPDIR=/var/cache/all-mcp-bun
+  ExecStartPre=-+/usr/local/bin/all-mcp-fetch-secrets.sh
+  EnvironmentFile=-/run/all-mcp/runtime.env
+  KillMode=control-group
+  ```
+- The Stitch Loop experiment must be on for the service user, or `stitch_dismiss` and the `workspaces` resource are
+  unavailable: `/var/lib/all-mcp-gateway/.stitch.json` = `{"yolo":{"loop":true}}` (`stitch enable loop`).
 - Do **not** wrap `ExecStart` in `infisical run`: a vault outage would then stop the whole gateway, all upstreams included.
 - A stdio child inherits only `PATH`, `HOME`, `TMPDIR`, `LANG` from the gateway; anything else it needs goes in its `env`.
 - Fail-soft: when `STITCH_API_KEY` is absent/missing in Infisical, the gateway must still boot and keep other upstreams
   healthy; the `stitch` upstream is skipped by config secret-skip (`upstream stitch skipped: unset secret(s) STITCH_API_KEY`).
   Do not use an Infisical flag that crashes the whole gateway for one optional missing key.
-- Also set `Environment=BUN_INSTALL_CACHE_DIR=/var/cache/all-mcp-bun` and `KillMode=control-group` in `all-mcp-gateway.service`
-  so stdio children are cleaned up on restart/stop.
 - Secret rotation requires restarting `all-mcp-gateway.service` (no live Infisical polling / env hot-reload).
 
 ## Guardrails
