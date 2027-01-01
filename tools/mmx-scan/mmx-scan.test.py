@@ -1424,10 +1424,24 @@ for r in _reg_sparse_rows:
 _j_reg_sparse = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_reg_sparse_rows)
 ok = (_j_reg_sparse["verdict"] == "rejected"
       and _j_reg_sparse["components"]["cost_per_complexity"]["before_days"] < 5
+      and _j_reg_sparse["components_skipped"] == ["cost_per_complexity"]
       and any("worktime_ratio" in r for r in _j_reg_sparse["reasons"]))
 fail += not ok
 print(("ok  " if ok else "FAIL"), "rsi gate: early_regress rejects despite another component sparse before-days",
       _j_reg_sparse["verdict"], _j_reg_sparse["reasons"] if not ok else "")
+
+# Optional metric first sourced mid-window (3 before-days): skipped, not pending forever.
+_young_rows = rsi_gate_rows(after_lift=20.0, after_wt=0.7, after_cost=0.6)
+for r in _young_rows:
+    if r["kind"] == "cell" and r["date"] < "2026-11-12":
+        r["worktime_ratio"] = {"sum": 0, "n": 0}
+_j_young = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_young_rows)
+ok = (_j_young["verdict"] == "kept"
+      and _j_young["components_skipped"] == ["worktime_ratio"]
+      and _j_young["components"]["worktime_ratio"]["skip_reason"] == "sparse")
+fail += not ok
+print(("ok  " if ok else "FAIL"), "rsi gate: sparsely sourced optional metric skipped -> kept",
+      _j_young["verdict"], _j_young["reasons"] if not ok else "")
 
 # Hard window preconditions still gate early_regress -> pending.
 _j_hard_cards = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28",

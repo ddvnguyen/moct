@@ -2253,14 +2253,17 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             spec = RSI_GATE_METRICS[comp]
             series = rsi_standardized_series(rsi_rows, start, end, spec["field"])
             before, after = series["before"], series["after"]
-            if not spec.get("required", True) and series["before_days"] == 0 and series["before_mean"] is None:
+            # The before window is fixed, so an optional metric with too few days
+            # there can never be judged: skip it instead of pending forever.
+            if not spec.get("required", True) and series["before_days"] < GATE_MIN_BEFORE_DAYS:
                 skipped_rsi_components.append(comp)
                 comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
-                                   "before_days": 0, "after_days": len(after_days),
+                                   "before_days": series["before_days"], "after_days": len(after_days),
                                    "after_points": series["after_points"],
                                    "before_mean": None, "after_mean": None, "z": None,
                                    "band": None, "gain": None, "coverage": series["coverage"],
-                                   "skipped": True, "skip_reason": "unsourced"}
+                                   "skipped": True,
+                                   "skip_reason": "sparse" if series["before_days"] else "unsourced"}
                 continue
             active_rsi_components.append(comp)
             components_used.append(comp)
@@ -2332,12 +2335,12 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     # Sparse metrics (days_in_review is None on a day with no done card) still need
     # enough observations to score: 5 non-null days inside the 14-day span (M-867).
     for comp in components_used:
-        if comp_rows[comp]["before_days"] < 5:
+        if comp_rows[comp]["before_days"] < GATE_MIN_BEFORE_DAYS:
             comp_short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
-                              f"non-null days (< 5)")
+                              f"non-null days (< {GATE_MIN_BEFORE_DAYS})")
     active_rsi_set = set(active_rsi_components)
     early_regress = [c for c in components_used
-                     if comp_rows[c]["before_days"] >= 5
+                     if comp_rows[c]["before_days"] >= GATE_MIN_BEFORE_DAYS
                      and (c not in active_rsi_set or comp_rows[c].get("coverage") is None
                           or comp_rows[c]["coverage"] >= RSI_COVERAGE_MIN)
                      and comp_rows[c]["gain"] is not None and comp_rows[c]["band"] is not None
@@ -2480,6 +2483,7 @@ RSI_GATE_METRICS = {
     "identity_score": {"field": "identity_score", "direction": "higher", "required": False},
 }
 RSI_GATE_COMPONENTS = tuple(RSI_GATE_METRICS)
+GATE_MIN_BEFORE_DAYS = 5    # non-null before-window days needed to judge a component (M-867)
 RSI_BEFORE_DAYS = 14        # before-window days of rsi files needed to switch
 RSI_COVERAGE_MIN = 0.70     # after-window non-infra runs / before-window runs
 PRUNE_MIN_ATTACHED_RUNS = 20
