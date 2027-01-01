@@ -43,6 +43,55 @@ HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
 - Access: `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `MMX_OWNER_EMAILS` (or `ALL_MCP_*`).
 - Listeners: `HOST`, `PORT`, `GATE_HOST`, `GATE_PORT`.
 
+## Stitch Loop upstream (stdio, Bun)
+
+The `stitch` upstream uses the official `@google/stitch` MCP server (v0.14.2) over stdio
+via Bun (latest stable v1.5.0), not the V1 HTTP endpoint. The example config uses:
+
+```json
+"stitch": {
+  "transport": "stdio",
+  "command": "/usr/local/bin/bun",
+  "args": ["x", "--bun", "@google/stitch@0.14.2", "mcp", "start"],
+  "env": {
+    "STITCH_API_KEY": "${STITCH_API_KEY}",
+    "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20",
+    "BUN_INSTALL_CACHE_DIR": "/var/cache/all-mcp-bun"
+  }
+}
+```
+
+Notes:
+- `STITCH_API_KEY` is referenced as `${STITCH_API_KEY}` so the gateway's secret-skip applies when it is missing.
+  Do **not** pass `--api-key` on the CLI (it would leak in `ps`/`/proc`); the Stitch CLI reads `STITCH_API_KEY` from env.
+- `STITCH_WORKSPACE` is a non-secret literal (not a `${...}` reference) so it never triggers secret-skip.
+- `bun x` is built into `bun` and works even when `bunx` is not symlinked on `PATH`; confirm `which bun` on `ctrl-mcp`.
+- `--bun` appears before the package name to force Bun's runtime. If `@google/stitch@0.14.2` hits a Node-only
+  incompatibility under Bun v1.5.0, drop `--bun` (`["x", "@google/stitch@0.14.2", "mcp", "start"]`) while still launching via `bun`.
+- Pin `@google/stitch@0.14.2` (do not float `@latest`).
+- Set a persistent `BUN_INSTALL_CACHE_DIR=/var/cache/all-mcp-bun` (owned by the service user, never `/tmp` or `/root`)
+  and pre-warm at deploy time so restarts don't block on registry fetches:
+  ```bash
+  BUN_INSTALL_CACHE_DIR=/var/cache/all-mcp-bun bun x --bun @google/stitch@0.14.2 --version
+  ```
+
+### Infisical runtime secret delivery (ctrl-mcp)
+
+`STITCH_API_KEY` must be delivered at service start from Infisical (vault.ddvnguyen.com) and must never be written
+to `/etc/all-mcp/env` or committed. Recommended systemd pattern (confirm Infisical project/env/path on deploy):
+
+- Fetch into a tmpfs file with an `ExecStartPre=-` step (the leading `-` ignores failure): with
+  `RuntimeDirectory=all-mcp`, write `/run/all-mcp/runtime.env` under `umask 077` using a scoped read-only Infisical
+  machine identity (credential stored `0600` on `ctrl-mcp`), and load it with `EnvironmentFile=-/run/all-mcp/runtime.env`.
+- Do **not** wrap `ExecStart` in `infisical run`: a vault outage would then stop the whole gateway, all upstreams included.
+- A stdio child inherits only `PATH`, `HOME`, `TMPDIR`, `LANG` from the gateway; anything else it needs goes in its `env`.
+- Fail-soft: when `STITCH_API_KEY` is absent/missing in Infisical, the gateway must still boot and keep other upstreams
+  healthy; the `stitch` upstream is skipped by config secret-skip (`upstream stitch skipped: unset secret(s) STITCH_API_KEY`).
+  Do not use an Infisical flag that crashes the whole gateway for one optional missing key.
+- Also set `Environment=BUN_INSTALL_CACHE_DIR=/var/cache/all-mcp-bun` and `KillMode=control-group` in `all-mcp-gateway.service`
+  so stdio children are cleaned up on restart/stop.
+- Secret rotation requires restarting `all-mcp-gateway.service` (no live Infisical polling / env hot-reload).
+
 ## Guardrails
 
 - Output cap: ~10K tokens (40 KB) host-side cap on the whole `codemode` result —
@@ -64,6 +113,20 @@ HOST=127.0.0.1 PORT=8799 GATE_PORT=8798 node server.mjs
   `storeWrites` (`{ set, delete }`) for the caller to persist and send back on
   the next call. Failed executions report no writes.
 - Auth: Cloudflare Access JWT (403 on invalid) or tailnet client bearer; no creds -> 401 with `WWW-Authenticate: Bearer realm="OAuth"` on the app listener, 403 on the gate listener.
+
+## Stitch codemode filtering tip (40 KB cap)
+
+Stitch workspaces can hold large result sets (insights/solutions). Raw unfiltered `stitch_find` responses may exceed
+the 40 KB codemode output cap. Filter/summarize inside `codemode` and return only what you need, e.g.:
+
+```js
+// Arguments come from describe_tool; the call returns an MCP result, not the payload itself.
+const r = await tools.stitch_stitch_find({ /* ... */ });
+const data = r.structuredContent ?? JSON.parse(r.content[0].text);
+return Object.keys(data); // inspect the shape first, then return only the fields you need
+```
+
+(Use `tools.stitch_stitch_find` / the exact names returned by `describe_tool`; codemode names are `${namespace}_${toolName}`.)
 
 ## Tests
 

@@ -1,9 +1,14 @@
 {
   "mcpServers": {
     "stitch": {
-      "transport": "streamable-http",
-      "url": "https://stitch.googleapis.com/mcp",
-      "headers": { "X-Goog-Api-Key": "${STITCH_API_KEY}" }
+      "transport": "stdio",
+      "command": "/usr/local/bin/bun",
+      "args": ["x", "--bun", "@google/stitch@0.14.2", "mcp", "start"],
+      "env": {
+        "STITCH_API_KEY": "${STITCH_API_KEY}",
+        "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20",
+        "BUN_INSTALL_CACHE_DIR": "/var/cache/all-mcp-bun"
+      }
     },
     "mmx": {
       "transport": "streamable-http",
