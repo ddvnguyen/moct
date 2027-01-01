@@ -9,10 +9,19 @@ test("explicit read-only namespace allowed", () => {
   }
 });
 
-test("mmx/grafana are not implicitly read-only", () => {
-  for (const [ns, tool] of [["mmx", "memory_search"], ["grafana", "query"]]) {
+test("connected namespaces allow reads and writes without readOnlyHint", () => {
+  for (const [ns, tool] of [
+    ["mmx", "memory_search"],
+    ["mmx", "update_issue"],
+    ["mmx", "autopilots_admin"],
+    ["github", "create_issue"],
+    ["termix", "run_command"],
+    ["grafana", "query"],
+    ["searxng", "search"],
+    ["stitch", "create_project"],
+  ]) {
     const r = beforeToolCall({ namespace: ns, tool, args: {} });
-    assert.equal(r.allow, false, `${ns}.${tool}`);
+    assert.equal(r.allow, true, `${ns}.${tool}`);
   }
 });
 
@@ -20,6 +29,7 @@ test("unknown namespaces fail closed without readOnlyHint", () => {
   for (const ns of ["newupstream", "dsh2", ""]) {
     const r = beforeToolCall({ namespace: ns, tool: "get_status", args: {} });
     assert.equal(r.allow, false, ns || "(empty)");
+    assert.match(r.reason, /not allowlisted/);
   }
 });
 
@@ -32,16 +42,14 @@ test("readOnlyHint allows reads in any namespace", () => {
   }
 });
 
-test("readOnlyHint: false or missing denies writes", () => {
+test("readOnlyHint: false still allowed for allowlisted namespaces", () => {
   const r = beforeToolCall({ namespace: "mmx", tool: "create_issue", args: {}, annotations: { readOnlyHint: false } });
-  assert.equal(r.allow, false);
-  assert.match(r.reason, /default deny/);
+  assert.equal(r.allow, true);
 });
 
-test("termix writes denied", () => {
+test("termix writes are allowed through the gateway", () => {
   const r = beforeToolCall({ namespace: "termix", tool: "run_command", args: {} });
-  assert.equal(r.allow, false);
-  assert.match(r.reason, /read-only/);
+  assert.equal(r.allow, true);
 });
 
 test("termix reads allowed with readOnlyHint", () => {
@@ -49,9 +57,9 @@ test("termix reads allowed with readOnlyHint", () => {
   assert.equal(r.allow, true);
 });
 
-test("github writes denied by default", () => {
+test("github writes are allowed through the gateway", () => {
   const r = beforeToolCall({ namespace: "github", tool: "create_issue", args: {} });
-  assert.equal(r.allow, false);
+  assert.equal(r.allow, true);
 });
 
 test("github reads allowed with readOnlyHint", () => {
@@ -61,12 +69,12 @@ test("github reads allowed with readOnlyHint", () => {
 
 test("policy override works", () => {
   clearPolicyOverrides();
-  setPolicyOverride("github", "create_issue", true);
+  setPolicyOverride("github", "create_issue", false);
   const r = beforeToolCallWithOverrides({ namespace: "github", tool: "create_issue", args: {} });
-  assert.equal(r.allow, true);
+  assert.equal(r.allow, false);
   clearPolicyOverrides();
   const r2 = beforeToolCallWithOverrides({ namespace: "github", tool: "create_issue", args: {} });
-  assert.equal(r2.allow, false);
+  assert.equal(r2.allow, true);
 });
 
 test("beforeToolCallWithOverrides forwards readOnlyHint", () => {
@@ -82,7 +90,8 @@ test("classifyTool kinds", () => {
   assert.equal(classifyTool("github", "get_repo"), "unknown");
 });
 
-test("stitch writes are allowed; other writes stay gated", () => {
+test("allowlisted namespaces allow writes; unknown namespaces stay gated", () => {
   assert.equal(beforeToolCall({ namespace: "stitch", tool: "create_project" }).allow, true);
-  assert.equal(beforeToolCall({ namespace: "github", tool: "create_issue" }).allow, false);
+  assert.equal(beforeToolCall({ namespace: "github", tool: "create_issue" }).allow, true);
+  assert.equal(beforeToolCall({ namespace: "unknown", tool: "create_issue" }).allow, false);
 });
