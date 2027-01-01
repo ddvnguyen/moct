@@ -57,6 +57,8 @@ export const CONTEXT_TOOLS = [
       const q = qs.toString();
       const ws = currentWorkspaceId();
       const data = await ctxGet(`/api/workspaces/${enc(ws)}/mmx/context-summaries/candidates${q ? "?" + q : ""}`);
+      // MCP structuredContent requires a JSON object (record), not a bare array (-32602).
+      if (Array.isArray(data)) return { candidates: data, total: data.length };
       return data;
     },
   },
