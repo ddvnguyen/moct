@@ -1018,6 +1018,40 @@ fail += not ok
 print(("ok  " if ok else "FAIL"), "compare: workspace stall rows score the guard",
       ev["effect"] if not ok else "")
 
+# M-1343: rows with measured_at before M-1340 (2027-01-01T18:09Z) recorded blind
+# zeros for stalled_cards / stalled_card_hours. Gate skips flow_liveness instead
+# of rejecting or pending forever; compare produces no revert guard.
+_prefix_rows = gate_rows(22000, stalled=30)
+for _r in _prefix_rows:
+    _r["measured_at"] = "2027-01-01T18:00:00Z" if _r["date"] < "2026-11-15" else "2027-01-01T18:10:00Z"
+_j_pre = mod.gate_judge(_prefix_rows, "2026-11-15", "2026-11-28")
+ok = (_j_pre["verdict"] == "kept"
+      and "flow_liveness" in _j_pre["components_skipped"]
+      and "flow_liveness" not in _j_pre["components_used"]
+      and _j_pre["components"]["flow_liveness"]["skipped"] is True)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: pre-M-1340 zero baseline skips flow_liveness (no reject)",
+      _j_pre["verdict"], _j_pre.get("components_skipped"), _j_pre["reasons"] if not ok else "")
+
+_ev_pre = mod.evaluate(_prefix_rows, "stalled_hours_per_card", [], "2026-11-15")
+ok = _ev_pre["effect"] is None and _ev_pre["delta"] is None and _ev_pre["baseline_days"] == 0
+fail += not ok
+print(("ok  " if ok else "FAIL"), "compare: pre-M-1340 zero baseline produces no guard effect",
+      _ev_pre if not ok else "")
+
+# Post-fix baseline still rejects a real stall regression.
+_postfix_rows = gate_rows(22000, stalled=30)
+for _r in _postfix_rows:
+    _r["measured_at"] = "2027-01-01T18:09:00Z" if _r["date"] < "2026-11-15" else "2027-01-02T18:09:00Z"
+_j_post = mod.gate_judge(_postfix_rows, "2026-11-15", "2026-11-28")
+ok = (_j_post["verdict"] == "rejected"
+      and "flow_liveness" in _j_post["components_used"]
+      and "flow_liveness" not in _j_post["components_skipped"]
+      and any("flow_liveness" in x for x in _j_post["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: post-fix baseline still rejects real stall regression",
+      _j_post["verdict"], _j_post["reasons"] if not ok else "")
+
 # dsh-telemetry reads the central sessions.sqlite views over a UTC window.
 tmp = tempfile.mkdtemp(prefix="mmx-scan-dsh-", dir=HERE)
 try:

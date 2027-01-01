@@ -1754,12 +1754,39 @@ METRICS = {
 WORKSPACE_ONLY_METRICS = {"stalled_hours_per_card", "untriggered_handoff_rate"}
 
 
+# M-1340 (ddvnguyen/moct#153) fixed the blind stalled-card scan; rows measured
+# before this timestamp recorded stalled_cards/stalled_card_hours as 0 because
+# the scan could not see real stalls, not because none existed (M-1343).
+STALL_MEASURED_SINCE = datetime(2027, 1, 1, 18, 9, tzinfo=timezone.utc)
+STALL_FIELDS = ("stalled_cards", "stalled_card_hours")
+
+
+def _row_stall_unmeasured(r):
+    m = r.get("measured_at")
+    if not m:
+        return False
+    t = ts(m)
+    if t is None:
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t < STALL_MEASURED_SINCE
+
+
 def load_metrics(d):
     rows = []
     for f in sorted(os.listdir(d)):
         if f.endswith(".jsonl"):
             with open(os.path.join(d, f)) as fh:
-                rows += [json.loads(line) for line in fh if line.strip()]
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    r = json.loads(line)
+                    if _row_stall_unmeasured(r):
+                        for k in STALL_FIELDS:
+                            if k in r:
+                                r[k] = None
+                    rows.append(r)
     return rows
 
 
@@ -1777,9 +1804,18 @@ def metric_rows(rows, metric):
     `_workspace` row (agent rows keep 0), so pooling agent rows would always
     read 0 and the gate could never see a stall (M-929 review fix). Every other
     metric is per-agent and skips the `_workspace` total row.
+
+    Rows whose `measured_at` predates STALL_MEASURED_SINCE (M-1340) recorded
+    blind zeros for `stalled_cards` / `stalled_card_hours`, so they are
+    dropped for `stalled_hours_per_card` (rows without `measured_at` stay valid).
     """
     workspace_scoped = metric in WORKSPACE_ONLY_METRICS
-    return [r for r in rows if (r.get("agent") == WORKSPACE_ROW) == workspace_scoped]
+    out = [r for r in rows if (r.get("agent") == WORKSPACE_ROW) == workspace_scoped]
+    if metric == "stalled_hours_per_card":
+        out = [r for r in out
+               if not _row_stall_unmeasured(r)
+               and not ("stalled_card_hours" in r and r["stalled_card_hours"] is None)]
+    return out
 
 
 def evaluate(rows, metric, canary, start, before_days=14, after_end=None, iters=2000, seed=7):
@@ -2246,7 +2282,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     rsi_rows = rsi_rows or []
     use_rsi = rsi_before_file_days(rsi_rows, start) >= RSI_BEFORE_DAYS and bool(_rsi_cells(rsi_rows))
     legacy_components = [c for c in components if not (use_rsi and c == "tokens_per_card")]
-    components_used = list(legacy_components)
+    components_used = []
+    skipped_components = []
     active_rsi_components, skipped_rsi_components = [], []
     per_agent = defaultdict(list)
     for r in rows:
@@ -2262,6 +2299,18 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     for comp in legacy_components:
         metric = GATE_METRICS[comp]
         before, after = gate_series(rows, metric, start, end)
+        # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. When fewer
+        # than 2 measured before-days exist, skip the component instead of
+        # leaving every verdict pending until a full post-fix baseline accrues.
+        if comp == "flow_liveness" and len(before) < 2:
+            skipped_components.append(comp)
+            comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
+                               "after_days": len(after_days), "before_mean": None,
+                               "after_mean": None, "z": None, "band": None, "gain": None,
+                               "skipped": True,
+                               "skip_reason": "unmeasured" if not before else "sparse"}
+            continue
+        components_used.append(comp)
         after_val = statistics.fmean(after) if after else None
         z = gate_z(before, after_val)
         band = gate_bootstrap_band(before, iters, seed)
@@ -2283,6 +2332,7 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             # there can never be judged: skip it instead of pending forever.
             if not spec.get("required", True) and series["before_days"] < GATE_MIN_BEFORE_DAYS:
                 skipped_rsi_components.append(comp)
+                skipped_components.append(comp)
                 comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
                                    "before_days": series["before_days"], "after_days": len(after_days),
                                    "after_points": series["after_points"],
@@ -2402,7 +2452,7 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                                f"({comp_rows[c]['gain']:.3f} < -{comp_rows[c]['band']:.3f})")
     return {"verdict": verdict, "composite_gain": composite, "composite_band": comp_band,
             "components": comp_rows, "components_used": components_used,
-            "components_skipped": skipped_rsi_components,
+            "components_skipped": skipped_components,
             "rsi": rsi_info, "observed_lift": observed_lift,
             "per_agent_gain": per_agent_gain,
             "after_days": len(after_days), "after_cards": after_cards, "reasons": reasons}
