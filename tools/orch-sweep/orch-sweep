@@ -1433,9 +1433,11 @@ def classify_wakeup(w, card_key, idle_min, t, tcache, chcache, dcache=None):
         sts = chcache[card_key]
         if sts is not None:
             open_sts = [s for s in sts if s not in ("done", "cancelled")]
-            if open_sts and not any(s in PROGRESSIBLE for s in open_sts):
-                # every open child sits in an Owner-held state (in_review) or
-                # blocked/waiting: nothing here auto-closes, can never fire
+            if any(s not in PROGRESSIBLE and s != "in_review" for s in open_sts) \
+                    and not any(s in PROGRESSIBLE for s in open_sts):
+                # blocked/waiting children: nothing here auto-closes. Children
+                # that are all in_review are a healthy Owner-acceptance wait
+                # (M-1275): acceptance closes them and fires the wakeup.
                 return False, "children-stuck"
     elif ctype == "other_issue":
         ident, wait = cond.get("identifier"), (cond.get("state") or "done")
