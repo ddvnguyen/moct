@@ -44,8 +44,16 @@ test("context writes use only the mag_ agent token", async () => {
 test("context reads use the owner PAT", async () => {
   calls.length = 0;
   reply = () => ({ status: 200, body: [] });
-  await tool("context_summary_candidates").run({});
+  const empty = await tool("context_summary_candidates").run({});
   assert.equal(calls[0].auth, "Bearer mul_owner_pat");
+  assert.deepEqual(empty, { candidates: [], total: 0 });
+
+  reply = () => ({ status: 200, body: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }] });
+  const nonEmpty = await tool("context_summary_candidates").run({});
+  assert.deepEqual(nonEmpty, {
+    candidates: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }],
+    total: 1,
+  });
 });
 
 test.after(() => fake.close());
