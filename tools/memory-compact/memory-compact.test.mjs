@@ -45,7 +45,9 @@ test("protects pinned, human, rule, and owner directive records", () => {
     "owner_decision",
   );
   assert.equal(
-    protectionReason(rec({ id: "5", type: "convention", body: "Binding, Owner 2026-12-01: keep CI green." })),
+    protectionReason(
+      rec({ id: "5", type: "convention", body: "Binding, Owner 2026-12-01: keep CI green." }),
+    ),
     "owner_directive",
   );
   assert.equal(protectionReason(rec({ id: "6", type: "convention" })), null);
@@ -55,21 +57,68 @@ test("plans compaction across superseded, exact dup, near dup, run diary, and st
   const records = [
     // Protected: pinned duplicate in same home must never be retired.
     rec({ id: "pin-1", title: "Deploy check", body: "Check healthz", pinned: true, tokens: 50 }),
-    rec({ id: "dup-of-pin", title: "Deploy check", body: "Check healthz", updatedAt: RECENT, tokens: 50 }),
+    rec({
+      id: "dup-of-pin",
+      title: "Deploy check",
+      body: "Check healthz",
+      updatedAt: RECENT,
+      tokens: 50,
+    }),
     // Superseded still marked active.
     rec({ id: "old-sup", title: "Old policy", body: "v1", supersededBy: "new-sup", tokens: 120 }),
     rec({ id: "new-sup", title: "New policy", body: "v2", supersedes: "old-sup", tokens: 120 }),
     // Near-duplicate titles in same (type, home.kind, home.ref) bucket.
-    rec({ id: "near-keep", title: "Wakeup create agent id returns 403 error", body: "canonical", useCount: 3, tokens: 80 }),
-    rec({ id: "near-drop", title: "Wakeup create agent id returns 403", body: "dup note", useCount: 0, tokens: 70 }),
+    rec({
+      id: "near-keep",
+      title: "Wakeup create agent id returns 403 error",
+      body: "canonical",
+      useCount: 3,
+      tokens: 80,
+    }),
+    rec({
+      id: "near-drop",
+      title: "Wakeup create agent id returns 403",
+      body: "dup note",
+      useCount: 0,
+      tokens: 70,
+    }),
     // Dated run diary.
-    rec({ id: "diary-1", title: "M-1025 turn-end router 2026-12-24: no change", body: "log", tokens: 90 }),
+    rec({
+      id: "diary-1",
+      title: "M-1025 turn-end router 2026-12-24: no change",
+      body: "log",
+      tokens: 90,
+    }),
     // Stale task record.
-    rec({ id: "stale-task", type: "task", home: { kind: "task", ref: "M-100" }, title: "Old task", updatedAt: OLD, useCount: 0, tokens: 110 }),
+    rec({
+      id: "stale-task",
+      type: "task",
+      home: { kind: "task", ref: "M-100" },
+      title: "Old task",
+      updatedAt: OLD,
+      useCount: 0,
+      tokens: 110,
+    }),
     // Fresh active task record kept.
-    rec({ id: "fresh-task", type: "task", home: { kind: "task", ref: "M-999" }, title: "Fresh task", updatedAt: RECENT, useCount: 0, tokens: 60 }),
+    rec({
+      id: "fresh-task",
+      type: "task",
+      home: { kind: "task", ref: "M-999" },
+      title: "Fresh task",
+      updatedAt: RECENT,
+      useCount: 0,
+      tokens: 60,
+    }),
     // Protected owner directive even if old.
-    rec({ id: "owner-dir", type: "decision", title: "Owner directive on CI", body: "Must stay green", attrs: { decidedBy: "owner" }, updatedAt: OLD, tokens: 200 }),
+    rec({
+      id: "owner-dir",
+      type: "decision",
+      title: "Owner directive on CI",
+      body: "Must stay green",
+      attrs: { decidedBy: "owner" },
+      updatedAt: OLD,
+      tokens: 200,
+    }),
   ];
 
   const plan = planCompaction(records, { now: NOW, staleDays: 30 });
@@ -97,15 +146,57 @@ test("plans compaction across superseded, exact dup, near dup, run diary, and st
 test("does not deduplicate records across different home.kind, home.ref, or type", () => {
   const records = [
     // Exact same title/body in team vs expert home must both be kept.
-    rec({ id: "team-copy", type: "convention", home: { kind: "team", ref: "ws-1" }, title: "Deploy check", body: "Run healthz" }),
-    rec({ id: "expert-copy", type: "how_to_work", home: { kind: "expert", ref: "eng-1" }, title: "Deploy check", body: "Run healthz" }),
-    rec({ id: "same-text-diff-home-ref", type: "convention", home: { kind: "team", ref: "ws-2" }, title: "Deploy check", body: "Run healthz" }),
+    rec({
+      id: "team-copy",
+      type: "convention",
+      home: { kind: "team", ref: "ws-1" },
+      title: "Deploy check",
+      body: "Run healthz",
+    }),
+    rec({
+      id: "expert-copy",
+      type: "how_to_work",
+      home: { kind: "expert", ref: "eng-1" },
+      title: "Deploy check",
+      body: "Run healthz",
+    }),
+    rec({
+      id: "same-text-diff-home-ref",
+      type: "convention",
+      home: { kind: "team", ref: "ws-2" },
+      title: "Deploy check",
+      body: "Run healthz",
+    }),
     // Similar titles across different experts must both be kept.
-    rec({ id: "exp-1-lesson", type: "how_to_work", home: { kind: "expert", ref: "eng-1" }, title: "Review Go concurrency fixes with race test", body: "eng-1 lesson" }),
-    rec({ id: "exp-2-lesson", type: "how_to_work", home: { kind: "expert", ref: "eng-2" }, title: "Review Go concurrency fixes with race", body: "eng-2 lesson" }),
+    rec({
+      id: "exp-1-lesson",
+      type: "how_to_work",
+      home: { kind: "expert", ref: "eng-1" },
+      title: "Review Go concurrency fixes with race test",
+      body: "eng-1 lesson",
+    }),
+    rec({
+      id: "exp-2-lesson",
+      type: "how_to_work",
+      home: { kind: "expert", ref: "eng-2" },
+      title: "Review Go concurrency fixes with race",
+      body: "eng-2 lesson",
+    }),
     // Similar titles across different tasks M-101 and M-102 must both be kept.
-    rec({ id: "task-101", type: "task", home: { kind: "task", ref: "M-101" }, title: "Implement context summary cache handler endpoint", body: "M-101 state" }),
-    rec({ id: "task-102", type: "task", home: { kind: "task", ref: "M-102" }, title: "Implement context summary cache handler", body: "M-102 state" }),
+    rec({
+      id: "task-101",
+      type: "task",
+      home: { kind: "task", ref: "M-101" },
+      title: "Implement context summary cache handler endpoint",
+      body: "M-101 state",
+    }),
+    rec({
+      id: "task-102",
+      type: "task",
+      home: { kind: "task", ref: "M-102" },
+      title: "Implement context summary cache handler",
+      body: "M-102 state",
+    }),
   ];
 
   const plan = planCompaction(records, { now: NOW, staleDays: 30 });
@@ -171,7 +262,12 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
   const server = http.createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
+    seen.push({
+      method: req.method,
+      url: req.url,
+      auth: req.headers.authorization,
+      body: body ? JSON.parse(body) : null,
+    });
     if (req.method === "GET") {
       const url = new URL(req.url, "http://127.0.0.1");
       if (!url.searchParams.get("cursor")) {
@@ -179,7 +275,13 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
           JSON.stringify({
             results: [
               rec({ id: "r1", version: 2, title: "M-1 turn-end router 2026-12-24" }),
-              rec({ id: "near-k", version: 1, title: "Wakeup create agent id returns 403 error", body: "keep", useCount: 2 }),
+              rec({
+                id: "near-k",
+                version: 1,
+                title: "Wakeup create agent id returns 403 error",
+                body: "keep",
+                useCount: 2,
+              }),
             ],
             total: 3,
             nextCursor: "2",
@@ -189,7 +291,13 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
         res.writeHead(200, { "content-type": "application/json" }).end(
           JSON.stringify({
             results: [
-              rec({ id: "near-d", version: 4, title: "Wakeup create agent id returns 403", body: "distinct body", useCount: 0 }),
+              rec({
+                id: "near-d",
+                version: 4,
+                title: "Wakeup create agent id returns 403",
+                body: "distinct body",
+                useCount: 0,
+              }),
             ],
             total: 3,
             nextCursor: null,
@@ -211,14 +319,26 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
     await assert.rejects(() => applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "" }));
 
     // Default: near_duplicate is report-only and skipped on --apply.
-    const defaultRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch", includeDiary: true });
+    const defaultRes = await applyCompaction(plan, {
+      baseUrl,
+      workspaceId: "ws-1",
+      token: "tok_orch",
+      includeDiary: true,
+    });
     assert.deepEqual(defaultRes.retracted, ["r1"]);
     assert.equal(defaultRes.skippedNear, 1);
     assert.equal(defaultRes.skipped, 0);
     assert.equal(defaultRes.failed.length, 0);
 
     // Explicit includeNear: retracts both (capped at 1 to verify maxActions still applies).
-    const nearRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch", includeNear: true, includeDiary: true, maxActions: 1 });
+    const nearRes = await applyCompaction(plan, {
+      baseUrl,
+      workspaceId: "ws-1",
+      token: "tok_orch",
+      includeNear: true,
+      includeDiary: true,
+      maxActions: 1,
+    });
     assert.equal(nearRes.retracted.length, 1);
     assert.equal(nearRes.skippedNear, 0);
     assert.equal(nearRes.skipped, 1);
@@ -232,7 +352,9 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
 });
 
 test("applyCompaction never retracts run_diary title matches unless includeDiary is set", async () => {
-  const plan = { candidates: [{ id: "d1", category: "run_diary", version: 1, tokens: 10, reason: "x" }] };
+  const plan = {
+    candidates: [{ id: "d1", category: "run_diary", version: 1, tokens: 10, reason: "x" }],
+  };
   const calls = [];
   const fetchImpl = async (url) => {
     calls.push(String(url));

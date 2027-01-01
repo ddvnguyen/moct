@@ -22,7 +22,12 @@ export interface TaskInsightsBody {
 export interface TaskInsightsPayload {
   memory: { id: string; type: string; title: string | null; body: string | null }[];
   runs: { task_id: string; status: string; occurred_at: string }[];
-  timeline: { event_type: string; ref_id: string | null; length: number | null; occurred_at: string }[];
+  timeline: {
+    event_type: string;
+    ref_id: string | null;
+    length: number | null;
+    occurred_at: string;
+  }[];
 }
 
 export async function taskInsights(
@@ -52,7 +57,11 @@ export async function taskInsights(
 
   return {
     memory: found.results.map((r) => ({ id: r.id, type: r.type, title: r.title, body: r.body })),
-    runs: runs.map((r) => ({ task_id: String(r["task_id"]), status: String(r["status"]), occurred_at: String(r["occurred_at"]) })),
+    runs: runs.map((r) => ({
+      task_id: String(r["task_id"]),
+      status: String(r["status"]),
+      occurred_at: String(r["occurred_at"]),
+    })),
     timeline: timeline.map((r) => ({
       event_type: String(r["event_type"]),
       ref_id: r["ref_id"] === null ? null : String(r["ref_id"]),

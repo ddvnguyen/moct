@@ -39,8 +39,7 @@ function send(method, params) {
 }
 server.stdout.on("data", (d) => {
   buf += d.toString();
-  let idx;
-  while ((idx = buf.indexOf("\n")) >= 0) {
+  for (let idx = buf.indexOf("\n"); idx >= 0; idx = buf.indexOf("\n")) {
     const line = buf.slice(0, idx).trim();
     buf = buf.slice(idx + 1);
     if (!line) continue;

@@ -7,7 +7,9 @@ export const cfg = {
   workspace: process.env.MULTICA_WORKSPACE_ID || "",
   timeoutMs: Number(process.env.MULTICA_TIMEOUT_MS || 10000),
 };
-const MULTICA_URL = cfg.url, MULTICA_TOKEN = cfg.token, TIMEOUT_MS = cfg.timeoutMs;
+const MULTICA_URL = cfg.url,
+  MULTICA_TOKEN = cfg.token,
+  TIMEOUT_MS = cfg.timeoutMs;
 
 // ---- Multica read client (GET only, allowlisted paths) ----------------------
 
@@ -45,7 +47,9 @@ async function mmxGet(path, query = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {
-    throw new MulticaError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new MulticaError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 200);
@@ -90,10 +94,20 @@ export async function machines({ include_offline = true } = {}) {
   const rts = await loadRuntimes();
   const byDevice = new Map();
   for (const r of rts) {
-    const d = byDevice.get(r.device) || { device: r.device, online: false, last_seen: null, runtimes: [] };
+    const d = byDevice.get(r.device) || {
+      device: r.device,
+      online: false,
+      last_seen: null,
+      runtimes: [],
+    };
     if (r.status === "online") d.online = true;
     if (!d.last_seen || (r.last_seen && r.last_seen > d.last_seen)) d.last_seen = r.last_seen;
-    d.runtimes.push({ name: r.name, provider: r.provider, status: r.status, last_seen_ago: r.last_seen_ago });
+    d.runtimes.push({
+      name: r.name,
+      provider: r.provider,
+      status: r.status,
+      last_seen_ago: r.last_seen_ago,
+    });
     byDevice.set(r.device, d);
   }
   let list = [...byDevice.values()].map((d) => ({
@@ -132,7 +146,11 @@ export async function agents({ include_archived = false } = {}) {
         archived: Boolean(a.archived_at),
       };
     })
-    .sort((a, b) => (a.status === "working" ? 0 : 1) - (b.status === "working" ? 0 : 1) || a.name.localeCompare(b.name));
+    .sort(
+      (a, b) =>
+        (a.status === "working" ? 0 : 1) - (b.status === "working" ? 0 : 1) ||
+        a.name.localeCompare(b.name),
+    );
   return {
     working: out.filter((a) => a.status === "working").length,
     total: out.length,
@@ -158,7 +176,11 @@ export async function openTasks({ category, project, assignee, limit = 50 } = {}
     category: i.status_category,
     priority: i.priority,
     assignee:
-      i.assignee_type === "agent" ? agentName.get(i.assignee_id) || i.assignee_id : i.assignee_type ? i.assignee_type : null,
+      i.assignee_type === "agent"
+        ? agentName.get(i.assignee_id) || i.assignee_id
+        : i.assignee_type
+          ? i.assignee_type
+          : null,
     project: projName.get(i.project_id) || null,
     updated: i.last_activity_at || i.updated_at,
     updated_ago: ago(i.last_activity_at || i.updated_at),
@@ -170,11 +192,22 @@ export async function openTasks({ category, project, assignee, limit = 50 } = {}
   }
   if (assignee) {
     const a = assignee.toLowerCase();
-    issues = issues.filter((i) => String(i.assignee || "").toLowerCase().includes(a));
+    issues = issues.filter((i) =>
+      String(i.assignee || "")
+        .toLowerCase()
+        .includes(a),
+    );
   }
-  const counts = Object.fromEntries(OPEN_CATEGORIES.map((c) => [c, issues.filter((i) => i.category === c).length]));
+  const counts = Object.fromEntries(
+    OPEN_CATEGORIES.map((c) => [c, issues.filter((i) => i.category === c).length]),
+  );
   issues.sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
-  return { total: issues.length, by_category: counts, shown: Math.min(limit, issues.length), issues: issues.slice(0, limit) };
+  return {
+    total: issues.length,
+    by_category: counts,
+    shown: Math.min(limit, issues.length),
+    issues: issues.slice(0, limit),
+  };
 }
 
 export async function activeRuns() {
@@ -245,7 +278,11 @@ export async function taskUsage({ issue, include_runs = true }) {
         let tokens = null;
         try {
           const tu = await mmxGet(`/api/tasks/${r.id}/usage`);
-          if (tu.usage && tu.usage.length) tokens = { ...sumUsageRows(tu.usage), models: tu.usage.map((x) => x.model).filter(Boolean) };
+          if (tu.usage && tu.usage.length)
+            tokens = {
+              ...sumUsageRows(tu.usage),
+              models: tu.usage.map((x) => x.model).filter(Boolean),
+            };
         } catch {
           tokens = null;
         }
@@ -263,16 +300,35 @@ export async function taskUsage({ issue, include_runs = true }) {
 }
 
 export async function statusSummary() {
-  const [m, a, o, r] = await Promise.all([machines({ include_offline: true }), agents(), openTasks({ limit: 10 }), activeRuns()]);
+  const [m, a, o, r] = await Promise.all([
+    machines({ include_offline: true }),
+    agents(),
+    openTasks({ limit: 10 }),
+    activeRuns(),
+  ]);
   return {
     machines: {
       online: m.machines_online,
       total: m.machines_total,
-      list: m.machines.map((d) => `${d.device}: ${d.online ? "online" : "offline"} (${d.runtimes_online}/${d.runtimes_total} runtimes, seen ${d.last_seen_ago})`),
+      list: m.machines.map(
+        (d) =>
+          `${d.device}: ${d.online ? "online" : "offline"} (${d.runtimes_online}/${d.runtimes_total} runtimes, seen ${d.last_seen_ago})`,
+      ),
     },
-    agents: { working: a.working, total: a.total, working_now: a.agents.filter((x) => x.status === "working").map((x) => x.name) },
-    open_tasks: { total: o.total, by_category: o.by_category, recently_active: o.issues.map((i) => `${i.id} [${i.status}] ${i.title}`) },
-    active_runs: { running: r.running, queued: r.queued, runs: r.runs.map((x) => `${x.agent} → ${x.issue || x.kind} (${x.status})`) },
+    agents: {
+      working: a.working,
+      total: a.total,
+      working_now: a.agents.filter((x) => x.status === "working").map((x) => x.name),
+    },
+    open_tasks: {
+      total: o.total,
+      by_category: o.by_category,
+      recently_active: o.issues.map((i) => `${i.id} [${i.status}] ${i.title}`),
+    },
+    active_runs: {
+      running: r.running,
+      queued: r.queued,
+      runs: r.runs.map((x) => `${x.agent} → ${x.issue || x.kind} (${x.status})`),
+    },
   };
 }
-

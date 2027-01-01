@@ -18,7 +18,10 @@ const WHSEC_PREFIX = "whsec_";
 
 export type SignatureCheck =
   | { ok: true }
-  | { ok: false; reason: "missing_headers" | "bad_timestamp" | "stale_timestamp" | "bad_signature" };
+  | {
+      ok: false;
+      reason: "missing_headers" | "bad_timestamp" | "stale_timestamp" | "bad_signature";
+    };
 
 /** Decodes a whsec_<hex> secret to its key bytes. Throws on malformed input. */
 export function keyFromWhsec(secret: string): Buffer {
@@ -31,7 +34,10 @@ export function keyFromWhsec(secret: string): Buffer {
 }
 
 export function signHookBody(key: Buffer, timestamp: string, rawBody: Buffer): string {
-  return HOOK_SIGNATURE_PREFIX + createHmac("sha256", key).update(timestamp).update(".").update(rawBody).digest("hex");
+  return (
+    HOOK_SIGNATURE_PREFIX +
+    createHmac("sha256", key).update(timestamp).update(".").update(rawBody).digest("hex")
+  );
 }
 
 export function verifyHookSignature(input: {

@@ -42,40 +42,75 @@ export type DigestOutcome =
 
 export function digestDedupeKey(installationId: string, eventType: string, input: unknown): string {
   const canonicalInput = JSON.stringify(input ?? null);
-  return createHash("sha256").update(`${installationId}|${eventType}|${canonicalInput}`).digest("hex");
+  return createHash("sha256")
+    .update(`${installationId}|${eventType}|${canonicalInput}`)
+    .digest("hex");
 }
 
 type Parsed =
-  | { ok: true; rows: { table: "plugin_run_activity"; status: string; taskId: string } | { table: "plugin_timeline"; refId: string | null; length: number | null } }
+  | {
+      ok: true;
+      rows:
+        | { table: "plugin_run_activity"; status: string; taskId: string }
+        | { table: "plugin_timeline"; refId: string | null; length: number | null };
+    }
   | { ok: false; code: string; message: string };
 
 function parseEvent(eventType: string, input: unknown): Parsed {
-  const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
-  if (eventType === "task.started" || eventType === "task.completed" || eventType === "task.failed") {
-    if (!isUuid(record["task_id"])) return { ok: false, code: "BAD_INPUT", message: "task events need input.task_id (uuid)" };
+  const record =
+    typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
+  if (
+    eventType === "task.started" ||
+    eventType === "task.completed" ||
+    eventType === "task.failed"
+  ) {
+    if (!isUuid(record["task_id"]))
+      return { ok: false, code: "BAD_INPUT", message: "task events need input.task_id (uuid)" };
     const status = eventType.slice("task.".length);
-    return { ok: true, rows: { table: "plugin_run_activity", status, taskId: record["task_id"].toLowerCase() } };
+    return {
+      ok: true,
+      rows: { table: "plugin_run_activity", status, taskId: record["task_id"].toLowerCase() },
+    };
   }
   if (eventType === "comment.created") {
     // The Multica bus sends the comment.created payload from handler/comment.go
     // createdPayload: input.comment is the CommentResponse (id + content, plus
     // fields we ignore). Keep only the id and the content length, never the body.
     const comment = record["comment"];
-    const fields = typeof comment === "object" && comment !== null ? (comment as Record<string, unknown>) : {};
-    if (!isUuid(fields["id"])) return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.comment.id (uuid)" };
+    const fields =
+      typeof comment === "object" && comment !== null ? (comment as Record<string, unknown>) : {};
+    if (!isUuid(fields["id"]))
+      return {
+        ok: false,
+        code: "BAD_INPUT",
+        message: "comment.created needs input.comment.id (uuid)",
+      };
     const content = fields["content"];
-    if (typeof content !== "string") return { ok: false, code: "BAD_INPUT", message: "comment.created needs input.comment.content (string)" };
+    if (typeof content !== "string")
+      return {
+        ok: false,
+        code: "BAD_INPUT",
+        message: "comment.created needs input.comment.content (string)",
+      };
     const length = [...content].length;
-    return { ok: true, rows: { table: "plugin_timeline", refId: fields["id"].toLowerCase(), length } };
+    return {
+      ok: true,
+      rows: { table: "plugin_timeline", refId: fields["id"].toLowerCase(), length },
+    };
   }
   if (eventType === "issue.status_changed") {
     // Payload from handler/issue.go updatedPayload: input.issue is the full
     // IssueResponse and input.prev_status is the previous status string.
     const issue = record["issue"];
-    const fields = typeof issue === "object" && issue !== null ? (issue as Record<string, unknown>) : {};
+    const fields =
+      typeof issue === "object" && issue !== null ? (issue as Record<string, unknown>) : {};
     const to = fields["status"];
     if (typeof to !== "string" || to === "" || to.length > 64) {
-      return { ok: false, code: "BAD_INPUT", message: "issue.status_changed needs input.issue.status" };
+      return {
+        ok: false,
+        code: "BAD_INPUT",
+        message: "issue.status_changed needs input.issue.status",
+      };
     }
     return { ok: true, rows: { table: "plugin_timeline", refId: to, length: null } };
   }
@@ -86,12 +121,22 @@ function parseEvent(eventType: string, input: unknown): Parsed {
  * Writes one accepted delivery. The caller has already verified the signature and
  * checked that installation_id and workspace_id match the bound installation.
  */
-export async function recordDigest(db: TeamDb, body: DigestBody, workspaceUuid: string, nowIso: string): Promise<DigestOutcome> {
+export async function recordDigest(
+  db: TeamDb,
+  body: DigestBody,
+  workspaceUuid: string,
+  nowIso: string,
+): Promise<DigestOutcome> {
   const eventType = body.event_type ?? "";
   if (!(DIGEST_EVENT_TYPES as readonly string[]).includes(eventType)) {
-    return { status: "invalid", code: "UNKNOWN_EVENT", message: `event_type ${eventType} is not handled` };
+    return {
+      status: "invalid",
+      code: "UNKNOWN_EVENT",
+      message: `event_type ${eventType} is not handled`,
+    };
   }
-  if (!isUuid(body.issue_id)) return { status: "invalid", code: "BAD_INPUT", message: "issue_id must be a uuid" };
+  if (!isUuid(body.issue_id))
+    return { status: "invalid", code: "BAD_INPUT", message: "issue_id must be a uuid" };
   const parsed = parseEvent(eventType, body.input);
   if (!parsed.ok) return { status: "invalid", code: parsed.code, message: parsed.message };
 
@@ -100,11 +145,20 @@ export async function recordDigest(db: TeamDb, body: DigestBody, workspaceUuid: 
   const workspaceId = workspaceUuid.toLowerCase();
 
   return db.transaction(async (): Promise<DigestOutcome> => {
-    const seen = await db.get("SELECT dedupe_key FROM plugin_digest_ledger WHERE dedupe_key = ?", dedupeKey);
+    const seen = await db.get(
+      "SELECT dedupe_key FROM plugin_digest_ledger WHERE dedupe_key = ?",
+      dedupeKey,
+    );
     if (seen) return { status: "duplicate", dedupeKey };
-    const reused = await db.get("SELECT dedupe_key FROM plugin_digest_ledger WHERE invocation_id = ?", body.invocation_id);
+    const reused = await db.get(
+      "SELECT dedupe_key FROM plugin_digest_ledger WHERE invocation_id = ?",
+      body.invocation_id,
+    );
     if (reused) {
-      return { status: "invocation_reused", message: "invocation_id was already used for different content" };
+      return {
+        status: "invocation_reused",
+        message: "invocation_id was already used for different content",
+      };
     }
     await db.run(
       "INSERT INTO plugin_digest_ledger (dedupe_key, invocation_id, installation_id, workspace_id, event_type, received_at) VALUES (?, ?, ?, ?, ?, ?)",

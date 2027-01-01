@@ -35,26 +35,62 @@ function run(args: string[], env: Record<string, string> = {}) {
 
 describe("dsh-lane-deploy guards (M-1231)", () => {
   it("accepts lane z on DSH 0.3.0-rc.5 and names the server-01 target", () => {
-    const res = run(["--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "1"]);
+    const res = run([
+      "--lane",
+      "z",
+      "--ref",
+      "integration",
+      "--dsh-version",
+      "0.3.0-rc.5",
+      "--dry-run",
+      "1",
+    ]);
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("lane target: lane=z host=server-01 container=dsh-z");
     expect(res.stdout).toContain("version guard OK: 0.3.0-rc.5 satisfies >=0.3.0-rc.5 <0.4.0");
   });
 
   it("refuses lane z on the old 0.2.2-rc.5 product", () => {
-    const res = run(["--lane", "z", "--ref", "integration", "--dsh-version", "0.2.2-rc.5", "--dry-run", "1"]);
+    const res = run([
+      "--lane",
+      "z",
+      "--ref",
+      "integration",
+      "--dsh-version",
+      "0.2.2-rc.5",
+      "--dry-run",
+      "1",
+    ]);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("0.2.2-rc.5 does not satisfy >=0.3.0-rc.5 <0.4.0");
   });
 
   it("refuses lane z below the rc.5 floor even inside 0.3.x", () => {
-    const res = run(["--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.4", "--dry-run", "1"]);
+    const res = run([
+      "--lane",
+      "z",
+      "--ref",
+      "integration",
+      "--dsh-version",
+      "0.3.0-rc.4",
+      "--dry-run",
+      "1",
+    ]);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("0.3.0-rc.4 does not satisfy >=0.3.0-rc.5 <0.4.0");
   });
 
   it("refuses a live lane z deploy outside the dsh-z container", () => {
-    const res = run(["--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "0"]);
+    const res = run([
+      "--lane",
+      "z",
+      "--ref",
+      "integration",
+      "--dsh-version",
+      "0.3.0-rc.5",
+      "--dry-run",
+      "0",
+    ]);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("lane z lives in the dsh-z Incus container on server-01");
   });
@@ -74,7 +110,10 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
       writeFileSync(file, body);
       chmodSync(file, 0o755);
     };
-    write("deploy/train-repos.json", JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }));
+    write(
+      "deploy/train-repos.json",
+      JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }),
+    );
     write("scripts/deploy/dsh-replay-lanes.sh", "echo abc\n");
     mkdirSync(path.join(fixture, "work"));
     write("bin/hostname", "#!/bin/sh\necho dsh-z\n");
@@ -92,7 +131,17 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
     );
     const res = spawnSync(
       "bash",
-      ["scripts/deploy/dsh-lane-deploy.sh", "--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "0"],
+      [
+        "scripts/deploy/dsh-lane-deploy.sh",
+        "--lane",
+        "z",
+        "--ref",
+        "integration",
+        "--dsh-version",
+        "0.3.0-rc.5",
+        "--dry-run",
+        "0",
+      ],
       {
         cwd: REPO,
         encoding: "utf8",
@@ -117,7 +166,10 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
       writeFileSync(file, body);
       chmodSync(file, 0o755);
     };
-    write("deploy/train-repos.json", JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }));
+    write(
+      "deploy/train-repos.json",
+      JSON.stringify({ repos: { dsh: { lanes: "l" }, plugins: { integration: "p" } } }),
+    );
     write("deploy/dsh-customizations.json", JSON.stringify({ repos: [{ packages: [] }] }));
     write("scripts/deploy/dsh-replay-lanes.sh", "echo abc\n");
     // Mirrors the downstream guard in dsh-customizations-deploy.sh: LANE comes
@@ -134,7 +186,10 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
     );
     const work = path.join(fixture, "work");
     mkdirSync(work);
-    write("work/clouds/dsh-z/data/home/profiles/web/package.json", JSON.stringify({ dependencies: {} }));
+    write(
+      "work/clouds/dsh-z/data/home/profiles/web/package.json",
+      JSON.stringify({ dependencies: {} }),
+    );
     write("bin/hostname", "#!/bin/sh\necho dsh-z\n");
     write("bin/pnpm", "#!/bin/sh\nexit 0\n");
     write("bin/curl", "#!/bin/sh\nprintf 200\n");
@@ -145,8 +200,8 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
         "#!/bin/sh",
         'case "$1" in',
         '  ls-remote) echo "abc ref" ;;',
-        '  clone)',
-        '    for d; do :; done',
+        "  clone)",
+        "    for d; do :; done",
         '    mkdir -p "$d"',
         '    echo \'{"version":"0.3.0-rc.5"}\' > "$d/package.json"',
         '    if [ "$(basename "$d")" = deploy-scripts ]; then',
@@ -159,7 +214,17 @@ describe("dsh-lane-deploy guards (M-1231)", () => {
     );
     const res = spawnSync(
       "bash",
-      ["scripts/deploy/dsh-lane-deploy.sh", "--lane", "z", "--ref", "integration", "--dsh-version", "0.3.0-rc.5", "--dry-run", "0"],
+      [
+        "scripts/deploy/dsh-lane-deploy.sh",
+        "--lane",
+        "z",
+        "--ref",
+        "integration",
+        "--dsh-version",
+        "0.3.0-rc.5",
+        "--dry-run",
+        "0",
+      ],
       {
         cwd: REPO,
         encoding: "utf8",

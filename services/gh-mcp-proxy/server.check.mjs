@@ -71,7 +71,12 @@ before(async () => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
-      state.upstreamCalls.push({ method: req.method, url: req.url, headers: req.headers, body: raw });
+      state.upstreamCalls.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: raw,
+      });
       (state.upstreamResponder || defaultUpstream)(req, res, raw);
     });
   });
@@ -129,13 +134,19 @@ async function signCf(overrides = {}) {
     .setProtectedHeader({ alg: "RS256", kid: "test-cf-key" })
     .setIssuer(issuer)
     .setAudience(audience);
-  jwt = typeof expiresAt === "number" ? jwt.setExpirationTime(expiresAt) : jwt.setExpirationTime(expiresAt);
+  jwt =
+    typeof expiresAt === "number"
+      ? jwt.setExpirationTime(expiresAt)
+      : jwt.setExpirationTime(expiresAt);
   return jwt.sign(cfPrivate);
 }
 
 const mcpBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
 
-async function call(base, { token, method = "POST", path = "/mcp", headers = {}, body = mcpBody } = {}) {
+async function call(
+  base,
+  { token, method = "POST", path = "/mcp", headers = {}, body = mcpBody } = {},
+) {
   return fetch(`${base}${path}`, {
     method,
     headers: {
@@ -166,7 +177,8 @@ describe("Access JWT gate", () => {
       "wrong audience",
     );
     assert.equal(
-      (await call(base, { token: await signCf({ expiresAt: Math.floor(Date.now() / 1000) - 60 }) })).status,
+      (await call(base, { token: await signCf({ expiresAt: Math.floor(Date.now() / 1000) - 60 }) }))
+        .status,
       403,
       "expired",
     );
@@ -183,7 +195,10 @@ describe("Access JWT gate", () => {
     assert.equal(state.upstreamCalls.length, 1);
     assert.equal(state.upstreamCalls[0].url, "/mcp/x/all");
     assert.equal(state.upstreamCalls[0].headers.authorization, "Bearer ghs_test_1");
-    assert.equal(state.upstreamCalls[0].headers["content-length"], String(Buffer.byteLength(mcpBody)));
+    assert.equal(
+      state.upstreamCalls[0].headers["content-length"],
+      String(Buffer.byteLength(mcpBody)),
+    );
     assert.equal(state.upstreamCalls[0].body, mcpBody);
   });
 });

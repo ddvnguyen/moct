@@ -59,7 +59,8 @@ function bearerToken(authorization: string | undefined): string | null {
 
 function parseEntry(token: string, descriptor: unknown): TokenEntry | null {
   if (token.length < MIN_TOKEN_LENGTH || /\s/.test(token)) return null;
-  if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) return null;
+  if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor))
+    return null;
   const d = descriptor as Record<string, unknown>;
   const kind = d["kind"];
   if (kind !== "human" && kind !== "member") return null;
@@ -81,7 +82,10 @@ function parseEntry(token: string, descriptor: unknown): TokenEntry | null {
  * Parses `MOCT_TEAM_TOKENS`. Malformed entries are ignored; at most one warning
  * is emitted for the whole registry and it never contains a token or actor id.
  */
-export function parseTeamTokens(raw: string | undefined, warn?: (message: string) => void): TeamTokenRegistry {
+export function parseTeamTokens(
+  raw: string | undefined,
+  warn?: (message: string) => void,
+): TeamTokenRegistry {
   const trimmed = (raw ?? "").trim();
   if (trimmed.length === 0) return EMPTY_REGISTRY;
   let parsed: unknown;
@@ -103,7 +107,9 @@ export function parseTeamTokens(raw: string | undefined, warn?: (message: string
     else entries.push(entry);
   }
   if (rejected > 0) {
-    warn?.(`fleet-backend: ignoring ${rejected} malformed MOCT_TEAM_TOKENS ${rejected === 1 ? "entry" : "entries"}`);
+    warn?.(
+      `fleet-backend: ignoring ${rejected} malformed MOCT_TEAM_TOKENS ${rejected === 1 ? "entry" : "entries"}`,
+    );
   }
   if (entries.length === 0) return EMPTY_REGISTRY;
   return {

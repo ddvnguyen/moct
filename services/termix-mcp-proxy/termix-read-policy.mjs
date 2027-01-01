@@ -99,7 +99,9 @@ export function inspectMessage(policy, message) {
   // A missing/invalid manifest fails closed with an empty allow-list, so
   // every tool call is denied and only the protocol-level meta methods
   // remain. It must never look like "allow everything".
-  const effective = policy.failed ? { tools: new Set(), snippets: new Map(), gated: new Set() } : policy;
+  const effective = policy.failed
+    ? { tools: new Set(), snippets: new Map(), gated: new Set() }
+    : policy;
   if (message === null || typeof message !== "object" || Array.isArray(message)) {
     throw new DeniedError("JSON-RPC message must be an object", "invalid_message");
   }
@@ -127,7 +129,11 @@ export function inspectMessage(policy, message) {
     // key is a normal read and passes. The pin applies to any tool that
     // appears in the snippet list too, so a caller cannot skip the pin by
     // omitting the snippet keys.
-    if ([...effective.snippets.values()].some((e) => e.toolId === toolId) || "snippetId" in args || "command" in args) {
+    if (
+      [...effective.snippets.values()].some((e) => e.toolId === toolId) ||
+      "snippetId" in args ||
+      "command" in args
+    ) {
       const pinned = resolveSnippet(effective, toolId, args);
       if (pinned === undefined) {
         throw new DeniedError(
@@ -140,10 +146,16 @@ export function inspectMessage(policy, message) {
   }
 
   if (DENIED_METHODS.has(message.method)) {
-    throw new DeniedError(`method "${message.method}" is denied by the read-only proxy`, "method_denied");
+    throw new DeniedError(
+      `method "${message.method}" is denied by the read-only proxy`,
+      "method_denied",
+    );
   }
   if (!READ_ONLY_METHODS.has(message.method)) {
-    throw new DeniedError(`method "${message.method}" is not on the read-only allow-list`, "method_denied");
+    throw new DeniedError(
+      `method "${message.method}" is not on the read-only allow-list`,
+      "method_denied",
+    );
   }
   return null;
 }
@@ -164,9 +176,8 @@ function deepEqual(a, b) {
 }
 
 export function resolveSnippet(policy, toolId, arguments_) {
-  const args = arguments_ && typeof arguments_ === "object" && !Array.isArray(arguments_)
-    ? arguments_
-    : {};
+  const args =
+    arguments_ && typeof arguments_ === "object" && !Array.isArray(arguments_) ? arguments_ : {};
   for (const entry of policy.snippets.values()) {
     if (entry.toolId !== toolId) continue;
     if (args.host !== entry.host) continue;
@@ -228,7 +239,12 @@ export function loadPolicy(manifestPath) {
     // to start on this state (see server.mjs), but a direct caller must get
     // the same deny, not an empty allow-list that permits everything.
     const deny = createPolicy([], {});
-    return { failed: true, error: `read policy manifest not readable: ${manifestPath}`, policy: deny, errorCause: err?.code };
+    return {
+      failed: true,
+      error: `read policy manifest not readable: ${manifestPath}`,
+      policy: deny,
+      errorCause: err?.code,
+    };
   }
   let manifest;
   try {
@@ -268,15 +284,31 @@ export function loadPolicy(manifestPath) {
   for (const entry of entries) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       const deny = createPolicy([], {});
-      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
+      return {
+        failed: true,
+        error: "read policy manifest contains an invalid snippet entry",
+        policy: deny,
+      };
     }
-    if (typeof entry.toolId !== "string" || typeof entry.snippetId !== "string" || typeof entry.host !== "string") {
+    if (
+      typeof entry.toolId !== "string" ||
+      typeof entry.snippetId !== "string" ||
+      typeof entry.host !== "string"
+    ) {
       const deny = createPolicy([], {});
-      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
+      return {
+        failed: true,
+        error: "read policy manifest contains an invalid snippet entry",
+        policy: deny,
+      };
     }
     if (!entry.arguments || typeof entry.arguments !== "object" || Array.isArray(entry.arguments)) {
       const deny = createPolicy([], {});
-      return { failed: true, error: "read policy manifest contains an invalid snippet entry", policy: deny };
+      return {
+        failed: true,
+        error: "read policy manifest contains an invalid snippet entry",
+        policy: deny,
+      };
     }
     snippets[`${entry.toolId}\u0000${entry.snippetId}\u0000${entry.host}`] = {
       toolId: entry.toolId,

@@ -2,9 +2,7 @@
   "repos": [
     {
       "repo": "ddvnguyen/dsh-orchestration",
-      "packages": [
-        { "name": "@ddvnguyen/dsh-sidebar", "dir": "packages/sidebar" }
-      ]
+      "packages": [{ "name": "@ddvnguyen/dsh-sidebar", "dir": "packages/sidebar" }]
     }
   ],
   "patches": [

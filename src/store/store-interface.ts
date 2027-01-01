@@ -83,8 +83,18 @@ export interface Store {
   readonly root: string;
   /** Owner presence (M-829). */
   readonly presence: PresenceService;
-  getOwnerPresence?(input: { workspaceId: string; now?: unknown }): Promise<import("../team-room/presence.js").PresenceResult>;
-  recordHeartbeat?(input: { workspaceId: string; actorRef: string; isOwner: boolean; clientId: string; surface: string; now?: unknown }): Promise<import("../team-room/presence.js").PresenceResult>;
+  getOwnerPresence?(input: {
+    workspaceId: string;
+    now?: unknown;
+  }): Promise<import("../team-room/presence.js").PresenceResult>;
+  recordHeartbeat?(input: {
+    workspaceId: string;
+    actorRef: string;
+    isOwner: boolean;
+    clientId: string;
+    surface: string;
+    now?: unknown;
+  }): Promise<import("../team-room/presence.js").PresenceResult>;
   readonly ownerPresence?: PresenceService;
   readonly presenceService?: PresenceService;
   readonly ownerPresenceService?: PresenceService;

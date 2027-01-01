@@ -1,0 +1,5 @@
+# lefthook ships its binary via optionalDependencies; its postinstall is not needed.
+# Listing it keeps `pnpm install --frozen-lockfile` from failing under pnpm 11
+# (ERR_PNPM_IGNORED_BUILDS) on the deploy runner.
+allowBuilds:
+  lefthook: false

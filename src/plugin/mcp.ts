@@ -10,7 +10,11 @@
  * from arguments. The reader is always the plugin principal (scope.ts).
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type CallToolResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { TeamMemoryStore } from "../team-room/memory.js";
 import { PLUGIN_EXPERT_ID, isUuid, issueRef, workspaceRef, pluginReaderScope } from "./scope.js";
 
@@ -22,14 +26,17 @@ const TOOLS = [
     description: "Read team memory records by id. Read-only; limited to the plugin's workspace.",
     inputSchema: {
       type: "object",
-      properties: { ids: { type: "array", items: { type: "string" }, maxItems: MCP_MEMORY_GET_MAX_IDS } },
+      properties: {
+        ids: { type: "array", items: { type: "string" }, maxItems: MCP_MEMORY_GET_MAX_IDS },
+      },
       required: ["ids"],
       additionalProperties: false,
     },
   },
   {
     name: "memory_inject",
-    description: "Return the injected team memory block for the workspace, optionally narrowed to one issue. Read-only.",
+    description:
+      "Return the injected team memory block for the workspace, optionally narrowed to one issue. Read-only.",
     inputSchema: {
       type: "object",
       properties: { issue_id: { type: "string", description: "Issue UUID (optional)" } },
@@ -57,8 +64,16 @@ export function createPluginMcpServer(memory: TeamMemoryStore, workspaceUuid: st
 
     if (name === "memory_get") {
       const ids = args["ids"];
-      if (!Array.isArray(ids) || ids.length === 0 || ids.length > MCP_MEMORY_GET_MAX_IDS || !ids.every((id) => typeof id === "string" && id !== "")) {
-        return text({ ok: false, error: `ids must be 1-${MCP_MEMORY_GET_MAX_IDS} non-empty strings` }, true);
+      if (
+        !Array.isArray(ids) ||
+        ids.length === 0 ||
+        ids.length > MCP_MEMORY_GET_MAX_IDS ||
+        !ids.every((id) => typeof id === "string" && id !== "")
+      ) {
+        return text(
+          { ok: false, error: `ids must be 1-${MCP_MEMORY_GET_MAX_IDS} non-empty strings` },
+          true,
+        );
       }
       const result = await memory.getMany(ids as string[], pluginReaderScope(workspaceUuid));
       return text({ ok: true, records: result.records, missing: result.missing });
@@ -66,7 +81,8 @@ export function createPluginMcpServer(memory: TeamMemoryStore, workspaceUuid: st
 
     if (name === "memory_inject") {
       const issueId = args["issue_id"];
-      if (issueId !== undefined && !isUuid(issueId)) return text({ ok: false, error: "issue_id must be a uuid" }, true);
+      if (issueId !== undefined && !isUuid(issueId))
+        return text({ ok: false, error: "issue_id must be a uuid" }, true);
       const scope = pluginReaderScope(workspaceUuid, issueId);
       const injection = await memory.inject({
         expertId: PLUGIN_EXPERT_ID,

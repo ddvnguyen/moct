@@ -29,7 +29,9 @@ const PERMISSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
 /** Repository names as the GitHub API expects them: bare name, no owner/. */
 export function normalizeRepos(raw) {
   if (typeof raw !== "string" || !raw.trim()) {
-    throw new Error("GITHUB_MCP_REPOS must be set (comma-separated repository names, e.g. hydra_vortex)");
+    throw new Error(
+      "GITHUB_MCP_REPOS must be set (comma-separated repository names, e.g. hydra_vortex)",
+    );
   }
   const repos = raw
     .split(",")
@@ -50,14 +52,21 @@ export function parsePermissions(raw) {
   try {
     parsed = JSON.parse(String(raw));
   } catch {
-    throw new Error("GITHUB_MCP_PERMISSIONS must be a JSON object (e.g. {\"contents\":\"write\"})");
+    throw new Error('GITHUB_MCP_PERMISSIONS must be a JSON object (e.g. {"contents":"write"})');
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    Object.keys(parsed).length === 0
+  ) {
     throw new Error("GITHUB_MCP_PERMISSIONS must be a non-empty JSON object");
   }
   for (const [key, value] of Object.entries(parsed)) {
     if (!PERMISSION_KEY_RE.test(key) || !PERMISSION_LEVELS.has(value)) {
-      throw new Error("GITHUB_MCP_PERMISSIONS values must be \"read\" or \"write\" with lowercase permission names");
+      throw new Error(
+        'GITHUB_MCP_PERMISSIONS values must be "read" or "write" with lowercase permission names',
+      );
     }
   }
   return parsed;
@@ -72,7 +81,8 @@ export function loadGitHubAppConfig(env = process.env, readFile = readFileSync) 
   const installationId = (env.GITHUB_APP_INSTALLATION_ID || "").trim();
   if (!appId) throw new Error("GITHUB_APP_ID must be set");
   if (!/^\d+$/.test(appId)) throw new Error("GITHUB_APP_ID must be numeric");
-  if (!/^\d+$/.test(installationId)) throw new Error("GITHUB_APP_INSTALLATION_ID must be set and numeric");
+  if (!/^\d+$/.test(installationId))
+    throw new Error("GITHUB_APP_INSTALLATION_ID must be set and numeric");
   const repos = normalizeRepos(env.GITHUB_MCP_REPOS || "");
   const permissions = parsePermissions(env.GITHUB_MCP_PERMISSIONS);
 
@@ -91,7 +101,9 @@ export function loadGitHubAppConfig(env = process.env, readFile = readFileSync) 
       : String(env.GITHUB_APP_PRIVATE_KEY);
   }
   if (!privateKeyPem.includes("BEGIN") || !privateKeyPem.includes("PRIVATE KEY")) {
-    throw new Error("GitHub App private key must be set via GITHUB_APP_PRIVATE_KEY_FILE or GITHUB_APP_PRIVATE_KEY");
+    throw new Error(
+      "GitHub App private key must be set via GITHUB_APP_PRIVATE_KEY_FILE or GITHUB_APP_PRIVATE_KEY",
+    );
   }
 
   return {
@@ -194,7 +206,9 @@ export function createTokenMinter(opts) {
     for (const repo of grantedRepos) {
       const name = typeof repo === "string" ? repo : repo?.name;
       if (!name || !requested.has(String(name).toLowerCase())) {
-        throw new Error("GitHub installation token: granted repositories outside the requested scope");
+        throw new Error(
+          "GitHub installation token: granted repositories outside the requested scope",
+        );
       }
     }
     let expiresAtMs = now() + 60 * 60 * 1000;

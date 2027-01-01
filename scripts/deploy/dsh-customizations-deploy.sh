@@ -86,7 +86,7 @@ if [ -z "$PLUGINS_SHA" ]; then
   PLUGINS_SHA="$(git -C "$PLUGINS_ROOT" rev-parse HEAD 2>/dev/null || true)"
 fi
 [ -n "$PLUGINS_SHA" ] || die "the plugins commit is unknown: set PLUGINS_SHA or check the plugins repo out from git"
-printf '%s' "$PLUGINS_SHA" | grep -Eq '^[0-9a-f]{7,40}$' \
+grep -Eq '^[0-9a-f]{7,40}$' <<< "$PLUGINS_SHA" \
   || die "PLUGINS_SHA is not a commit sha: '$PLUGINS_SHA'"
 PLUGINS_SHORT_SHA="$(printf '%s' "$PLUGINS_SHA" | cut -c1-7)"
 

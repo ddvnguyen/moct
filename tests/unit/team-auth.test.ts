@@ -76,13 +76,24 @@ describe("team-auth — MOCT_TEAM_TOKENS registry", () => {
     const warnings: string[] = [];
     const registry = parseTeamTokens(raw, (m) => warnings.push(m));
     expect(registry.size).toBe(1);
-    expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)?.actor).toEqual({ kind: "human", id: HUMAN_ID });
+    expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)?.actor).toEqual({
+      kind: "human",
+      id: HUMAN_ID,
+    });
     expect(registry.authenticate(`Bearer ${shortToken}`)).toBeNull();
     expect(registry.authenticate(`Bearer ${badOwnerToken}`)).toBeNull();
     expect(registry.authenticate(`Bearer ${badIdToken}`)).toBeNull();
     expect(registry.authenticate(`Bearer ${badKindToken}`)).toBeNull();
     expect(warnings).toHaveLength(1);
-    for (const secret of [HUMAN_TOKEN, shortToken, badOwnerToken, badIdToken, badKindToken, HUMAN_ID, MEMBER_ID]) {
+    for (const secret of [
+      HUMAN_TOKEN,
+      shortToken,
+      badOwnerToken,
+      badIdToken,
+      badKindToken,
+      HUMAN_ID,
+      MEMBER_ID,
+    ]) {
       expect(warnings[0]).not.toContain(secret);
     }
   });
@@ -112,8 +123,14 @@ describe("team-auth — MOCT_TEAM_TOKENS_FILE", () => {
       MOCT_TEAM_TOKENS: inline,
     });
     expect(registry.size).toBe(2);
-    expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)?.actor).toEqual({ kind: "human", id: HUMAN_ID });
-    expect(registry.authenticate(`Bearer ${MEMBER_TOKEN}`)?.actor).toEqual({ kind: "member", id: MEMBER_ID });
+    expect(registry.authenticate(`Bearer ${HUMAN_TOKEN}`)?.actor).toEqual({
+      kind: "human",
+      id: HUMAN_ID,
+    });
+    expect(registry.authenticate(`Bearer ${MEMBER_TOKEN}`)?.actor).toEqual({
+      kind: "member",
+      id: MEMBER_ID,
+    });
   });
 
   it("fails closed with a warning when the file is missing or malformed", () => {
@@ -132,9 +149,8 @@ describe("team-auth — MOCT_TEAM_TOKENS_FILE", () => {
     const bad = join(dir, "bad.json");
     writeFileSync(bad, "{not json", { mode: 0o600 });
     const badWarnings: string[] = [];
-    const badRegistry = teamTokensFromEnv(
-      { MOCT_TEAM_TOKENS_FILE: bad },
-      (m) => badWarnings.push(m),
+    const badRegistry = teamTokensFromEnv({ MOCT_TEAM_TOKENS_FILE: bad }, (m) =>
+      badWarnings.push(m),
     );
     expect(badRegistry.size).toBe(0);
     expect(badWarnings).toHaveLength(1);

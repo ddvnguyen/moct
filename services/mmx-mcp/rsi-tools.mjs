@@ -27,7 +27,9 @@ async function mmxGet(path, query = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {
-    throw new MulticaError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new MulticaError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
@@ -36,7 +38,12 @@ async function mmxGet(path, query = {}) {
   return res.json();
 }
 
-const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+const schema = (properties, required = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
 const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
 const bool = (description) => ({ type: "boolean", description });
@@ -46,12 +53,22 @@ export const RSI_TOOLS = [
     def: {
       name: "rsi_scorecard",
       title: "RSI scorecard",
-      description: "Read-only RSI rollup scorecard for the workspace (summary view by default; cells view for full stratification). Window is [since, until).",
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description:
+        "Read-only RSI rollup scorecard for the workspace (summary view by default; cells view for full stratification). Window is [since, until).",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: schema({
         since: str("Window start (RFC3339). Default: 24h ago."),
         until: str("Window end (RFC3339), exclusive."),
-        view: { type: "string", enum: ["summary", "cells"], description: "summary (default, <=4 KB) or cells (full stratification, no size cap)." },
+        view: {
+          type: "string",
+          enum: ["summary", "cells"],
+          description: "summary (default, <=4 KB) or cells (full stratification, no size cap).",
+        },
       }),
     },
     async run(a) {
@@ -68,8 +85,14 @@ export const RSI_TOOLS = [
     def: {
       name: "run_scores",
       title: "Run scores",
-      description: "Read-only list of mmx run scores for the workspace, with optional filters. Read only.",
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description:
+        "Read-only list of mmx run scores for the workspace, with optional filters. Read only.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: schema({
         limit: int("Max rows (default 50, max 100)."),
         issue_id: str("Issue UUID or human identifier filter."),

@@ -10,20 +10,30 @@ const NODE = process.execPath;
 
 test("connectAll skips upstreams with unset secrets without connecting", async () => {
   const up = new UpstreamManager();
-  const config = { mcpServers: {
-    stitch: { transport: "streamable-http", url: "http://127.0.0.1:9/mcp", headers: { "X-Goog-Api-Key": "" } },
-  } };
+  const config = {
+    mcpServers: {
+      stitch: {
+        transport: "streamable-http",
+        url: "http://127.0.0.1:9/mcp",
+        headers: { "X-Goog-Api-Key": "" },
+      },
+    },
+  };
   const results = await up.connectAll(config, { stitch: ["STITCH_API_KEY"] });
-  assert.deepEqual(results, [{ namespace: "stitch", ok: false, skipped: true, missing: ["STITCH_API_KEY"] }]);
+  assert.deepEqual(results, [
+    { namespace: "stitch", ok: false, skipped: true, missing: ["STITCH_API_KEY"] },
+  ]);
   assert.equal(up.clients.size, 0);
   await up.close();
 });
 
 test("connectAll isolates a failing upstream so the rest still report", async () => {
   const up = new UpstreamManager();
-  const config = { mcpServers: {
-    broken: { transport: "streamable-http", url: "http://127.0.0.1:9/mcp" },
-  } };
+  const config = {
+    mcpServers: {
+      broken: { transport: "streamable-http", url: "http://127.0.0.1:9/mcp" },
+    },
+  };
   const results = await up.connectAll(config, {});
   assert.equal(results.length, 1);
   assert.equal(results[0].namespace, "broken");
@@ -34,12 +44,21 @@ test("connectAll isolates a failing upstream so the rest still report", async ()
 
 test("stdio child gets its entry env and PATH, not other gateway secrets", async (t) => {
   process.env.FAKE_GATEWAY_SECRET = "other-upstream-token";
-  t.after(() => { delete process.env.FAKE_GATEWAY_SECRET; });
+  t.after(() => {
+    delete process.env.FAKE_GATEWAY_SECRET;
+  });
   const up = new UpstreamManager();
   t.after(() => up.close());
-  const config = { mcpServers: {
-    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: { FAKE_ENV_MARKER: "stitch-secret-value" } },
-  } };
+  const config = {
+    mcpServers: {
+      fake: {
+        transport: "stdio",
+        command: NODE,
+        args: [FAKE_SERVER],
+        env: { FAKE_ENV_MARKER: "stitch-secret-value" },
+      },
+    },
+  };
   const results = await up.connectAll(config, {});
   assert.equal(results.length, 1);
   assert.equal(results[0].namespace, "fake");
@@ -60,9 +79,17 @@ test("stdio child gets its entry env and PATH, not other gateway secrets", async
 test("stdio upstream forwards cwd to the child process", async (t) => {
   const up = new UpstreamManager();
   t.after(() => up.close());
-  const config = { mcpServers: {
-    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], cwd: path.dirname(__dirname), env: {} },
-  } };
+  const config = {
+    mcpServers: {
+      fake: {
+        transport: "stdio",
+        command: NODE,
+        args: [FAKE_SERVER],
+        cwd: path.dirname(__dirname),
+        env: {},
+      },
+    },
+  };
   const results = await up.connectAll(config, {});
   assert.equal(results[0].ok, true);
   const call = await up.callTool("fake", "env_probe", {});
@@ -74,9 +101,11 @@ test("stdio upstream forwards cwd to the child process", async (t) => {
 test("stdio upstream echo tool returns provided args", async (t) => {
   const up = new UpstreamManager();
   t.after(() => up.close());
-  const config = { mcpServers: {
-    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
-  } };
+  const config = {
+    mcpServers: {
+      fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
+    },
+  };
   await up.connectAll(config, {});
   const call = await up.callTool("fake", "echo", { text: "hello-loop" });
   const parsed = JSON.parse(call.content[0].text);
@@ -87,9 +116,11 @@ test("stdio upstream echo tool returns provided args", async (t) => {
 test("reconnectAll closes stdio children and reconnects cleanly", async (t) => {
   const up = new UpstreamManager();
   t.after(() => up.close());
-  const config = { mcpServers: {
-    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
-  } };
+  const config = {
+    mcpServers: {
+      fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
+    },
+  };
   await up.connectAll(config, {});
   assert.equal(up.clients.size, 1);
   const oldPid = up.clients.get("fake").transport.pid;

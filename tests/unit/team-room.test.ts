@@ -9,7 +9,11 @@ import { cleanupHarnesses, postJson, putJson, startHarness } from "./http-harnes
 afterEach(cleanupHarnesses);
 
 const WS = "ws-1";
-const op = (sequence: number, operationId = `op-${sequence}`, extra: Record<string, unknown> = {}) => ({
+const op = (
+  sequence: number,
+  operationId = `op-${sequence}`,
+  extra: Record<string, unknown> = {},
+) => ({
   sequence,
   operationId,
   kind: "message.post",
@@ -46,15 +50,29 @@ const run = (sessionId: string, memberId: string, threadRefs: string[]) => ({
 describe("team room — operations log", () => {
   it("stores, replays idempotently, and rejects sequence and operationId conflicts", async () => {
     const h = await startHarness();
-    const first = await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: op(1) }));
+    const first = await h.request(
+      "/team/v1/operations",
+      postJson({ workspaceId: WS, record: op(1) }),
+    );
     expect(first.status).toBe(201);
 
-    const replay = await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: op(1) }));
+    const replay = await h.request(
+      "/team/v1/operations",
+      postJson({ workspaceId: WS, record: op(1) }),
+    );
     expect(replay.status).toBe(200);
 
     // Same operationId, re-serialised with keys reordered: still a replay, not a conflict.
-    const reordered = { kind: "message.post", operationId: "op-1", sequence: 1, at: "2026-10-11T00:00:00.000Z" };
-    const reorderedReplay = await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: reordered }));
+    const reordered = {
+      kind: "message.post",
+      operationId: "op-1",
+      sequence: 1,
+      at: "2026-10-11T00:00:00.000Z",
+    };
+    const reorderedReplay = await h.request(
+      "/team/v1/operations",
+      postJson({ workspaceId: WS, record: reordered }),
+    );
     expect(reorderedReplay.status).toBe(200);
 
     const seqTaken = await h.request(
@@ -75,7 +93,10 @@ describe("team room — operations log", () => {
   it("keeps sequences per workspace", async () => {
     const h = await startHarness();
     await h.request("/team/v1/operations", postJson({ workspaceId: "a", record: op(1, "a-1") }));
-    const other = await h.request("/team/v1/operations", postJson({ workspaceId: "b", record: op(1, "b-1") }));
+    const other = await h.request(
+      "/team/v1/operations",
+      postJson({ workspaceId: "b", record: op(1, "b-1") }),
+    );
     expect(other.status).toBe(201);
   });
 
@@ -87,24 +108,33 @@ describe("team room — operations log", () => {
     const headRes = await h.get(`/team/v1/operations/head?workspaceId=${WS}`);
     expect(await headRes.json()).toEqual({ sequence: 5 });
 
-    const page1 = await (await h.get(`/team/v1/operations?workspaceId=${WS}&afterSequence=0&limit=2`)).json();
+    const page1 = await (
+      await h.get(`/team/v1/operations?workspaceId=${WS}&afterSequence=0&limit=2`)
+    ).json();
     expect(page1.operations.map((r: { sequence: number }) => r.sequence)).toEqual([1, 2]);
     expect(page1.hasMore).toBe(true);
     expect(page1.nextAfterSequence).toBe(2);
 
-    const page2 = await (await h.get(`/team/v1/operations?workspaceId=${WS}&afterSequence=2&limit=10`)).json();
+    const page2 = await (
+      await h.get(`/team/v1/operations?workspaceId=${WS}&afterSequence=2&limit=10`)
+    ).json();
     expect(page2.operations.map((r: { sequence: number }) => r.sequence)).toEqual([3, 4, 5]);
     expect(page2.hasMore).toBe(false);
   });
 
   it("answers an empty workspace with head 0", async () => {
     const h = await startHarness();
-    expect(await (await h.get(`/team/v1/operations/head?workspaceId=none`)).json()).toEqual({ sequence: 0 });
+    expect(await (await h.get(`/team/v1/operations/head?workspaceId=none`)).json()).toEqual({
+      sequence: 0,
+    });
   });
 
   it("returns 400 for malformed operations", async () => {
     const h = await startHarness();
-    const bad = await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: { operationId: "x" } }));
+    const bad = await h.request(
+      "/team/v1/operations",
+      postJson({ workspaceId: WS, record: { operationId: "x" } }),
+    );
     expect(bad.status).toBe(400);
     const notJson = await h.request("/team/v1/operations", { method: "POST", body: "{" });
     expect(notJson.status).toBe(400);
@@ -115,7 +145,9 @@ describe("team room — operations log", () => {
     await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: op(1) }));
     await h.request("/team/v1/operations", postJson({ workspaceId: WS, record: op(2) }));
     const controller = new AbortController();
-    const res = await h.request(`/team/v1/stream?workspaceId=${WS}&afterSequence=1`, { signal: controller.signal });
+    const res = await h.request(`/team/v1/stream?workspaceId=${WS}&afterSequence=1`, {
+      signal: controller.signal,
+    });
     expect(res.headers.get("content-type")).toContain("text/event-stream");
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
@@ -134,8 +166,13 @@ describe("team room — operations log", () => {
 describe("team room — session runs", () => {
   it("upserts a SessionRun and finds it by member and by thread", async () => {
     const h = await startHarness();
-    expect((await h.request("/team/v1/session-runs", postJson(run("s-1", "seat-a", ["t-1"])))).status).toBe(200);
-    await h.request("/team/v1/session-runs", postJson({ ...run("s-1", "seat-a", ["t-1", "t_2"]), tokensOut: 999 }));
+    expect(
+      (await h.request("/team/v1/session-runs", postJson(run("s-1", "seat-a", ["t-1"])))).status,
+    ).toBe(200);
+    await h.request(
+      "/team/v1/session-runs",
+      postJson({ ...run("s-1", "seat-a", ["t-1", "t_2"]), tokensOut: 999 }),
+    );
     await h.request("/team/v1/session-runs", postJson(run("s-2", "seat-a", ["t_2x"])));
 
     const byMember = await (await h.get("/team/v1/session-runs?memberId=seat-a")).json();
@@ -150,7 +187,10 @@ describe("team room — session runs", () => {
 
   it("rejects a run with an unknown state", async () => {
     const h = await startHarness();
-    const res = await h.request("/team/v1/session-runs", postJson({ ...run("s-9", "seat-a", []), state: "hot" }));
+    const res = await h.request(
+      "/team/v1/session-runs",
+      postJson({ ...run("s-9", "seat-a", []), state: "hot" }),
+    );
     expect(res.status).toBe(400);
   });
 });
@@ -158,9 +198,16 @@ describe("team room — session runs", () => {
 describe("team room — thread summaries", () => {
   it("stores generations in order and serves the latest", async () => {
     const h = await startHarness();
-    expect((await h.request("/team/v1/thread-summaries/t-1", putJson(summary(1)))).status).toBe(201);
-    expect((await h.request("/team/v1/thread-summaries/t-1", putJson(summary(1)))).status).toBe(200);
-    expect((await h.request("/team/v1/thread-summaries/t-1", putJson(summary(2, { trigger: "wrapup" })))).status).toBe(201);
+    expect((await h.request("/team/v1/thread-summaries/t-1", putJson(summary(1)))).status).toBe(
+      201,
+    );
+    expect((await h.request("/team/v1/thread-summaries/t-1", putJson(summary(1)))).status).toBe(
+      200,
+    );
+    expect(
+      (await h.request("/team/v1/thread-summaries/t-1", putJson(summary(2, { trigger: "wrapup" }))))
+        .status,
+    ).toBe(201);
 
     const latest = await (await h.get("/team/v1/thread-summaries/t-1")).json();
     expect(latest.generation).toBe(2);
@@ -174,7 +221,10 @@ describe("team room — thread summaries", () => {
     expect(stale.status).toBe(409);
     expect((await stale.json()).code).toBe("GENERATION_STALE");
 
-    const changed = await h.request("/team/v1/thread-summaries/t-1", putJson(summary(3, { text: "different" })));
+    const changed = await h.request(
+      "/team/v1/thread-summaries/t-1",
+      putJson(summary(3, { text: "different" })),
+    );
     expect(changed.status).toBe(409);
     expect((await changed.json()).code).toBe("GENERATION_CONFLICT");
   });
@@ -182,7 +232,10 @@ describe("team room — thread summaries", () => {
   it("answers 404 when a thread has no summary, and rejects an unknown trigger", async () => {
     const h = await startHarness();
     expect((await h.get("/team/v1/thread-summaries/nothing")).status).toBe(404);
-    const bad = await h.request("/team/v1/thread-summaries/t-1", putJson(summary(1, { trigger: "daily" })));
+    const bad = await h.request(
+      "/team/v1/thread-summaries/t-1",
+      putJson(summary(1, { trigger: "daily" })),
+    );
     expect(bad.status).toBe(400);
   });
 });
@@ -197,6 +250,8 @@ describe("team room — health and routing", () => {
   it("answers 404 for an unknown team route and 405 for a wrong method", async () => {
     const h = await startHarness();
     expect((await h.get("/team/v1/nope")).status).toBe(404);
-    expect((await h.request("/team/v1/operations/head?workspaceId=x", { method: "DELETE" })).status).toBe(405);
+    expect(
+      (await h.request("/team/v1/operations/head?workspaceId=x", { method: "DELETE" })).status,
+    ).toBe(405);
   });
 });

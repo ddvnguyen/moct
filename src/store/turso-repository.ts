@@ -279,9 +279,9 @@ export class TursoRepository implements Store {
    * name records by id, which never changes).
    */
   private async migrateMemoryRecordsV9(): Promise<void> {
-    const row = (await this.conn().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'")) as
-      | Record<string, unknown>
-      | undefined;
+    const row = (await this.conn().get(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'",
+    )) as Record<string, unknown> | undefined;
     const sql = typeof row?.["sql"] === "string" ? (row["sql"] as string) : "";
     // The v9 shape names the new column and never the old NULL-only rule.
     if (!sql.includes("workspace_id IS NULL") || sql.includes("owner_workspace_id")) return;
@@ -336,8 +336,12 @@ export class TursoRepository implements Store {
        FROM team_memory_records`);
       await db.exec(`DROP TABLE team_memory_records`);
       await db.exec(`ALTER TABLE team_memory_records_v9 RENAME TO team_memory_records`);
-      await db.exec(`CREATE INDEX IF NOT EXISTS idx_team_memory_records_home ON team_memory_records(workspace_id, home_kind, home_ref, status)`);
-      await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_team_memory_records_unique_key ON team_memory_records(workspace_id, unique_key)`);
+      await db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_team_memory_records_home ON team_memory_records(workspace_id, home_kind, home_ref, status)`,
+      );
+      await db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_team_memory_records_unique_key ON team_memory_records(workspace_id, unique_key)`,
+      );
     });
   }
 
@@ -349,9 +353,9 @@ export class TursoRepository implements Store {
    * Idempotent: a table that already names the action returns after one read.
    */
   private async migrateMemoryVersionsAction(): Promise<void> {
-    const row = (await this.conn().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'")) as
-      | Record<string, unknown>
-      | undefined;
+    const row = (await this.conn().get(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'",
+    )) as Record<string, unknown> | undefined;
     const sql = typeof row?.["sql"] === "string" ? (row["sql"] as string) : "";
     if (sql.length === 0 || sql.includes("'conflicts'")) return;
     await this.lock("team-room", async () => {
@@ -387,7 +391,9 @@ export class TursoRepository implements Store {
        FROM team_memory_versions`);
       await db.exec(`DROP TABLE team_memory_versions`);
       await db.exec(`ALTER TABLE team_memory_versions_v10 RENAME TO team_memory_versions`);
-      await db.exec(`CREATE INDEX IF NOT EXISTS idx_team_memory_versions_feed ON team_memory_versions(workspace_id, type, at)`);
+      await db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_team_memory_versions_feed ON team_memory_versions(workspace_id, type, at)`,
+      );
       await db.exec(`CREATE TRIGGER IF NOT EXISTS team_memory_versions_no_delete BEFORE DELETE ON team_memory_versions BEGIN
         SELECT RAISE(ABORT, 'team_memory_versions is INSERT-ONLY');
       END`);
@@ -419,7 +425,8 @@ export class TursoRepository implements Store {
    */
   private async clearLegacyMemoryConflicts(): Promise<void> {
     const key = "migration:clear_legacy_memory_conflicts";
-    const done = async (): Promise<boolean> => Boolean(await this.conn().get("SELECT value FROM meta WHERE key=?", key));
+    const done = async (): Promise<boolean> =>
+      Boolean(await this.conn().get("SELECT value FROM meta WHERE key=?", key));
     if (await done()) return;
     await this.lock("team-room", async () => {
       // Re-check under the write lock: another process may have just run it.
@@ -436,8 +443,16 @@ export class TursoRepository implements Store {
         } catch {
           parsed = null;
         }
-        const keep = supersedes !== null && Array.isArray(parsed) && parsed.length === 1 && parsed[0] === supersedes;
-        if (!keep) await db.run("UPDATE team_memory_records SET conflicts_with = '[]' WHERE id = ?", String(row["id"]));
+        const keep =
+          supersedes !== null &&
+          Array.isArray(parsed) &&
+          parsed.length === 1 &&
+          parsed[0] === supersedes;
+        if (!keep)
+          await db.run(
+            "UPDATE team_memory_records SET conflicts_with = '[]' WHERE id = ?",
+            String(row["id"]),
+          );
       }
       await db.run("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", key, utcnowIso());
     });
@@ -476,7 +491,14 @@ export class TursoRepository implements Store {
   async getOwnerPresence(input: { workspaceId: string; now?: unknown }) {
     return this.presence.getOwnerPresence(input);
   }
-  async recordHeartbeat(input: { workspaceId: string; actorRef: string; isOwner: boolean; clientId: string; surface: string; now?: unknown }) {
+  async recordHeartbeat(input: {
+    workspaceId: string;
+    actorRef: string;
+    isOwner: boolean;
+    clientId: string;
+    surface: string;
+    now?: unknown;
+  }) {
     return this.presence.recordHeartbeat(input);
   }
 

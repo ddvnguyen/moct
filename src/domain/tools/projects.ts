@@ -23,6 +23,8 @@ import {
   pyTypeName,
   slugify,
   utcnowIso,
+  type Project,
+  type Track,
 } from "../models.js";
 import { StateError, type Store } from "../../store/store-interface.js";
 import { refuseSystemTrackWrite } from "./leader-guards.js";
@@ -183,7 +185,7 @@ export async function projectCreate(
         }
       }
     }
-    let project;
+    let project: Project;
     try {
       project = await store.createProject(
         name,
@@ -269,7 +271,7 @@ export async function trackCreate(
         hint: "it holds only the collector's own track; create a project with project_create for work",
       };
     }
-    let track;
+    let track: Track;
     try {
       track = await store.createTrack(projectId, epic, goal, repo || "", branch || "");
     } catch (exc) {
@@ -329,7 +331,7 @@ export async function trackClose(
     }
     if (!archive && !reason) reason = `delivered via ${pr}`;
     return await store.lock(`track-${trackId}`, async () => {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(trackId);
       } catch (exc) {
@@ -476,7 +478,7 @@ export async function taskAdd(
     // queue from the fetched copy, so mutating a pre-lock copy would erase a
     // concurrent writer's tasks (lost update). Same pattern as track_close.
     const outcome = await store.lock(`track-${trackId}`, async () => {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(trackId);
       } catch (exc) {
@@ -669,7 +671,7 @@ export async function taskUpdate(
     // Re-read INSIDE the lock (lost-update guard, same as task_add): the
     // track feeds saveTrack's whole-queue rewrite.
     const outcome = await store.lock(`track-${trackId}`, async () => {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(trackId);
       } catch (exc) {

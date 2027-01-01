@@ -20,6 +20,7 @@ import {
   todayUtc,
   utcnowIso,
   type SuggestionRecord,
+  type Track,
 } from "../models.js";
 import { StateError, type Store } from "../../store/store-interface.js";
 import { decisionRecord } from "./reporting.js";
@@ -472,7 +473,7 @@ export async function suggestionList(
     if (lim > 100) lim = 100;
     let allSuggestions: Record<string, unknown>[] = [];
     if (cleanTrackId) {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(cleanTrackId);
       } catch (exc) {

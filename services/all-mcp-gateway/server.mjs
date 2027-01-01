@@ -17,7 +17,10 @@ const GATE_PORT = Number(process.env.GATE_PORT || 8798);
 const GATE_HOST = process.env.GATE_HOST || "0.0.0.0";
 
 function splitList(raw) {
-  return String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 function parseClientTokens(raw) {
@@ -26,7 +29,10 @@ function parseClientTokens(raw) {
     const t = part.trim();
     if (!t) continue;
     const idx = t.indexOf(":");
-    if (idx < 0) { out.push({ token: t, label: "anon" }); continue; }
+    if (idx < 0) {
+      out.push({ token: t, label: "anon" });
+      continue;
+    }
     out.push({ token: t.slice(idx + 1), label: t.slice(0, idx) });
   }
   return out;
@@ -36,7 +42,9 @@ function parseClientTokens(raw) {
 export function readAccessConfig(env = process.env) {
   const issuer = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
   const auds = splitList(env.ACCESS_AUD);
-  const ownerEmails = new Set(splitList(env.MMX_OWNER_EMAILS || env.ALL_MCP_OWNER_EMAILS || "").map((e) => e.toLowerCase()));
+  const ownerEmails = new Set(
+    splitList(env.MMX_OWNER_EMAILS || env.ALL_MCP_OWNER_EMAILS || "").map((e) => e.toLowerCase()),
+  );
   const accessOn = Boolean(issuer && auds.length > 0);
   return { issuer, auds, ownerEmails, accessOn };
 }
@@ -65,12 +73,18 @@ function getRuntime() {
   const access = readAccessConfig(process.env);
   runtime = {
     ...access,
-    jwks: access.accessOn ? createRemoteJWKSet(new URL(`${access.issuer}/cdn-cgi/access/certs`)) : null,
-    clientTokens: parseClientTokens(process.env.MMX_CLIENT_TOKENS || process.env.ALL_MCP_CLIENT_TOKENS),
+    jwks: access.accessOn
+      ? createRemoteJWKSet(new URL(`${access.issuer}/cdn-cgi/access/certs`))
+      : null,
+    clientTokens: parseClientTokens(
+      process.env.MMX_CLIENT_TOKENS || process.env.ALL_MCP_CLIENT_TOKENS,
+    ),
   };
   return runtime;
 }
-function resetRuntime() { runtime = null; }
+function resetRuntime() {
+  runtime = null;
+}
 
 const upstream = new UpstreamManager();
 
@@ -96,10 +110,14 @@ async function validateJwt(req) {
   const cfg = getRuntime();
   if (!cfg.jwks) return { ok: false, present: true };
   try {
-    const { payload } = await jwtVerify(token, cfg.jwks, { issuer: cfg.issuer, audience: cfg.auds });
+    const { payload } = await jwtVerify(token, cfg.jwks, {
+      issuer: cfg.issuer,
+      audience: cfg.auds,
+    });
     const email = String(payload.email || "").toLowerCase();
     // Fail closed: an empty owner allow-list authorizes nobody.
-    if (cfg.ownerEmails.size === 0 || !cfg.ownerEmails.has(email)) return { ok: false, present: true };
+    if (cfg.ownerEmails.size === 0 || !cfg.ownerEmails.has(email))
+      return { ok: false, present: true };
     return { ok: true, present: true, email };
   } catch {
     return { ok: false, present: true };
@@ -132,14 +150,18 @@ async function authenticate(req, { gate = false } = {}) {
 
 // MCP server factory
 function createMcpServer() {
-  const server = new Server({ name: "all-mcp-gateway", version: VERSION }, { capabilities: { tools: {} } });
+  const server = new Server(
+    { name: "all-mcp-gateway", version: VERSION },
+    { capabilities: { tools: {} } },
+  );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
       tools: [
         {
           name: "search_tools",
-          description: "Keyword/fuzzy search over connected upstream MCP tools. Returns name, namespace, description only.",
+          description:
+            "Keyword/fuzzy search over connected upstream MCP tools. Returns name, namespace, description only.",
           inputSchema: {
             type: "object",
             properties: {
@@ -155,7 +177,11 @@ function createMcpServer() {
           inputSchema: {
             type: "object",
             properties: {
-              names: { type: "array", items: { type: "string" }, description: "Tool names (namespace_tool or tool name)" },
+              names: {
+                type: "array",
+                items: { type: "string" },
+                description: "Tool names (namespace_tool or tool name)",
+              },
             },
             required: ["names"],
             additionalProperties: false,
@@ -163,12 +189,18 @@ function createMcpServer() {
         },
         {
           name: "codemode",
-          description: "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist.",
+          description:
+            "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist.",
           inputSchema: {
             type: "object",
             properties: {
               code: { type: "string", description: "Async JS function body" },
-              store: { type: "object", description: "Persisted store values available to load(key); updates come back in result.storeWrites", additionalProperties: true },
+              store: {
+                type: "object",
+                description:
+                  "Persisted store values available to load(key); updates come back in result.storeWrites",
+                additionalProperties: true,
+              },
             },
             required: ["code"],
             additionalProperties: false,
@@ -190,15 +222,31 @@ function createMcpServer() {
     }
     if (name === "codemode") {
       const code = String(args?.code || "");
-      const store = args?.store && typeof args.store === "object" && !Array.isArray(args.store) ? args.store : undefined;
+      const store =
+        args?.store && typeof args.store === "object" && !Array.isArray(args.store)
+          ? args.store
+          : undefined;
       const sb = buildSandbox();
       try {
         const result = await runCodemode(sb, code, { store });
         await sb.close();
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       } catch (err) {
-        try { await sb.close(); } catch {}
-        return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: { kind: "sandbox", message: err?.message || String(err) } }) }], isError: true };
+        try {
+          await sb.close();
+        } catch {}
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                error: { kind: "sandbox", message: err?.message || String(err) },
+              }),
+            },
+          ],
+          isError: true,
+        };
       }
     }
     throw new Error(`unknown tool: ${name}`);
@@ -241,7 +289,10 @@ function createRequestHandler({ gate = false } = {}) {
 const httpServer = http.createServer(createRequestHandler({ gate: false }));
 const gateServer = http.createServer(createRequestHandler({ gate: true }));
 
-function loadEnvFile(envFile = process.env.ALL_MCP_ENV_FILE || "/etc/all-mcp/env", targetEnv = process.env) {
+function loadEnvFile(
+  envFile = process.env.ALL_MCP_ENV_FILE || "/etc/all-mcp/env",
+  targetEnv = process.env,
+) {
   try {
     const raw = fs.readFileSync(envFile, "utf8");
     for (const line of raw.split(/\r?\n/)) {
@@ -259,7 +310,13 @@ async function main() {
 
   loadConfig();
   watchConfig();
-  onConfigChange(async () => { try { await refreshUpstream(); } catch (e) { console.error("refresh failed:", e?.message); } });
+  onConfigChange(async () => {
+    try {
+      await refreshUpstream();
+    } catch (e) {
+      console.error("refresh failed:", e?.message);
+    }
+  });
   await refreshUpstream();
 
   httpServer.listen(PORT, HOST, () => {
@@ -287,7 +344,10 @@ async function main() {
 
 const isMain = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
 if (isMain) {
-  main().catch((err) => { console.error(err?.message || err); process.exit(1); });
+  main().catch((err) => {
+    console.error(err?.message || err);
+    process.exit(1);
+  });
 }
 
 export { createMcpServer, authenticate, validateJwt, refreshUpstream, buildSandbox };

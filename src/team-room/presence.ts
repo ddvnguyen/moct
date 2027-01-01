@@ -162,7 +162,10 @@ export class PresenceService {
     return value == null ? null : String(value);
   }
 
-  private async latestEvent(workspaceId: string, state?: PresenceState): Promise<{ state: PresenceState; occurred_at: string } | null> {
+  private async latestEvent(
+    workspaceId: string,
+    state?: PresenceState,
+  ): Promise<{ state: PresenceState; occurred_at: string } | null> {
     const sql =
       state === undefined
         ? "SELECT state, occurred_at FROM member_presence_event WHERE workspace_id = ? ORDER BY occurred_at DESC, id DESC LIMIT 1"
@@ -170,7 +173,10 @@ export class PresenceService {
     const params = state === undefined ? [workspaceId] : [workspaceId, state];
     const row = await this.db.get(sql, ...params);
     if (!row) return null;
-    return { state: String(row["state"]) as PresenceState, occurred_at: String(row["occurred_at"]) };
+    return {
+      state: String(row["state"]) as PresenceState,
+      occurred_at: String(row["occurred_at"]),
+    };
   }
 
   private async derivePresence(workspaceId: string, now: Date): Promise<PresenceResult> {
@@ -209,7 +215,6 @@ export class PresenceService {
     };
   }
 }
-
 
 // Module-level convenience wrappers are intentionally NOT provided: callers hold
 // a TeamDb-backed instance (TeamRoomStore.presence / Store.presence).
