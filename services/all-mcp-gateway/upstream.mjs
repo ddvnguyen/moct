@@ -94,7 +94,9 @@ function buildTransport(entry) {
   }
   if (transportType === "stdio") {
     if (!entry.command) throw new Error("upstream command required");
-    return new StdioTransport({ command: entry.command, args: entry.args || [], env: entry.env });
+    // StdioTransport merges entry.env over process.env by default (inheritEnv !== false),
+    // so PATH/HOME/BUN_INSTALL_CACHE_DIR survive; forward optional cwd for the child.
+    return new StdioTransport({ command: entry.command, args: entry.args || [], env: entry.env, cwd: entry.cwd });
   }
   throw new Error(`unknown transport: ${transportType}`);
 }
