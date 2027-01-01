@@ -2923,5 +2923,71 @@ else
   nfail=$((nfail+1)); echo "not ok - m726-live-wakeup-parked-ask"
 fi
 
+# M-1335: Claude 5-hour limit & (UTC) reset parsing, plus Claude cooldown fallback to Architect.
+if python3 - <<'EOF'; then
+import importlib.machinery, importlib.util, json
+loader = importlib.machinery.SourceFileLoader("s", "./orch-sweep")
+spec = importlib.util.spec_from_loader("s", loader)
+s = importlib.util.module_from_spec(spec); loader.exec_module(s)
+
+# Pin now() so date rollover is deterministic.
+T = s.parse_ts("2027-01-01T05:00:00Z")
+s.now = lambda: T
+
+# 1) 5-hour limit with (UTC) reset time -> provider_quota_limit / claude / 06:50Z
+r1 = s.classify_failure("You've hit your 5-hour limit · resets 6:50am (UTC)")
+assert r1 == ("provider_quota_limit", "claude", None, "2027-01-01T06:50:00Z"), r1
+
+# 2) session limit with 12pm (UTC) reset time -> 12:00Z (not 05:00Z ICT)
+r2 = s.classify_failure("You've hit your session limit · resets 12pm (UTC)")
+assert r2 == ("provider_quota_limit", "claude", None, "2027-01-01T12:00:00Z"), r2
+
+# 3) session limit without (UTC) stays ICT (12pm ICT == 05:00Z)
+T_ict = s.parse_ts("2027-01-01T01:00:00Z")
+s.now = lambda: T_ict
+r3 = s.classify_failure("You've hit your session limit · resets 12pm")
+assert r3 == ("provider_quota_limit", "claude", None, "2027-01-01T05:00:00Z"), r3
+
+# 4) DEFAULT_LEDGER includes CLAUDE_ARC_ID in the claude row
+dl_map = s.ledger_row_agents(s.DEFAULT_LEDGER)
+assert dl_map.get(s.CLAUDE_ARC_ID, {}).get("account") == "claude", dl_map.get(s.CLAUDE_ARC_ID)
+
+# 5) With Claude cooling in quota_ledger, dry-run ping_leader & notify_leader fall back to Architect
+cooling_ledger = {
+    "rows": [
+        {"account": "claude", "tier": "manager", "agents": [s.CLAUDE_ARC_ID],
+         "state": "cooling", "cooldown_until": "2027-01-01T06:50:00Z", "last_signal": "r1"},
+    ]
+}
+agent_row = s.ledger_row_agents(cooling_ledger)
+roster = {
+    s.CLAUDE_ARC_ID: {"name": "Claude Arc", "status": "idle"},
+    s.ARCHITECT_ROLE_ID: {"name": "Architect", "status": "idle", "subtype": "role"},
+}
+q = {"owner_asks": [{"cluster": "c1", "cards": ["M-1335"]}],
+     "decisions": [], "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
+assert s.pick_escalation_agent(q, T, agent_row, names=roster) == s.ARCHITECT_ROLE_ID
+
+s.sh = lambda args, timeout=90: (0, "[]", "")
+s.card_wakeups = lambda cid: []
+issues = [{"id": "epic", "identifier": s.LEADER_CARD, "status": "in_progress"}]
+ping = s.ping_leader(q, issues, T, False, agent_row, roster)
+assert ping.get("agent") == s.ARCHITECT_ROLE_ID, ping
+assert ping.get("agent") != s.CLAUDE_ARC_ID, ping
+
+n = s.notify_leader("epic", "test", T, agent_row, roster, card=s.LEADER_CARD)
+assert n.get("agent") == s.ARCHITECT_ROLE_ID, n
+# 6) the reset is anchored at the failure: no next-day roll for an old failure
+s.now = lambda: s.parse_ts("2027-01-01T17:00:00Z")
+old = s.classify_failure("You've hit your session limit · resets 12pm (UTC)",
+                         at=s.parse_ts("2027-01-01T11:10:00Z"))
+assert old[3] == "2027-01-01T12:00:00Z", old
+print("PASS M-1335 Claude 5-hour limit, UTC reset parsing, and cooldown fallback to Architect")
+EOF
+  npass=$((npass+1)); echo "ok - m1335-claude-5h-utc-and-cooldown-fallback"
+else
+  nfail=$((nfail+1)); echo "not ok - m1335-claude-5h-utc-and-cooldown-fallback"
+fi
+
 echo "# passed=$npass failed=$nfail"
 [ "$nfail" -eq 0 ]

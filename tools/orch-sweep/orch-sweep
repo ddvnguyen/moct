@@ -331,7 +331,7 @@ def until_iso(minutes=None, until=None):
 
 
 # ------------------------------------------------------- failure classifier
-RESET_RE = re.compile(r"weekly limit|session limit", re.I)
+RESET_RE = re.compile(r"weekly limit|session limit|\b\d+-hour limit", re.I)
 RESET_TIME_RE = re.compile(r"resets?\s+(\d{1,2}(?::\d{2})?)\s*(am|pm)", re.I)
 MODEL_NOT_FOUND_RE = re.compile(
     r"model[_\s-]*not[_\s-]*found|unknown\s+model|model\b.{0,40}\bdeprecated"
@@ -341,9 +341,10 @@ MODEL_NOT_FOUND_RE = re.compile(
 )
 
 
-def classify_failure(err):
+def classify_failure(err, at=None):
     """-> (class, account_hint, cooldown_minutes or None, cooldown_until_iso or None)
-    Only classes in CONFIRMED signals produce cooldowns. Return (None,..) for no error."""
+    Only classes in CONFIRMED signals produce cooldowns. Return (None,..) for no error.
+    `at` is when the run failed: a clock-time reset means the first one after it."""
     if not err:
         return None, None, None, None
     e = err.strip()
@@ -369,8 +370,10 @@ def classify_failure(err):
             tmp = mt.group(1)
             if ":" in tmp:
                 mm = int(tmp.split(":")[1])
-            cand = now().astimezone(ICT).replace(hour=hh, minute=mm, second=0)
-            if cand <= now().astimezone(ICT):
+            tz = timezone.utc if re.search(r"\(UTC\)", e, re.I) else ICT
+            base = (at or now()).astimezone(tz)
+            cand = base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if cand <= base:
                 cand += timedelta(days=1)
             cand = cand.astimezone(timezone.utc)
             reset_until = cand.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1924,7 +1927,7 @@ DEFAULT_LEDGER = {
          "agents": ["81abd36c-d925-4cf1-a701-08a80dee99e6", "23cdae17-72b6-4c7f-a561-8c190808d201"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "weekly cap; burst order Terra then Luna"},
-        {"account": "claude", "tier": "manager", "agents": ["7895c8ca-aed6-461e-9fea-a115b2681872"],
+        {"account": "claude", "tier": "manager", "agents": [CLAUDE_ARC_ID, "7895c8ca-aed6-461e-9fea-a115b2681872"],
          "state": "ok", "cooldown_until": None, "last_signal": None,
          "note": "daily cap 20% of weekly; reset times in failure text"},
         {"account": "pi-beam-free", "tier": "tick", "agents": [TICK_AGENT],
@@ -2277,7 +2280,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
                 lease_expired = True
         fcs, fa, cmins, c_until = (None, None, None, None)
         if newest_failed:
-            fcs, fa, cmins, c_until = classify_failure(newest_failed.get("error"))
+            fcs, fa, cmins, c_until = classify_failure(
+                newest_failed.get("error"),
+                at=parse_ts(newest_failed.get("completed_at") or newest_failed.get("created_at")))
         last_failed = newest_failed  # entry + cooldown candidates use the newest run only
         fc = fcs
         wakeups = card_wakeups(i["id"])
@@ -2356,7 +2361,9 @@ def sweep(ledger, names, all_prs, apply_cooldown, max_cards, max_runs_err_len=26
         checked += 1
 
         # collect confirmed quota signals -> cooldown candidates
-        if fc in ("provider_quota_limit", "provider_rate_limit") and fa:
+        # M-1335: a reset that already passed is history, not a cooldown signal.
+        if (fc in ("provider_quota_limit", "provider_rate_limit") and fa
+                and not (c_until and parse_ts(c_until) <= t_start)):
             sig = sig_detections.setdefault(fa, {"signal_runs": [], "cooldown_until": c_until, "minutes": cmins})
             if last_failed and c_until:
                 sig["signal_runs"].append({"card": key, "agent": i.get("assignee_id"),
@@ -4808,6 +4815,11 @@ def pick_escalation_agent(queue, t, agent_row, escalation_route_fn=None, names=N
         if (_is_active(INCOMPLETE_LEADER_ID)
                 and row_state(agent_row.get(INCOMPLETE_LEADER_ID) or {}, t) != "cooling"):
             return INCOMPLETE_LEADER_ID
+    # M-1335: when Claude Arc is cooling in quota_ledger, fall back to Architect
+    # instead of returning None or waking the cooling Claude account.
+    if (_is_active(ARCHITECT_ROLE_ID)
+            and row_state(agent_row.get(ARCHITECT_ROLE_ID) or {}, t) != "cooling"):
+        return ARCHITECT_ROLE_ID
     return None
 
 
@@ -4830,7 +4842,10 @@ def ping_leader(queue, issues, t, apply, agent_row, names,
     # M-86 role-guard 2026-12-25 (defense in depth): the platform rejects
     # wakeups targeting Roles; never arm one. Redirect to Claude Arc.
     _li = (names or {}).get(lead) if isinstance(names, dict) else None
-    if isinstance(_li, dict) and _li.get("subtype") == "role":
+    # M-1335: architect-tier targets go by mention, never wakeup create, so
+    # they are not redirected (that sent the queue back to a cooling Claude Arc).
+    if (isinstance(_li, dict) and _li.get("subtype") == "role"
+            and not is_architect_target(lead)):
         lead = INCOMPLETE_LEADER_ID
         ping["redirected_role_to_agent"] = True
     ping["agent"] = lead

@@ -1,7 +1,7 @@
 /**
  * M-268/M-328/M-391/M-392/M-393/M-588/M-650/M-652/M-657/M-670/M-676/M-704/
  * M-705/M-717/M-720/M-726 + M-927: the sweep ships a seeded, offline bash test
- * (TAP-style, 123 cases) and an M-927 Python regression suite (26 cases).
+ * (TAP-style, 124 cases) and an M-927 Python regression suite (26 cases).
  * CI's only test door is `pnpm test` (vitest), so this wrapper keeps both
  * inside the existing gate without touching `.github/workflows/ci.yml`.
  */
@@ -22,7 +22,7 @@ describe("orch-sweep", () => {
       encoding: "utf8",
       timeout: 120_000,
     });
-    expect(out).toContain("# passed=123 failed=0");
+    expect(out).toContain("# passed=124 failed=0");
   }, 30_000);
 
   it("passes its M-927 regression checks", () => {
