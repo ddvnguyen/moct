@@ -14,15 +14,15 @@ name: moct-x-deploy
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'package.json', 'pnpm-lock.yaml', 'scripts/deploy/**']
+    paths: ["src/**", "tests/**", "package.json", "pnpm-lock.yaml", "scripts/deploy/**"]
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Commit sha to deploy (default: the ref you run from)'
+        description: "Commit sha to deploy (default: the ref you run from)"
         required: false
         type: string
       ref:
-        description: 'Branch or tag to deploy (e.g. integration, snapshot/20Oct26). Default: the ref you run from.'
+        description: "Branch or tag to deploy (e.g. integration, snapshot/20Oct26). Default: the ref you run from."
         required: false
         type: string
 
@@ -41,7 +41,7 @@ jobs:
       npm_config_store_dir: /mnt/workspace/pnpm-store
       npm_config_package_import_method: hardlink
       SERVICE: moct-x
-      PORT: '8210'
+      PORT: "8210"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

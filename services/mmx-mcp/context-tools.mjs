@@ -15,22 +15,37 @@ async function ctxGet(path) {
   try {
     res = await fetch(base + path, {
       method: "GET",
-      headers: { Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`, "X-Workspace-ID": currentWorkspaceId(), Accept: "application/json" },
+      headers: {
+        Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`,
+        "X-Workspace-ID": currentWorkspaceId(),
+        Accept: "application/json",
+      },
       signal: AbortSignal.timeout(CTX_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new MulticaError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new MulticaError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   const text = await res.text();
   if (!res.ok) {
     let msg = text.slice(0, 300);
-    try { msg = JSON.parse(text).error || JSON.parse(text).message || msg; } catch { /* not json */ }
+    try {
+      msg = JSON.parse(text).error || JSON.parse(text).message || msg;
+    } catch {
+      /* not json */
+    }
     throw new MulticaError(`Multica returned HTTP ${res.status} for GET ${path}: ${msg}`);
   }
   return text.trim() ? JSON.parse(text) : {};
 }
 
-const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+const schema = (properties, required = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
 const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
 
@@ -39,8 +54,14 @@ export const CONTEXT_TOOLS = [
     def: {
       name: "context_summary_candidates",
       title: "Context summary candidates",
-      description: "List issues that are candidates for an M-1060 context digest (enough comments/chars, recently active). Read only.",
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description:
+        "List issues that are candidates for an M-1060 context digest (enough comments/chars, recently active). Read only.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: schema({
         min_comments: int("Min comments (default 8)."),
         min_chars: int("Min chars (default 12000)."),
@@ -56,7 +77,9 @@ export const CONTEXT_TOOLS = [
       if (a?.limit) qs.set("limit", String(a.limit));
       const q = qs.toString();
       const ws = currentWorkspaceId();
-      const data = await ctxGet(`/api/workspaces/${enc(ws)}/mmx/context-summaries/candidates${q ? "?" + q : ""}`);
+      const data = await ctxGet(
+        `/api/workspaces/${enc(ws)}/mmx/context-summaries/candidates${q ? "?" + q : ""}`,
+      );
       // MCP structuredContent requires a JSON object (record), not a bare array (-32602).
       if (Array.isArray(data)) return { candidates: data, total: data.length };
       return data;
@@ -66,14 +89,25 @@ export const CONTEXT_TOOLS = [
     def: {
       name: "context_summary_get",
       title: "Get context summary",
-      description: "Read an issue's M-1060 context digest (scope_type=issue, scope_id=issue UUID). Read only.",
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      inputSchema: schema({ scope_type: str("Scope type (issue)."), scope_id: str("Issue UUID.") }, ["scope_id"]),
+      description:
+        "Read an issue's M-1060 context digest (scope_type=issue, scope_id=issue UUID). Read only.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: schema(
+        { scope_type: str("Scope type (issue)."), scope_id: str("Issue UUID.") },
+        ["scope_id"],
+      ),
     },
     async run(a) {
       const scopeType = a?.scope_type || "issue";
       const ws = currentWorkspaceId();
-      const data = await ctxGet(`/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`);
+      const data = await ctxGet(
+        `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`,
+      );
       return data;
     },
   },
@@ -81,8 +115,14 @@ export const CONTEXT_TOOLS = [
     def: {
       name: "context_summary_put",
       title: "Put context summary",
-      description: "Create or replace an issue's M-1060 context digest. Recorded as the Claude Arc agent (management role required).",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description:
+        "Create or replace an issue's M-1060 context digest. Recorded as the Claude Arc agent (management role required).",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: schema(
         {
           scope_type: str("Scope type (issue)."),
@@ -106,7 +146,11 @@ export const CONTEXT_TOOLS = [
         source_count: a.source_count || 0,
         model: a.model,
       };
-      const text = await writeApi("PUT", `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`, payload);
+      const text = await writeApi(
+        "PUT",
+        `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`,
+        payload,
+      );
       return text;
     },
   },
@@ -114,14 +158,26 @@ export const CONTEXT_TOOLS = [
     def: {
       name: "context_summary_delete",
       title: "Delete context summary",
-      description: "Invalidate (delete) an issue's M-1060 context digest. Recorded as the Claude Arc agent (management role required).",
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      inputSchema: schema({ scope_type: str("Scope type (issue)."), scope_id: str("Issue UUID.") }, ["scope_id"]),
+      description:
+        "Invalidate (delete) an issue's M-1060 context digest. Recorded as the Claude Arc agent (management role required).",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: schema(
+        { scope_type: str("Scope type (issue)."), scope_id: str("Issue UUID.") },
+        ["scope_id"],
+      ),
     },
     async run(a) {
       const scopeType = a?.scope_type || "issue";
       const ws = currentWorkspaceId();
-      await writeApi("DELETE", `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`);
+      await writeApi(
+        "DELETE",
+        `/api/workspaces/${enc(ws)}/mmx/context-summaries/${enc(scopeType)}/${enc(a.scope_id)}`,
+      );
       return { ok: true };
     },
   },

@@ -26,7 +26,14 @@ test("search namespace filter", () => {
 });
 
 test("describeTools returns schemas", () => {
-  const t = [{ name: "createScreen", namespace: "stitch", description: "d", inputSchema: { type: "object" } }];
+  const t = [
+    {
+      name: "createScreen",
+      namespace: "stitch",
+      description: "d",
+      inputSchema: { type: "object" },
+    },
+  ];
   const r = describeTools(t, ["createScreen"]);
   assert.equal(r.length, 1);
   assert.equal(r[0].inputSchema.type, "object");

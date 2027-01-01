@@ -17,7 +17,11 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ListToolsRequestSchema, CallToolRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ListToolsRequestSchema,
+  CallToolRequestSchema,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
 import { parseClientTokens, bearerClient } from "./auth.mjs";
@@ -30,7 +34,12 @@ import * as basalt from "./basalt.mjs";
 import * as admin from "./admin.mjs";
 import * as rsiTools from "./rsi-tools.mjs";
 import { iconFile, iconEntries } from "./icons.mjs";
-import { withWorkspace, resolveWorkspace, WorkspaceError, gatewayUrlProblem } from "./workspaces.mjs";
+import {
+  withWorkspace,
+  resolveWorkspace,
+  WorkspaceError,
+  gatewayUrlProblem,
+} from "./workspaces.mjs";
 
 const VERSION = "0.3.0";
 const { cfg } = status;
@@ -43,13 +52,23 @@ const MULTICA_BIN = process.env.MULTICA_BIN || "multica";
 // Cf-Access-Jwt-Assertion. ACCESS_AUD may list several comma-separated tags so
 // the legacy host and the path-hosted app can both front this process.
 const ACCESS_ISSUER = (process.env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
-const ACCESS_AUDS = (process.env.ACCESS_AUD || "").split(",").map((s) => s.trim()).filter(Boolean);
+const ACCESS_AUDS = (process.env.ACCESS_AUD || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 const ACCESS_ON = Boolean(ACCESS_ISSUER && ACCESS_AUDS.length);
-const jwks = ACCESS_ON ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/access/certs`)) : null;
+const jwks = ACCESS_ON
+  ? createRemoteJWKSet(new URL(`${ACCESS_ISSUER}/cdn-cgi/access/certs`))
+  : null;
 // Tailnet clients that cannot do Access sign-in send their own bearer token. Public
 // requests never get this far without Access, which the edge enforces.
 const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
-const OWNER_EMAILS = new Set((process.env.MMX_OWNER_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
+const OWNER_EMAILS = new Set(
+  (process.env.MMX_OWNER_EMAILS || "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+);
 const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
 const HOME_WS = process.env.MULTICA_WORKSPACE_ID || "";
@@ -65,11 +84,19 @@ if (!cfg.url || !cfg.token || !cfg.workspace) {
 }
 // This server can write as the token's owner, so never listen beyond loopback
 // without sign-in checks, and reject a half-set Access config.
-if (Boolean(ACCESS_ISSUER) !== Boolean(ACCESS_AUDS.length) || (!ACCESS_ON && !["127.0.0.1", "::1", "localhost"].includes(HOST))) {
-  console.error("ACCESS_TEAM_DOMAIN and ACCESS_AUD must both be set (required unless HOST is loopback)");
+if (
+  Boolean(ACCESS_ISSUER) !== Boolean(ACCESS_AUDS.length) ||
+  (!ACCESS_ON && !["127.0.0.1", "::1", "localhost"].includes(HOST))
+) {
+  console.error(
+    "ACCESS_TEAM_DOMAIN and ACCESS_AUD must both be set (required unless HOST is loopback)",
+  );
   process.exit(1);
 }
-if (writes.writeIdentityProblem()) console.error(`warning: ${writes.writeIdentityProblem()} (reads still work; writes will fail, never fall back to the owner token)`);
+if (writes.writeIdentityProblem())
+  console.error(
+    `warning: ${writes.writeIdentityProblem()} (reads still work; writes will fail, never fall back to the owner token)`,
+  );
 if (MOCT_ENABLED && !process.env.MOCT_EXPERT_ID) {
   console.error("MOCT_EXPERT_ID (multica:agent:<uuid>) must be set when MOCT_BASE_URL is set");
   process.exit(1);
@@ -77,52 +104,116 @@ if (MOCT_ENABLED && !process.env.MOCT_EXPERT_ID) {
 
 // ---- Status tools (local) ----------------------------------------------------
 
-const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const obj = (properties = {}, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+const RO = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const obj = (properties = {}, required = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
 
 const STATUS_TOOLS = [
   {
-    def: { name: "status_summary", title: "MMX status summary", description: "One-call overview: machines online, working agents, open task counts, active runs. Read only.", inputSchema: obj(), annotations: RO },
+    def: {
+      name: "status_summary",
+      title: "MMX status summary",
+      description:
+        "One-call overview: machines online, working agents, open task counts, active runs. Read only.",
+      inputSchema: obj(),
+      annotations: RO,
+    },
     run: () => status.statusSummary(),
   },
   {
     def: {
-      name: "machines", title: "Machines online", description: "Machines (daemon hosts) and their agent runtimes, with online status and last-seen time. Read only.",
-      inputSchema: obj({ include_offline: { type: "boolean", description: "Include offline machines (default true)" } }), annotations: RO,
+      name: "machines",
+      title: "Machines online",
+      description:
+        "Machines (daemon hosts) and their agent runtimes, with online status and last-seen time. Read only.",
+      inputSchema: obj({
+        include_offline: {
+          type: "boolean",
+          description: "Include offline machines (default true)",
+        },
+      }),
+      annotations: RO,
     },
     run: (a) => status.machines(a),
   },
   {
     def: {
-      name: "agents", title: "Agents", description: "Agents with status (idle/working), model, and the runtime/machine each is bound to. Read only.",
-      inputSchema: obj({ include_archived: { type: "boolean", description: "Include archived agents (default false)" } }), annotations: RO,
+      name: "agents",
+      title: "Agents",
+      description:
+        "Agents with status (idle/working), model, and the runtime/machine each is bound to. Read only.",
+      inputSchema: obj({
+        include_archived: {
+          type: "boolean",
+          description: "Include archived agents (default false)",
+        },
+      }),
+      annotations: RO,
     },
     run: (a) => status.agents(a),
   },
   {
     def: {
-      name: "open_tasks", title: "Open tasks", description: "Open issues (not done/cancelled), most recently active first, with counts per status category. Read only.",
+      name: "open_tasks",
+      title: "Open tasks",
+      description:
+        "Open issues (not done/cancelled), most recently active first, with counts per status category. Read only.",
       inputSchema: obj({
-        category: { type: "string", enum: status.OPEN_CATEGORIES, description: "Only this status category" },
+        category: {
+          type: "string",
+          enum: status.OPEN_CATEGORIES,
+          description: "Only this status category",
+        },
         project: { type: "string", description: "Project title contains this text" },
         assignee: { type: "string", description: "Assignee name contains this text" },
-        limit: { type: "integer", minimum: 1, maximum: 500, description: "Max issues to list (default 50)" },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 500,
+          description: "Max issues to list (default 50)",
+        },
       }),
       annotations: RO,
     },
     run: (a) => status.openTasks(a),
   },
   {
-    def: { name: "active_runs", title: "Active runs", description: "Agent runs that are running or queued right now, with agent, issue and machine. Read only.", inputSchema: obj(), annotations: RO },
+    def: {
+      name: "active_runs",
+      title: "Active runs",
+      description:
+        "Agent runs that are running or queued right now, with agent, issue and machine. Read only.",
+      inputSchema: obj(),
+      annotations: RO,
+    },
     run: () => status.activeRuns(),
   },
   {
     def: {
-      name: "task_usage", title: "Token use for a task", description: "Token use for one issue (e.g. M-1117): totals, plus per-run tokens for its 15 most recent runs. Read only.",
+      name: "task_usage",
+      title: "Token use for a task",
+      description:
+        "Token use for one issue (e.g. M-1117): totals, plus per-run tokens for its 15 most recent runs. Read only.",
       inputSchema: obj(
         {
-          issue: { type: "string", pattern: "^[A-Za-z0-9-]+$", description: "Issue identifier like M-1117, or issue UUID" },
-          include_runs: { type: "boolean", description: "Include per-run breakdown (default true)" },
+          issue: {
+            type: "string",
+            pattern: "^[A-Za-z0-9-]+$",
+            description: "Issue identifier like M-1117, or issue UUID",
+          },
+          include_runs: {
+            type: "boolean",
+            description: "Include per-run breakdown (default true)",
+          },
         },
         ["issue"],
       ),
@@ -148,11 +239,15 @@ class Upstream {
     if (!this.connecting) {
       this.connecting = (async () => {
         const c = new Client({ name: "mmx-mcp", version: VERSION });
-        c.onclose = () => { if (this.client === c) this.client = null; };
+        c.onclose = () => {
+          if (this.client === c) this.client = null;
+        };
         await c.connect(this.makeTransport());
         this.client = c;
         return c;
-      })().finally(() => { this.connecting = null; });
+      })().finally(() => {
+        this.connecting = null;
+      });
     }
     return this.connecting;
   }
@@ -188,7 +283,10 @@ class Upstream {
         if (connectionFailed) this.reset();
         // A write that was sent may have been applied: never send it twice.
         if (attempt === 0 && connectionFailed && (readOnly || !sent)) continue;
-        return { content: [{ type: "text", text: `${this.name} upstream error: ${err.message}` }], isError: true };
+        return {
+          content: [{ type: "text", text: `${this.name} upstream error: ${err.message}` }],
+          isError: true,
+        };
       }
     }
   }
@@ -197,7 +295,10 @@ class Upstream {
 const upstreams = [
   new Upstream(
     "multica",
-    () => new StreamableHTTPClientTransport(new URL(MULTICA_MCP_URL), { requestInit: { headers: { Authorization: `Bearer ${cfg.token}` } } }),
+    () =>
+      new StreamableHTTPClientTransport(new URL(MULTICA_MCP_URL), {
+        requestInit: { headers: { Authorization: `Bearer ${cfg.token}` } },
+      }),
   ),
 ];
 // MOCT tools are served from one `multica moct-mcp` stdio process per workspace
@@ -214,11 +315,16 @@ const MOCT_EXPERTS = (() => {
   try {
     const obj = JSON.parse(raw);
     if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      for (const [k, v] of Object.entries(obj)) if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), expertRef(v.trim()));
+      for (const [k, v] of Object.entries(obj))
+        if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), expertRef(v.trim()));
       return map;
     }
-  } catch { /* fall through to the warning */ }
-  console.error("warning: MOCT_EXPERT_IDS must be a JSON object (workspace slug|id -> multica:agent:<uuid>); ignored");
+  } catch {
+    /* fall through to the warning */
+  }
+  console.error(
+    "warning: MOCT_EXPERT_IDS must be a JSON object (workspace slug|id -> multica:agent:<uuid>); ignored",
+  );
   return map;
 })();
 
@@ -234,16 +340,25 @@ const MOCT_TEAM_TOKENS = (() => {
   try {
     const obj = JSON.parse(raw);
     if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      for (const [k, v] of Object.entries(obj)) if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), v.trim());
+      for (const [k, v] of Object.entries(obj))
+        if (typeof v === "string" && v.trim()) map.set(k.toLowerCase(), v.trim());
       return map;
     }
-  } catch { /* fall through to the warning */ }
-  console.error("warning: MOCT_TEAM_TOKENS must be a JSON object (workspace slug|id -> token); ignored");
+  } catch {
+    /* fall through to the warning */
+  }
+  console.error(
+    "warning: MOCT_TEAM_TOKENS must be a JSON object (workspace slug|id -> token); ignored",
+  );
   return map;
 })();
 function moctTeamToken(ws) {
   if (!ws) return process.env.MOCT_TEAM_TOKEN || "";
-  return MOCT_TEAM_TOKENS.get(String(ws.id || "").toLowerCase()) || MOCT_TEAM_TOKENS.get(String(ws.slug || "").toLowerCase()) || "";
+  return (
+    MOCT_TEAM_TOKENS.get(String(ws.id || "").toLowerCase()) ||
+    MOCT_TEAM_TOKENS.get(String(ws.slug || "").toLowerCase()) ||
+    ""
+  );
 }
 
 function moctTransport(workspaceId, expertId, teamToken) {
@@ -252,14 +367,25 @@ function moctTransport(workspaceId, expertId, teamToken) {
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     HOME: process.env.HOME || process.cwd(),
     MOCT_BASE_URL: process.env.MOCT_BASE_URL,
-    MOCT_WORKSPACE_ID: workspaceId ? `multica:ws:${workspaceId}` : process.env.MOCT_WORKSPACE_ID || `multica:ws:${cfg.workspace}`,
+    MOCT_WORKSPACE_ID: workspaceId
+      ? `multica:ws:${workspaceId}`
+      : process.env.MOCT_WORKSPACE_ID || `multica:ws:${cfg.workspace}`,
     MOCT_EXPERT_ID: expertId || process.env.MOCT_EXPERT_ID,
     ...(teamToken ? { MOCT_TEAM_TOKEN: teamToken } : {}),
-    ...(home && process.env.MOCT_READ_EXPERT_ID ? { MOCT_READ_EXPERT_ID: process.env.MOCT_READ_EXPERT_ID } : {}),
+    ...(home && process.env.MOCT_READ_EXPERT_ID
+      ? { MOCT_READ_EXPERT_ID: process.env.MOCT_READ_EXPERT_ID }
+      : {}),
     ...(home && process.env.MOCT_TASK_REF ? { MOCT_TASK_REF: process.env.MOCT_TASK_REF } : {}),
-    ...(home && process.env.MOCT_CHANNEL_REF ? { MOCT_CHANNEL_REF: process.env.MOCT_CHANNEL_REF } : {}),
+    ...(home && process.env.MOCT_CHANNEL_REF
+      ? { MOCT_CHANNEL_REF: process.env.MOCT_CHANNEL_REF }
+      : {}),
   };
-  return new StdioClientTransport({ command: MULTICA_BIN, args: ["moct-mcp"], env, stderr: "inherit" });
+  return new StdioClientTransport({
+    command: MULTICA_BIN,
+    args: ["moct-mcp"],
+    env,
+    stderr: "inherit",
+  });
 }
 
 let moctHome = null;
@@ -267,7 +393,10 @@ const moctByWs = new Map();
 if (MOCT_ENABLED) {
   moctHome = new Upstream("moct", () => moctTransport(undefined, undefined, moctTeamToken()));
   upstreams.push(moctHome);
-  if (!process.env.MOCT_TEAM_TOKEN) console.error("warning: MOCT_TEAM_TOKEN is unset; MOCT reads work, memory writes will fail with 401");
+  if (!process.env.MOCT_TEAM_TOKEN)
+    console.error(
+      "warning: MOCT_TEAM_TOKEN is unset; MOCT reads work, memory writes will fail with 401",
+    );
 }
 
 // The MOCT upstream for a workspace: home keeps the shared home process; any
@@ -278,7 +407,10 @@ function moctFor(ws) {
   if (id === HOME_WS) return moctHome;
   let u = moctByWs.get(id);
   if (!u) {
-    const expert = MOCT_EXPERTS.get(String(id).toLowerCase()) || MOCT_EXPERTS.get(String(ws.slug || "").toLowerCase()) || process.env.MOCT_EXPERT_ID;
+    const expert =
+      MOCT_EXPERTS.get(String(id).toLowerCase()) ||
+      MOCT_EXPERTS.get(String(ws.slug || "").toLowerCase()) ||
+      process.env.MOCT_EXPERT_ID;
     u = new Upstream(`moct:${ws.slug || id}`, () => moctTransport(id, expert, moctTeamToken(ws)));
     moctByWs.set(id, u);
   }
@@ -288,23 +420,73 @@ function moctFor(ws) {
 // tool name -> handler; status tools win name clashes, then upstream order.
 const WS_ARG = {
   type: "string",
-  description: "Workspace slug, id or name (see the `workspaces` tool). Default: the server's home workspace.",
+  description:
+    "Workspace slug, id or name (see the `workspaces` tool). Default: the server's home workspace.",
 };
 // Status, write and thread tools act on one workspace per call.
-const withWsArg = (t) => ({ ...t, def: { ...t.def, inputSchema: { ...t.def.inputSchema, properties: { ...t.def.inputSchema.properties, workspace: WS_ARG } } } });
+const withWsArg = (t) => ({
+  ...t,
+  def: {
+    ...t.def,
+    inputSchema: {
+      ...t.def.inputSchema,
+      properties: { ...t.def.inputSchema.properties, workspace: WS_ARG },
+    },
+  },
+});
 
 async function toolTable() {
   const table = new Map();
-  for (const t of wsTools.WORKSPACE_TOOLS) table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
-  for (const t0 of STATUS_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of basalt.BASALT_TOOLS) { table.set(t0.def.name, { def: t0.def, call: async (a) => { try { const data = await t0.run(a); return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data }; } catch (err) { return { content: [{ type: "text", text: `internal error: ${err.message}` }], isError: true }; } } }); }
+  for (const t of wsTools.WORKSPACE_TOOLS)
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  for (const t0 of STATUS_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of basalt.BASALT_TOOLS) {
+    table.set(t0.def.name, {
+      def: t0.def,
+      call: async (a) => {
+        try {
+          const data = await t0.run(a);
+          return {
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            structuredContent: data,
+          };
+        } catch (err) {
+          return {
+            content: [{ type: "text", text: `internal error: ${err.message}` }],
+            isError: true,
+          };
+        }
+      },
+    });
+  }
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
-  for (const t0 of writes.WRITE_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of threads.THREAD_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of contextTools.CONTEXT_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of control.CONTROL_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of admin.ADMIN_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
-  for (const t0 of rsiTools.RSI_TOOLS) { const t = withWsArg(t0); table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) }); }
+  for (const t0 of writes.WRITE_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of threads.THREAD_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of contextTools.CONTEXT_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of control.CONTROL_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of admin.ADMIN_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
+  for (const t0 of rsiTools.RSI_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
+  }
   for (const [u, tools] of lists) {
     for (const def of tools) {
       if (table.has(def.name)) continue;
@@ -323,7 +505,16 @@ async function toolTable() {
             try {
               const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
               const target = moctFor(ws);
-              if (!target) return { content: [{ type: "text", text: "MOCT tools are not configured on this server (MOCT_BASE_URL is unset)" }], isError: true };
+              if (!target)
+                return {
+                  content: [
+                    {
+                      type: "text",
+                      text: "MOCT tools are not configured on this server (MOCT_BASE_URL is unset)",
+                    },
+                  ],
+                  isError: true,
+                };
               return target.callTool(def.name, rest, def.annotations?.readOnlyHint === true);
             } catch (err) {
               return { content: [{ type: "text", text: err.message }], isError: true };
@@ -355,11 +546,21 @@ async function toolTable() {
 async function runLocal(t, args) {
   try {
     const { workspace, ...rest } = args || {};
-    const data = t.def.name === "workspaces" ? await t.run(rest) : await withWorkspace(workspace, () => t.run(rest));
-    return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
+    const data =
+      t.def.name === "workspaces"
+        ? await t.run(rest)
+        : await withWorkspace(workspace, () => t.run(rest));
+    return {
+      content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      structuredContent: data,
+    };
   } catch (err) {
     const msg =
-      err instanceof status.MulticaError || err instanceof writes.WriteError || err instanceof WorkspaceError || err instanceof control.ControlError || err instanceof admin.AdminError
+      err instanceof status.MulticaError ||
+      err instanceof writes.WriteError ||
+      err instanceof WorkspaceError ||
+      err instanceof control.ControlError ||
+      err instanceof admin.AdminError
         ? err.message
         : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
@@ -379,10 +580,16 @@ function buildServer() {
         "Multica writes (create_issue, update_issue, add_comment, create_doc, edit_doc) and run-control actions are recorded as the Claude Arc agent, not the owner; commenting on, assigning or moving an agent's issue can start an agent run. Thread tools (thread_list, thread_read, thread_post) read and post in the Workspace and Project threads; a thread post is recorded as Claude Arc and never starts an agent run. Start with status_summary.",
     },
   );
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...(await toolTable()).values()].map((t) => t.def) }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [...(await toolTable()).values()].map((t) => t.def),
+  }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const t = (await toolTable()).get(req.params.name);
-    if (!t) return { content: [{ type: "text", text: `unknown tool: ${req.params.name}` }], isError: true };
+    if (!t)
+      return {
+        content: [{ type: "text", text: `unknown tool: ${req.params.name}` }],
+        isError: true,
+      };
     return t.call(req.params.arguments || {});
   });
   return server;
@@ -402,13 +609,16 @@ async function readJson(req) {
 }
 
 const rpcError = (res, status, code, message) =>
-  res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
+  res
+    .writeHead(status, { "content-type": "application/json" })
+    .end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 
 const httpServer = http.createServer(async (req, res) => {
   // The public path is /mmx/mcp on multica.ddvnguyen.com; the legacy host
   // mmx-mcp.ddvnguyen.com reaches the same process at /mcp without a prefix.
   const { pathname: rawPath } = new URL(req.url, "http://x");
-  const pathname = rawPath === "/mmx" || rawPath.startsWith("/mmx/") ? rawPath.slice(4) || "/" : rawPath;
+  const pathname =
+    rawPath === "/mmx" || rawPath.startsWith("/mmx/") ? rawPath.slice(4) || "/" : rawPath;
   if (pathname === "/healthz") {
     res.writeHead(200, { "content-type": "text/plain" }).end("ok");
     return;
@@ -439,8 +649,17 @@ const httpServer = http.createServer(async (req, res) => {
   if (AUTH_ON && !bearerClient(req.headers.authorization, CLIENT_TOKENS)) {
     try {
       if (!ACCESS_ON) throw new Error("Access is off");
-      const { payload } = await jwtVerify(String(req.headers["cf-access-jwt-assertion"] || ""), jwks, { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS });
-      if (OWNER_EMAILS.size > 0 && typeof payload.email === "string" && OWNER_EMAILS.has(payload.email.toLowerCase())) ownerRequest = true;
+      const { payload } = await jwtVerify(
+        String(req.headers["cf-access-jwt-assertion"] || ""),
+        jwks,
+        { issuer: ACCESS_ISSUER, audience: ACCESS_AUDS },
+      );
+      if (
+        OWNER_EMAILS.size > 0 &&
+        typeof payload.email === "string" &&
+        OWNER_EMAILS.has(payload.email.toLowerCase())
+      )
+        ownerRequest = true;
     } catch {
       rpcError(res, 403, -32000, "Cloudflare Access sign-in or a client token required");
       return;
@@ -459,7 +678,10 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
   const server = buildServer();
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
   res.on("close", () => {
     transport.close();
     server.close();
@@ -487,5 +709,7 @@ process.on("SIGINT", shutdown);
 httpServer.listen(PORT, HOST, () => {
   const addr = httpServer.address();
   const port = addr && typeof addr === "object" ? addr.port : PORT;
-  console.log(`mmx-mcp ${VERSION} on http://${HOST}:${port}/mcp, /mmx/mcp, /icon.png (upstreams: ${upstreams.map((u) => u.name).join(", ")})`);
+  console.log(
+    `mmx-mcp ${VERSION} on http://${HOST}:${port}/mcp, /mmx/mcp, /icon.png (upstreams: ${upstreams.map((u) => u.name).join(", ")})`,
+  );
 });

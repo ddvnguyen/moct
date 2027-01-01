@@ -18,19 +18,21 @@ const ISSUER = "https://ddvcloud.cloudflareaccess.com";
 const AUD = "test-aud";
 
 // --- Cloudflare Access test keys -------------------------------------------
-const { privateKey: cfPrivatePem, publicKey: cfPublicPem } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+const { privateKey: cfPrivatePem, publicKey: cfPublicPem } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
 const cfPrivate = createPrivateKey(cfPrivatePem);
 const cfPublic = await importSPKI(cfPublicPem, "RS256");
 const cfPublicJwk = await exportJWK(cfPublic);
 Object.assign(cfPublicJwk, { kid: "test-cf-key", alg: "RS256", use: "sig" });
-
 
 // --- Fake upstream Termix MCP server ----------------------------------------
 const upstreamCalls = [];
 let upstreamResponder;
 let upstreamServer;
 let upstreamUrl;
-
 
 function defaultUpstream(req, res, body) {
   res.writeHead(200, { "Content-Type": "application/json" });
@@ -80,13 +82,19 @@ const snippetCall = json({
   jsonrpc: "2.0",
   id: 7,
   method: "tools/call",
-  params: { name: "host_metrics", arguments: { host: "server-00", snippetId: "snap-1", command: "uptime" } },
+  params: {
+    name: "host_metrics",
+    arguments: { host: "server-00", snippetId: "snap-1", command: "uptime" },
+  },
 });
 const snippetWithExtraArg = json({
   jsonrpc: "2.0",
   id: 8,
   method: "tools/call",
-  params: { name: "host_metrics", arguments: { host: "server-00", snippetId: "snap-1", command: "rm -rf /" } },
+  params: {
+    name: "host_metrics",
+    arguments: { host: "server-00", snippetId: "snap-1", command: "rm -rf /" },
+  },
 });
 const snippetWrongHost = json({
   jsonrpc: "2.0",
@@ -96,7 +104,12 @@ const snippetWrongHost = json({
 });
 const batch = json([initialize, writeTool]);
 const wrongJsonrpc = json({ jsonrpc: "1.0", id: 1, method: "initialize" });
-const resourcesRead = json({ jsonrpc: "2.0", id: 10, method: "resources/read", params: { uri: "file:///etc/passwd" } });
+const resourcesRead = json({
+  jsonrpc: "2.0",
+  id: 10,
+  method: "resources/read",
+  params: { uri: "file:///etc/passwd" },
+});
 const noMethod = json({ jsonrpc: "2.0", id: 11 });
 
 describe("policy unit", () => {
@@ -108,19 +121,46 @@ describe("policy unit", () => {
     assert.doesNotThrow(() => inspectBody(READ_POLICY, Buffer.from(readOnlyTool)));
     assert.doesNotThrow(() => inspectBody(READ_POLICY, Buffer.from(snippetCall)));
 
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(writeTool)), (e) => e instanceof DeniedError && e.reason === "tool_denied");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(unlistedTool)), (e) => e.reason === "tool_denied");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(batch)), (e) => e.reason === "batch_rejected");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(resourcesRead)), (e) => e.reason === "method_denied");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(wrongJsonrpc)), (e) => e.reason === "invalid_jsonrpc");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(noMethod)), (e) => e.reason === "invalid_method");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from("not json")), (e) => e.reason === "invalid_json");
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(writeTool)),
+      (e) => e instanceof DeniedError && e.reason === "tool_denied",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(unlistedTool)),
+      (e) => e.reason === "tool_denied",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(batch)),
+      (e) => e.reason === "batch_rejected",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(resourcesRead)),
+      (e) => e.reason === "method_denied",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(wrongJsonrpc)),
+      (e) => e.reason === "invalid_jsonrpc",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(noMethod)),
+      (e) => e.reason === "invalid_method",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from("not json")),
+      (e) => e.reason === "invalid_json",
+    );
   });
 
   test("snippets are fixed-combination only: no extra args, no swapped host", () => {
     assert.doesNotThrow(() => inspectBody(READ_POLICY, Buffer.from(snippetCall)));
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(snippetWithExtraArg)), (e) => e.reason === "snippet_denied");
-    assert.throws(() => inspectBody(READ_POLICY, Buffer.from(snippetWrongHost)), (e) => e.reason === "snippet_denied");
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(snippetWithExtraArg)),
+      (e) => e.reason === "snippet_denied",
+    );
+    assert.throws(
+      () => inspectBody(READ_POLICY, Buffer.from(snippetWrongHost)),
+      (e) => e.reason === "snippet_denied",
+    );
   });
 
   test("a snippet tool is pinned by tool, not by argument name", () => {
@@ -130,14 +170,25 @@ describe("policy unit", () => {
       { snippet_id: "evil" },
       {},
     ]) {
-      const body = json({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "host_metrics", arguments: args } });
-      assert.throws(() => inspectBody(READ_POLICY, Buffer.from(body)), (e) => e instanceof DeniedError && e.reason === "snippet_denied");
+      const body = json({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "host_metrics", arguments: args },
+      });
+      assert.throws(
+        () => inspectBody(READ_POLICY, Buffer.from(body)),
+        (e) => e instanceof DeniedError && e.reason === "snippet_denied",
+      );
     }
   });
 
   test("loadPolicy fails on an invalid snippet entry", () => {
     const tmp = path.join(os.tmpdir(), `rp-invalid-${Date.now()}.json`);
-    fs.writeFileSync(tmp, JSON.stringify({ tools: ["host_metrics"], snippets: [{ toolId: "host_metrics" }] }));
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ tools: ["host_metrics"], snippets: [{ toolId: "host_metrics" }] }),
+    );
     try {
       const loaded = loadPolicy(tmp);
       assert.equal(loaded.failed, true);
@@ -165,13 +216,29 @@ describe("policy unit", () => {
     // A wrong-shape manifest must fail instead.
     const loaded = loadManifest({
       tools: ["host_metrics"],
-      snippets: { toolId: "host_metrics", snippetId: "snap-1", host: "server-00", arguments: { command: "uptime" } },
+      snippets: {
+        toolId: "host_metrics",
+        snippetId: "snap-1",
+        host: "server-00",
+        arguments: { command: "uptime" },
+      },
     });
     assert.equal(loaded.failed, true);
     assert.match(loaded.error, /snippets must be an array/);
     // The returned policy must deny everything, including arbitrary args.
     assert.throws(
-      () => inspectBody(loaded.policy, Buffer.from(json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_metrics", arguments: { command: "rm -rf /" } } }))),
+      () =>
+        inspectBody(
+          loaded.policy,
+          Buffer.from(
+            json({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "host_metrics", arguments: { command: "rm -rf /" } },
+            }),
+          ),
+        ),
       (e) => e instanceof DeniedError,
     );
   });
@@ -197,7 +264,10 @@ describe("policy unit", () => {
 
   test("empty deny-everything policy (default manifest) blocks every tool call", () => {
     const empty = createPolicy([], {});
-    assert.throws(() => inspectBody(empty, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
+    assert.throws(
+      () => inspectBody(empty, Buffer.from(readOnlyTool)),
+      (e) => e.reason === "tool_denied",
+    );
     assert.doesNotThrow(() => inspectBody(empty, Buffer.from(initialize)));
   });
 
@@ -206,7 +276,10 @@ describe("policy unit", () => {
     assert.equal(loaded.failed, true);
     assert.ok(loaded.error.includes("/nonexistent/read-policy.json"));
     assert.equal(loaded.policy.tools.size, 0);
-    assert.throws(() => inspectBody(loaded.policy, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
+    assert.throws(
+      () => inspectBody(loaded.policy, Buffer.from(readOnlyTool)),
+      (e) => e.reason === "tool_denied",
+    );
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
   });
 
@@ -214,10 +287,21 @@ describe("policy unit", () => {
     const loaded = loadPolicy(new URL("./read-policy.json", import.meta.url).pathname);
     assert.equal(loaded.failed, false);
     assert.doesNotThrow(() => inspectBody(loaded.policy, Buffer.from(initialize)));
-    assert.throws(() => inspectBody(loaded.policy, Buffer.from(readOnlyTool)), (e) => e.reason === "tool_denied");
+    assert.throws(
+      () => inspectBody(loaded.policy, Buffer.from(readOnlyTool)),
+      (e) => e.reason === "tool_denied",
+    );
     // snippets__list was excluded from the policy (M-1188): snippet bodies may carry secrets.
-    const snippetsList = json({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "snippets__list", arguments: {} } });
-    assert.throws(() => inspectBody(loaded.policy, Buffer.from(snippetsList)), (e) => e.reason === "tool_denied");
+    const snippetsList = json({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "snippets__list", arguments: {} },
+    });
+    assert.throws(
+      () => inspectBody(loaded.policy, Buffer.from(snippetsList)),
+      (e) => e.reason === "tool_denied",
+    );
   });
 });
 
@@ -229,10 +313,14 @@ const jwksServer = http.createServer((req, res) => {
 let jwksUrl;
 const mintServer = http.createServer((req, res) => {
   res.writeHead(201, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ token: "termix_test_token", expires_at: new Date(Date.now() + 3600e3).toISOString() }));
+  res.end(
+    JSON.stringify({
+      token: "termix_test_token",
+      expires_at: new Date(Date.now() + 3600e3).toISOString(),
+    }),
+  );
 });
 let mintBase;
-
 
 async function makeProxy(t) {
   const proxy = createTermixProxyServer({
@@ -249,7 +337,11 @@ async function makeProxy(t) {
 }
 
 async function signCf(overrides = {}) {
-  const { issuer = ISSUER, audience = AUD, expiresAt = Math.floor(Date.now() / 1000) + 3600 } = overrides;
+  const {
+    issuer = ISSUER,
+    audience = AUD,
+    expiresAt = Math.floor(Date.now() / 1000) + 3600,
+  } = overrides;
   const jwt = new SignJWT({ sub: "owner" })
     .setProtectedHeader({ alg: "RS256", kid: "test-cf-key" })
     .setIssuer(issuer)
@@ -258,7 +350,10 @@ async function signCf(overrides = {}) {
   return jwt.sign(cfPrivate);
 }
 
-async function call(base, { token, method = "POST", path = "/mcp", headers = {}, body = initialize } = {}) {
+async function call(
+  base,
+  { token, method = "POST", path = "/mcp", headers = {}, body = initialize } = {},
+) {
   return fetch(`${base}${path}`, {
     method,
     headers: {
@@ -337,7 +432,13 @@ describe("termix proxy: read gate", () => {
     reset();
     const base = await makeProxy(t);
     const token = await signCf();
-    for (const body of [unlistedTool, batch, resourcesRead, snippetWithExtraArg, snippetWrongHost]) {
+    for (const body of [
+      unlistedTool,
+      batch,
+      resourcesRead,
+      snippetWithExtraArg,
+      snippetWrongHost,
+    ]) {
       const res = await call(base, { token, body });
       assert.equal(res.status, 403, `status for ${body}`);
     }
@@ -349,9 +450,16 @@ describe("termix proxy: read gate", () => {
     const base = await makeProxy(t);
     assert.equal((await call(base, {})).status, 403);
     assert.equal((await call(base, { token: "garbage" })).status, 403);
-    assert.equal((await call(base, { token: await signCf({ issuer: "https://evil.example.com" }) })).status, 403);
+    assert.equal(
+      (await call(base, { token: await signCf({ issuer: "https://evil.example.com" }) })).status,
+      403,
+    );
     assert.equal((await call(base, { token: await signCf({ audience: "other" }) })).status, 403);
-    assert.equal((await call(base, { token: await signCf({ expiresAt: Math.floor(Date.now() / 1000) - 60 }) })).status, 403);
+    assert.equal(
+      (await call(base, { token: await signCf({ expiresAt: Math.floor(Date.now() / 1000) - 60 }) }))
+        .status,
+      403,
+    );
     assert.equal(upstreamCalls.length, 0);
   });
 
@@ -377,11 +485,20 @@ describe("termix proxy: read gate", () => {
     const base = await makeProxy(t);
     const url = new URL(base);
     const res = await new Promise((resolve, reject) => {
-      const req = http.request({ hostname: url.hostname, port: url.port, path: "//[", method: "POST", headers: { "content-type": "application/json" } }, (r) => {
-        let data = "";
-        r.on("data", (c) => (data += c));
-        r.on("end", () => resolve({ status: r.statusCode, body: data }));
-      });
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: "//[",
+          method: "POST",
+          headers: { "content-type": "application/json" },
+        },
+        (r) => {
+          let data = "";
+          r.on("data", (c) => (data += c));
+          r.on("end", () => resolve({ status: r.statusCode, body: data }));
+        },
+      );
       req.on("error", reject);
       req.write("{}");
       req.end();
@@ -429,7 +546,10 @@ describe("termix proxy: fail-fast startup (spawned server.mjs)", () => {
 
   test("malformed manifest shape (non-array snippets) exits non-zero (fail closed)", async () => {
     const file = path.join(process.cwd(), ".rp-shape-failfast.json");
-    fs.writeFileSync(file, JSON.stringify({ tools: ["host_metrics"], snippets: { toolId: "host_metrics" } }));
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ tools: ["host_metrics"], snippets: { toolId: "host_metrics" } }),
+    );
     try {
       const { code, stderr } = await runFailFast({
         ACCESS_TEAM_DOMAIN: ISSUER,

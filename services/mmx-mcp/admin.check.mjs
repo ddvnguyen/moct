@@ -31,9 +31,20 @@ const fake = http.createServer(async (req, res) => {
   let raw = "";
   for await (const c of req) raw += c;
   const body = raw ? JSON.parse(raw) : undefined;
-  calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, ws: req.headers["x-workspace-id"], body });
-  const send = (status, payload) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(payload));
-  if (fail && fail(req)) return send(403, { error: "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica" });
+  calls.push({
+    method: req.method,
+    url: req.url,
+    auth: req.headers.authorization,
+    ws: req.headers["x-workspace-id"],
+    body,
+  });
+  const send = (status, payload) =>
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(payload));
+  if (fail && fail(req))
+    return send(403, {
+      error:
+        "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica",
+    });
   if (req.url === "/api/workspaces" && req.method === "GET") return send(200, WS);
   if (req.method === "GET" && req.url === "/api/workspaces/ws-1") return send(200, catalog.ws1);
   if (req.method === "GET" && req.url === "/api/workspaces/ws-2") return send(200, catalog.ws2);
@@ -41,23 +52,51 @@ const fake = http.createServer(async (req, res) => {
     const base = req.url.endsWith("ws-2") ? catalog.ws2 : catalog.ws1;
     return send(200, { ...base, ...(body || {}) });
   }
-  if (req.method === "GET" && req.url === `/api/agents/${AGENT}`) return send(200, { id: AGENT, name: "Old", instructions: "old", mcp_config: { token: "secret" }, custom_env: { X: "1" } });
-  if (req.method === "PUT" && req.url === `/api/agents/${AGENT}`) return send(200, { id: AGENT, name: "Old", instructions: body?.instructions, mcp_config: { token: "secret" } });
-  if (req.method === "GET" && req.url === `/api/agents/${AGENT}/skills`) return send(200, [{ id: SKILL, enabled: true }]);
+  if (req.method === "GET" && req.url === `/api/agents/${AGENT}`)
+    return send(200, {
+      id: AGENT,
+      name: "Old",
+      instructions: "old",
+      mcp_config: { token: "secret" },
+      custom_env: { X: "1" },
+    });
+  if (req.method === "PUT" && req.url === `/api/agents/${AGENT}`)
+    return send(200, {
+      id: AGENT,
+      name: "Old",
+      instructions: body?.instructions,
+      mcp_config: { token: "secret" },
+    });
+  if (req.method === "GET" && req.url === `/api/agents/${AGENT}/skills`)
+    return send(200, [{ id: SKILL, enabled: true }]);
   if (req.method === "GET" && req.url === `/api/agents/${AGENT}/mcp-servers`) return send(200, []);
-  if (req.method === "GET" && req.url.startsWith("/api/agents?")) return send(200, [{ id: AGENT, name: "Old" }]);
-  if (req.method === "GET" && req.url === `/api/autopilots/${AP}`) return send(200, { id: AP, status: "active", title: "Auto" });
-  if (req.method === "GET" && req.url === "/api/runtimes") return send(200, [{ id: RT, status: "online" }]);
-  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/runtime-profiles/${PROFILE}`) return send(200, { id: PROFILE, display_name: "old" });
-  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/mcp-servers`) return send(200, [{ id: SERVER, name: "srv" }]);
-  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/tiers`) return send(200, [{ id: "tier-1", name: "T" }]);
-  if (req.method === "GET" && req.url === `/api/projects/${PROJECT}`) return send(200, { id: PROJECT, title: "Old" });
-  if (req.method === "GET" && req.url === `/api/issue-workflows/${WF}`) return send(200, { id: WF, name: "Default" });
-  if (req.method === "GET" && req.url.startsWith("/api/issue-statuses")) return send(200, [{ id: "status-1", name: "Todo" }]);
-  if (req.method === "GET" && req.url === "/api/issue-statuses") return send(200, [{ id: "status-1", name: "Todo" }]);
-  if (req.method === "GET" && req.url === `/api/labels/${SKILL}`) return send(200, { id: SKILL, name: "bug" });
+  if (req.method === "GET" && req.url.startsWith("/api/agents?"))
+    return send(200, [{ id: AGENT, name: "Old" }]);
+  if (req.method === "GET" && req.url === `/api/autopilots/${AP}`)
+    return send(200, { id: AP, status: "active", title: "Auto" });
+  if (req.method === "GET" && req.url === "/api/runtimes")
+    return send(200, [{ id: RT, status: "online" }]);
+  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/runtime-profiles/${PROFILE}`)
+    return send(200, { id: PROFILE, display_name: "old" });
+  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/mcp-servers`)
+    return send(200, [{ id: SERVER, name: "srv" }]);
+  if (req.method === "GET" && req.url === `/api/workspaces/ws-1/tiers`)
+    return send(200, [{ id: "tier-1", name: "T" }]);
+  if (req.method === "GET" && req.url === `/api/projects/${PROJECT}`)
+    return send(200, { id: PROJECT, title: "Old" });
+  if (req.method === "GET" && req.url === `/api/issue-workflows/${WF}`)
+    return send(200, { id: WF, name: "Default" });
+  if (req.method === "GET" && req.url.startsWith("/api/issue-statuses"))
+    return send(200, [{ id: "status-1", name: "Todo" }]);
+  if (req.method === "GET" && req.url === "/api/issue-statuses")
+    return send(200, [{ id: "status-1", name: "Todo" }]);
+  if (req.method === "GET" && req.url === `/api/labels/${SKILL}`)
+    return send(200, { id: SKILL, name: "bug" });
   if (req.method === "GET") return send(200, []);
-  const out = { id: "new-or-updated", ...(body && typeof body === "object" && !Array.isArray(body) ? body : {}) };
+  const out = {
+    id: "new-or-updated",
+    ...(body && typeof body === "object" && !Array.isArray(body) ? body : {}),
+  };
   if (req.url.includes("/mcp-servers") && body?.config) out.config = body.config;
   return send(200, out);
 });
@@ -72,7 +111,8 @@ const admin = await import("./admin.mjs");
 const { withWorkspace } = await import("./workspaces.mjs");
 const tool = (n) => admin.ADMIN_TOOLS.find((t) => t.def.name === n);
 const muts = () => calls.filter((c) => c.method !== "GET");
-const noOwnerOnApi = () => calls.filter((c) => c.url !== "/api/workspaces").every((c) => c.auth !== "Bearer mul_owner_pat");
+const noOwnerOnApi = () =>
+  calls.filter((c) => c.url !== "/api/workspaces").every((c) => c.auth !== "Bearer mul_owner_pat");
 
 test("admin tools are the nine grouped action tools, annotated as mutating", () => {
   assert.deepEqual(admin.ADMIN_TOOLS.map((t) => t.def.name).sort(), [
@@ -92,13 +132,19 @@ test("admin tools are the nine grouped action tools, annotated as mutating", () 
     assert.ok(t.def.inputSchema.properties.action.enum.length > 1, t.def.name);
     assert.deepEqual(t.def.inputSchema.required, ["action"], t.def.name);
     assert.match(t.def.description, /before\/after|before\/after/i, t.def.name);
-    assert.equal(t.def.inputSchema.properties.workspace, undefined, "server adds the workspace argument");
+    assert.equal(
+      t.def.inputSchema.properties.workspace,
+      undefined,
+      "server adds the workspace argument",
+    );
   }
 });
 
 test("a workspace-scoped mutation uses that workspace's agent token and returns audit before/after", async () => {
   calls.length = 0;
-  const r = await withWorkspace("hydra", () => tool("workspace_admin").run({ action: "update", name: "Hydra v2" }));
+  const r = await withWorkspace("hydra", () =>
+    tool("workspace_admin").run({ action: "update", name: "Hydra v2" }),
+  );
   const patch = calls.find((c) => c.method === "PATCH" && c.url === "/api/workspaces/ws-2");
   assert.ok(patch, "PATCH went to the chosen workspace");
   assert.equal(patch.auth, "Bearer mag_hydra");
@@ -118,7 +164,10 @@ test("an unscoped token 403 names the admin scope fix and never falls back to th
   fail = (req) => req.method === "PATCH" && req.url === "/api/workspaces/ws-1";
   await assert.rejects(
     tool("workspace_admin").run({ action: "update", name: "x" }),
-    (err) => err instanceof admin.AdminError && /admin-scoped mag_ agent token/.test(err.message) && /owner PAT are not used as a fallback/.test(err.message),
+    (err) =>
+      err instanceof admin.AdminError &&
+      /admin-scoped mag_ agent token/.test(err.message) &&
+      /owner PAT are not used as a fallback/.test(err.message),
   );
   const writes = muts();
   assert.equal(writes.length, 1, "the refused mutation was sent once");
@@ -130,19 +179,51 @@ test("an unscoped token 403 names the admin scope fix and never falls back to th
 test("an unknown action or missing field is refused before any request", async () => {
   calls.length = 0;
   await assert.rejects(tool("agents_admin").run({ action: "nope" }), /action must be one of/);
-  await assert.rejects(tool("agents_admin").run({ action: "update", name: "x" }), /agent_id is required/);
-  await assert.rejects(tool("workspace_admin").run({ action: "update" }), /at least one workspace field/);
-  await assert.rejects(tool("workspace_admin").run({ action: "update_interactions" }), /timeout_seconds or ask_plan_offline_timeout_seconds/);
-  await assert.rejects(tool("workspace_admin").run({ action: "update_turn_end_router", mode: "fast" }), /mode must be/);
-  await assert.rejects(tool("runtimes_admin").run({ action: "profile_update", profile_id: PROFILE, runtime_type: "claude" }), /immutable/);
-  await assert.rejects(tool("projects_admin").run({ action: "set_workflow", project_id: PROJECT }), /workflow_id is required/);
-  await assert.rejects(tool("mcp_servers_admin").run({ action: "create", name: "srv", config: [] }), /config must be an object/);
+  await assert.rejects(
+    tool("agents_admin").run({ action: "update", name: "x" }),
+    /agent_id is required/,
+  );
+  await assert.rejects(
+    tool("workspace_admin").run({ action: "update" }),
+    /at least one workspace field/,
+  );
+  await assert.rejects(
+    tool("workspace_admin").run({ action: "update_interactions" }),
+    /timeout_seconds or ask_plan_offline_timeout_seconds/,
+  );
+  await assert.rejects(
+    tool("workspace_admin").run({ action: "update_turn_end_router", mode: "fast" }),
+    /mode must be/,
+  );
+  await assert.rejects(
+    tool("runtimes_admin").run({
+      action: "profile_update",
+      profile_id: PROFILE,
+      runtime_type: "claude",
+    }),
+    /immutable/,
+  );
+  await assert.rejects(
+    tool("projects_admin").run({ action: "set_workflow", project_id: PROJECT }),
+    /workflow_id is required/,
+  );
+  await assert.rejects(
+    tool("mcp_servers_admin").run({ action: "create", name: "srv", config: [] }),
+    /config must be an object/,
+  );
   assert.equal(calls.length, 0);
 });
 
 test("agents admin creates/updates with typed fields, scrubs secrets and splits skill actions", async () => {
   calls.length = 0;
-  const created = await tool("agents_admin").run({ action: "create", name: "Duet", instructions: "hi", model: "m1", runtime_id: RT, mcp_config: { token: "secret" } });
+  const created = await tool("agents_admin").run({
+    action: "create",
+    name: "Duet",
+    instructions: "hi",
+    model: "m1",
+    runtime_id: RT,
+    mcp_config: { token: "secret" },
+  });
   const post = calls.find((c) => c.method === "POST" && c.url === "/api/agents");
   assert.ok(post);
   assert.equal(post.auth, "Bearer mag_moct");
@@ -153,19 +234,31 @@ test("agents admin creates/updates with typed fields, scrubs secrets and splits 
   assert.equal(created.before, null);
   assert.equal(created.after.mcp_config, undefined, "mcp_config is not echoed");
 
-  const upd = await tool("agents_admin").run({ action: "update", agent_id: AGENT, instructions: "new" });
+  const upd = await tool("agents_admin").run({
+    action: "update",
+    agent_id: AGENT,
+    instructions: "new",
+  });
   assert.equal(upd.before.name, "Old");
   assert.equal(upd.before.mcp_config, undefined);
   assert.equal(upd.after.instructions, "new");
   assert.equal(upd.after.mcp_config, undefined);
 
-  const set = await tool("agents_admin").run({ action: "skills_set", agent_id: AGENT, skill_ids: [SKILL] });
+  const set = await tool("agents_admin").run({
+    action: "skills_set",
+    agent_id: AGENT,
+    skill_ids: [SKILL],
+  });
   assert.equal(calls.at(-1).method, "PUT");
   assert.equal(calls.at(-1).url, `/api/agents/${AGENT}/skills`);
   assert.deepEqual(calls.at(-1).body, { skill_ids: [SKILL] });
   assert.equal(set.read_only, false);
 
-  const add = await tool("agents_admin").run({ action: "skills_add", agent_id: AGENT, skill_ids: [SKILL] });
+  const add = await tool("agents_admin").run({
+    action: "skills_add",
+    agent_id: AGENT,
+    skill_ids: [SKILL],
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, `/api/agents/${AGENT}/skills/add`);
   assert.equal(add.read_only, false);
@@ -176,27 +269,47 @@ test("agents admin creates/updates with typed fields, scrubs secrets and splits 
 
   await tool("agents_admin").run({ action: "archive", agent_id: AGENT });
   assert.equal(calls.at(-1).url, `/api/agents/${AGENT}/archive`);
-  await assert.rejects(tool("agents_admin").run({ action: "skill_remove", agent_id: AGENT }), /skill_id is required/);
+  await assert.rejects(
+    tool("agents_admin").run({ action: "skill_remove", agent_id: AGENT }),
+    /skill_id is required/,
+  );
 });
 
 test("each other admin group reaches its API with typed bodies and agent-token auth", async () => {
   calls.length = 0;
 
-  await tool("workspace_admin").run({ action: "update_interactions", timeout_seconds: 300, ask_plan_offline_timeout_seconds: null });
+  await tool("workspace_admin").run({
+    action: "update_interactions",
+    timeout_seconds: 300,
+    ask_plan_offline_timeout_seconds: null,
+  });
   assert.equal(calls.at(-1).method, "PUT");
   assert.equal(calls.at(-1).url, "/api/workspaces/ws-1/interactions");
-  assert.deepEqual(calls.at(-1).body, { timeout_seconds: 300, ask_plan_offline_timeout_seconds: null });
+  assert.deepEqual(calls.at(-1).body, {
+    timeout_seconds: 300,
+    ask_plan_offline_timeout_seconds: null,
+  });
 
   await tool("workspace_admin").run({ action: "update_turn_end_router", mode: "shadow" });
   assert.equal(calls.at(-1).url, "/api/workspaces/ws-1/turn-end-router");
   assert.deepEqual(calls.at(-1).body, { mode: "shadow" });
 
-  await tool("squads_admin").run({ action: "member_add", squad_id: SQUAD, member_type: "agent", member_id: AGENT });
+  await tool("squads_admin").run({
+    action: "member_add",
+    squad_id: SQUAD,
+    member_type: "agent",
+    member_id: AGENT,
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, `/api/squads/${SQUAD}/members`);
   assert.deepEqual(calls.at(-1).body, { member_type: "agent", member_id: AGENT });
 
-  await tool("runtimes_admin").run({ action: "update", runtime_id: RT, max_concurrent_tasks: 4, shared_with: ["u1"] });
+  await tool("runtimes_admin").run({
+    action: "update",
+    runtime_id: RT,
+    max_concurrent_tasks: 4,
+    shared_with: ["u1"],
+  });
   assert.equal(calls.at(-1).method, "PATCH");
   assert.equal(calls.at(-1).url, `/api/runtimes/${RT}`);
   assert.deepEqual(calls.at(-1).body, { max_concurrent_tasks: 4, shared_with: ["u1"] });
@@ -206,7 +319,13 @@ test("each other admin group reaches its API with typed bodies and agent-token a
   assert.equal(calls.at(-1).url, `/api/workspaces/ws-1/runtime-profiles/${PROFILE}`);
   const profileDel = calls.at(-1);
 
-  await tool("tiers_admin").run({ action: "create", name: "T1", provider: "claude", model: "claude-sonnet", roles: ["leader"] });
+  await tool("tiers_admin").run({
+    action: "create",
+    name: "T1",
+    provider: "claude",
+    model: "claude-sonnet",
+    roles: ["leader"],
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, "/api/workspaces/ws-1/tiers");
   assert.equal(calls.at(-1).body.name, "T1");
@@ -217,12 +336,21 @@ test("each other admin group reaches its API with typed bodies and agent-token a
   assert.equal(calls.at(-1).url, `/api/autopilots/${AP}`);
   assert.deepEqual(calls.at(-1).body, { status: "paused" });
 
-  await tool("autopilots_admin").run({ action: "trigger_create", autopilot_id: AP, kind: "schedule", cron_expression: "0 * * * *" });
+  await tool("autopilots_admin").run({
+    action: "trigger_create",
+    autopilot_id: AP,
+    kind: "schedule",
+    cron_expression: "0 * * * *",
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, `/api/autopilots/${AP}/triggers`);
   assert.equal(calls.at(-1).body.kind, "schedule");
 
-  const mcpCreate = await tool("mcp_servers_admin").run({ action: "create", name: "srv", config: { url: "https://x", headers: { Authorization: "secret" } } });
+  const mcpCreate = await tool("mcp_servers_admin").run({
+    action: "create",
+    name: "srv",
+    config: { url: "https://x", headers: { Authorization: "secret" } },
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, "/api/workspaces/ws-1/mcp-servers");
   assert.equal(calls.at(-1).body.name, "srv");
@@ -230,26 +358,51 @@ test("each other admin group reaches its API with typed bodies and agent-token a
 
   assert.equal(profileDel.auth, "Bearer mag_moct");
 
-  await tool("projects_admin").run({ action: "create", title: "P", visibility: "private", member_ids: ["u1"] });
+  await tool("projects_admin").run({
+    action: "create",
+    title: "P",
+    visibility: "private",
+    member_ids: ["u1"],
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, "/api/projects");
   assert.equal(calls.at(-1).body.title, "P");
 
-  await tool("projects_admin").run({ action: "resource_delete", project_id: PROJECT, resource_id: SKILL });
+  await tool("projects_admin").run({
+    action: "resource_delete",
+    project_id: PROJECT,
+    resource_id: SKILL,
+  });
   assert.equal(calls.at(-1).method, "DELETE");
   assert.equal(calls.at(-1).url, `/api/projects/${PROJECT}/resources/${SKILL}`);
 
-  await tool("issue_catalog_admin").run({ action: "status_create", name: "QA", category: "started", color: "#00ff00" });
+  await tool("issue_catalog_admin").run({
+    action: "status_create",
+    name: "QA",
+    category: "started",
+    color: "#00ff00",
+  });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(calls.at(-1).url, "/api/issue-statuses");
   assert.equal(calls.at(-1).body.name, "QA");
 
-  await tool("issue_catalog_admin").run({ action: "statuses_reorder", category: "started", ids: ["a", "b"] });
+  await tool("issue_catalog_admin").run({
+    action: "statuses_reorder",
+    category: "started",
+    ids: ["a", "b"],
+  });
   assert.equal(calls.at(-1).method, "PATCH");
   assert.equal(calls.at(-1).url, "/api/issue-statuses/reorder");
   assert.deepEqual(calls.at(-1).body, { category: "started", ids: ["a", "b"] });
 
-  await tool("issue_catalog_admin").run({ action: "workflow_handoff", workflow_id: WF, status_key: "todo", handler: { type: "agent", id: AGENT }, instructions: "do it", next_status_key: "done" });
+  await tool("issue_catalog_admin").run({
+    action: "workflow_handoff",
+    workflow_id: WF,
+    status_key: "todo",
+    handler: { type: "agent", id: AGENT },
+    instructions: "do it",
+    next_status_key: "done",
+  });
   assert.equal(calls.at(-1).method, "PUT");
   assert.equal(calls.at(-1).url, `/api/issue-workflows/${WF}/handoffs/todo`);
   assert.equal(calls.at(-1).body.handler.id, AGENT);

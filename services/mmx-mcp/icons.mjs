@@ -30,7 +30,11 @@ export function iconFile(pathname) {
 export function iconEntries(env = process.env) {
   const list = [];
   if (env.MMX_ICON_DATA_URI !== "0") {
-    list.push({ src: `data:image/png;base64,${png.toString("base64")}`, mimeType: "image/png", sizes: ["256x256"] });
+    list.push({
+      src: `data:image/png;base64,${png.toString("base64")}`,
+      mimeType: "image/png",
+      sizes: ["256x256"],
+    });
   }
   const url = env.MMX_ICON_URL === undefined ? DEFAULT_ICON_URL : env.MMX_ICON_URL;
   if (url) list.push({ src: url, mimeType: "image/png", sizes: ["256x256"] });

@@ -8,7 +8,13 @@ let reply = (req) => ({ status: 200, body: { total_runs: 1 } });
 const fake = http.createServer(async (req, res) => {
   let raw = "";
   for await (const c of req) raw += c;
-  calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, ws: req.headers["x-workspace-id"], body: raw ? JSON.parse(raw) : undefined });
+  calls.push({
+    method: req.method,
+    url: req.url,
+    auth: req.headers.authorization,
+    ws: req.headers["x-workspace-id"],
+    body: raw ? JSON.parse(raw) : undefined,
+  });
   const r = reply(req);
   res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify(r.body));
 });
@@ -29,7 +35,11 @@ test("rsi tools are read-only", () => {
 test("rsi_scorecard calls rsi-rollup with query params", async () => {
   calls.length = 0;
   reply = () => ({ status: 200, body: { total_runs: 5, view: "summary" } });
-  const out = await tool("rsi_scorecard").run({ since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", view: "cells" });
+  const out = await tool("rsi_scorecard").run({
+    since: "2026-01-01T00:00:00Z",
+    until: "2026-01-02T00:00:00Z",
+    view: "cells",
+  });
   assert.equal(out.total_runs, 5);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "GET");
@@ -42,7 +52,12 @@ test("rsi_scorecard calls rsi-rollup with query params", async () => {
 test("run_scores calls run-scores with filters", async () => {
   calls.length = 0;
   reply = () => ({ status: 200, body: { run_scores: [], count: 0 } });
-  const out = await tool("run_scores").run({ limit: 10, role: "engineer", complexity: "C1", summary_only: false });
+  const out = await tool("run_scores").run({
+    limit: 10,
+    role: "engineer",
+    complexity: "C1",
+    summary_only: false,
+  });
   assert.equal(out.count, 0);
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /\/api\/workspaces\/ws-1\/metrics\/run-scores/);

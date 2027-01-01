@@ -150,8 +150,13 @@ export function createProxyServer({
       // Loopback callers (e.g. all-mcp-gateway on the same container) are trusted
       // internal service-to-service traffic and do not carry an Access JWT.
       const remote = (req.socket && req.socket.remoteAddress) || "";
-      const isLoopback = (process.env.TRUST_LOOPBACK === "1") && (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1");
-      if (!isLoopback && !(await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences }))) {
+      const isLoopback =
+        process.env.TRUST_LOOPBACK === "1" &&
+        (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1");
+      if (
+        !isLoopback &&
+        !(await validateAccessJwt(req, { jwks, issuer: accessIssuer, audiences: accessAudiences }))
+      ) {
         fail(res, 403, "Cloudflare Access sign-in required\n");
         return;
       }
@@ -310,7 +315,9 @@ async function main() {
     console.log(`gh-mcp-proxy listening on ${HOST}:${PORT}`);
     console.log(`Upstream: ${DEFAULT_UPSTREAM_URL}`);
     console.log(`Access issuer: ${ACCESS_ISSUER}`);
-    console.log(`GitHub App installation: ${ghConfig.installationId} repos=${ghConfig.repos.join(",")}`);
+    console.log(
+      `GitHub App installation: ${ghConfig.installationId} repos=${ghConfig.repos.join(",")}`,
+    );
   });
 
   const shutdown = () => {

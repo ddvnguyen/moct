@@ -32,6 +32,7 @@ import {
   pyTypeName,
   utcnowIso,
   wakeProgress,
+  type Track,
 } from "../models.js";
 import { StateError, makeRowFilter, type Store } from "../../store/store-interface.js";
 import { systemTrackIds } from "./leader-guards.js";
@@ -110,7 +111,7 @@ export async function turnReport(
   // + appendEvent commit atomically — so two overlapping reports get distinct
   // turn numbers and a turn_count is never persisted without its turn row.
   return await store.lock(`track-${trackId}`, async () => {
-    let track;
+    let track: Track;
     try {
       track = await store.getTrack(trackId);
     } catch (exc) {
@@ -270,7 +271,7 @@ export async function decisionRecord(
       throw new Error(`'${pyTypeName(decision)}' object has no attribute 'strip'`);
     return { ok: false, error: "decision must be non-empty" };
   }
-  let track;
+  let track: Track;
   try {
     track = await store.getTrack(trackId);
   } catch (exc) {
@@ -348,7 +349,7 @@ export async function workerReport(
     // Re-read INSIDE the lock (lost-update guard, same as task_add): the
     // track feeds saveTrack's whole-workers rewrite.
     const outcome = await store.lock(`track-${trackId}`, async () => {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(trackId);
       } catch (exc) {
@@ -509,7 +510,7 @@ export async function historyTurns(
     off = 0;
   }
   if (off < 0) off = 0;
-  let track;
+  let track: Track;
   try {
     track = await store.getTrack(trackId);
   } catch (exc) {
@@ -829,7 +830,7 @@ export async function trackStatus(
   taskOffset: unknown = 0,
 ): Promise<Record<string, unknown>> {
   const now = utcnowIso();
-  let track;
+  let track: Track;
   try {
     track = await store.getTrack(trackId);
   } catch (exc) {
@@ -1263,7 +1264,7 @@ export async function workerEvaluate(
     // Re-read INSIDE the lock (lost-update guard, same as task_add): the
     // track feeds saveTrack's whole-workers rewrite.
     const outcome = await store.lock(`track-${trackId}`, async () => {
-      let track;
+      let track: Track;
       try {
         track = await store.getTrack(trackId);
       } catch (exc) {
@@ -1406,7 +1407,7 @@ export async function modelEvaluate(
     if (typeof notes !== "string") {
       return { ok: false, error: "notes must be str", hint: "provide notes as string" };
     }
-    let track;
+    let track: Track;
     try {
       track = await store.getTrack(String(trackId).trim());
     } catch (exc) {
@@ -1591,7 +1592,7 @@ export async function modelEvaluations(
     }
     if (lim < 1) lim = 1;
     if (lim > 100) lim = 100;
-    let track;
+    let track: Track;
     try {
       track = await store.getTrack(cleanTrackId);
     } catch (exc) {

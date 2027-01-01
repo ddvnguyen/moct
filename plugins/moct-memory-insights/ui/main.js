@@ -45,7 +45,10 @@ function resize(height) {
 }
 
 function escapeHTML(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  return String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
 }
 
 function render(html) {
@@ -63,7 +66,10 @@ function runRow(run) {
 }
 
 function timelineRow(entry) {
-  const detail = entry.event_type === "comment.created" ? `comment, ${escapeHTML(entry.length)} chars` : `to ${escapeHTML(entry.ref_id)}`;
+  const detail =
+    entry.event_type === "comment.created"
+      ? `comment, ${escapeHTML(entry.length)} chars`
+      : `to ${escapeHTML(entry.ref_id)}`;
   return `<li>${escapeHTML(entry.event_type)} ${detail} <span class="muted">${escapeHTML(entry.occurred_at)}</span></li>`;
 }
 
@@ -72,7 +78,8 @@ async function load() {
   try {
     const context = await call("GET", "/context");
     const issueId = context?.issue?.id;
-    if (typeof issueId !== "string" || issueId === "") throw new Error("This panel is not mounted on an issue.");
+    if (typeof issueId !== "string" || issueId === "")
+      throw new Error("This panel is not mounted on an issue.");
     // The host sets the hook's issue only from this top-level field.
     const result = await call("POST", `/hooks/${encodeURIComponent("task_insights_ui")}`, {
       trigger: "ui",
@@ -90,7 +97,9 @@ async function load() {
       ${data.timeline.length ? `<ul>${data.timeline.map(timelineRow).join("")}</ul>` : `<p class="muted">No digest entries yet.</p>`}
     `);
   } catch (error) {
-    render(`<p class="error">Context & Memory could not reach its backend: ${escapeHTML(error.message)}</p>`);
+    render(
+      `<p class="error">Context & Memory could not reach its backend: ${escapeHTML(error.message)}</p>`,
+    );
   }
 }
 

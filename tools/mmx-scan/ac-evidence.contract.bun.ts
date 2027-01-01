@@ -5,14 +5,7 @@
 // Run: bun test ./tools/mmx-scan/ac-evidence.contract.bun.ts
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -143,8 +136,7 @@ describe("mmx-scan ac-evidence", () => {
       issue: { identifier: "M-1", description: AC_DESCRIPTION },
       comments: [
         {
-          content:
-            "| AC | Evidence |\n|---|---|\n| AC1 | ok |\n| AC1 | more |\n| AC2 | ok |\n",
+          content: "| AC | Evidence |\n|---|---|\n| AC1 | ok |\n| AC1 | more |\n| AC2 | ok |\n",
         },
       ],
     });
@@ -188,14 +180,31 @@ print(json.dumps({"run": {k: r[k] for k in keys[:3]},
     const sim = join(tmp, "sim");
     mkdirSync(sim, { recursive: true });
     const withSignals = runScan([
-      "history", "append", "--sim", sim, "--plane", "dsh",
-      "--component", "dsh_guard", "--round", "1",
-      "--signals", '{"obscura":2,"a2ui_surface":1}',
+      "history",
+      "append",
+      "--sim",
+      sim,
+      "--plane",
+      "dsh",
+      "--component",
+      "dsh_guard",
+      "--round",
+      "1",
+      "--signals",
+      '{"obscura":2,"a2ui_surface":1}',
     ]);
     expect(withSignals.status).toBe(0);
     const without = runScan([
-      "history", "append", "--sim", sim, "--plane", "dsh",
-      "--component", "dsh_guard", "--round", "1",
+      "history",
+      "append",
+      "--sim",
+      sim,
+      "--plane",
+      "dsh",
+      "--component",
+      "dsh_guard",
+      "--round",
+      "1",
     ]);
     expect(without.status).toBe(0);
     const rows = readFileSync(join(sim, "history.jsonl"), "utf8")
@@ -203,9 +212,21 @@ print(json.dumps({"run": {k: r[k] for k in keys[:3]},
       .split("\n")
       .map((line) => JSON.parse(line));
     const locked = [
-      "id", "ts", "plane", "round", "component", "layer", "hypothesis",
-      "diff_stat", "harness_commit", "critic_verdict", "delta_S", "delta_C",
-      "accepted", "outcome", "stall_flag",
+      "id",
+      "ts",
+      "plane",
+      "round",
+      "component",
+      "layer",
+      "hypothesis",
+      "diff_stat",
+      "harness_commit",
+      "critic_verdict",
+      "delta_S",
+      "delta_C",
+      "accepted",
+      "outcome",
+      "stall_flag",
     ];
     expect(locked.every((k) => k in rows[0])).toBe(true);
     expect(rows[0].signals).toEqual({ obscura: 2, a2ui_surface: 1 });
@@ -216,9 +237,22 @@ print(json.dumps({"run": {k: r[k] for k in keys[:3]},
     const repo = join(tmp, "kd");
     mkdirSync(repo, { recursive: true });
     const add = runScan([
-      "experience", "add", "--repo", repo, "--domain", "mmx-office",
-      "--type", "win", "--cue", "cue", "--lesson", "lesson",
-      "--evidence", "evidence", "--signals", '{"obscura":1,"ac_evidence_complete":1}',
+      "experience",
+      "add",
+      "--repo",
+      repo,
+      "--domain",
+      "mmx-office",
+      "--type",
+      "win",
+      "--cue",
+      "cue",
+      "--lesson",
+      "lesson",
+      "--evidence",
+      "evidence",
+      "--signals",
+      '{"obscura":1,"ac_evidence_complete":1}',
     ]);
     expect(add.status).toBe(0);
     const md = readFileSync(

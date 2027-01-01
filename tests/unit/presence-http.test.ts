@@ -8,7 +8,11 @@ const HUMAN_TOKEN = "human-token-0123456789abcdef0123456789";
 const MEMBER_TOKEN = "member-token-0123456789abcdef012345678";
 const TEAM_TOKENS = parseTeamTokens(
   JSON.stringify({
-    [HUMAN_TOKEN]: { kind: "human", id: "multica:user:11111111-1111-4111-8111-111111111111", isOwner: true },
+    [HUMAN_TOKEN]: {
+      kind: "human",
+      id: "multica:user:11111111-1111-4111-8111-111111111111",
+      isOwner: true,
+    },
     [MEMBER_TOKEN]: { kind: "member", id: "multica:agent:22222222-2222-4222-8222-222222222222" },
   }),
 );

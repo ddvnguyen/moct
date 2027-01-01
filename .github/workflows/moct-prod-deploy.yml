@@ -35,13 +35,13 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Commit sha to deploy (must already be merged to main)'
+        description: "Commit sha to deploy (must already be merged to main)"
         required: true
         type: string
       confirm:
-        description: 'Type PROD_DEPLOY_ACK to arm the deploy step'
+        description: "Type PROD_DEPLOY_ACK to arm the deploy step"
         required: true
-        default: ''
+        default: ""
         type: string
 
 concurrency:

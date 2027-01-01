@@ -26,6 +26,7 @@ import {
   slugify,
   todayUtc,
   utcnowIso,
+  type Track,
 } from "../models.js";
 import type { Store } from "../../store/store-interface.js";
 
@@ -213,7 +214,7 @@ export async function lessonAdd(
         hint: `allowed tags: ${ALLOWED_TAGS.join(", ")}`,
       };
     }
-    let track;
+    let track: Track;
     try {
       track = await store.getTrack(String(trackId).trim());
     } catch (exc) {

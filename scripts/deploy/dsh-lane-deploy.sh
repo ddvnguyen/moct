@@ -65,7 +65,7 @@ export LANE
 case "$REF" in integration|stable|snapshot) ;; *) echo "unknown ref '$REF'" >&2; exit 2 ;; esac
 if [ "$DATE" = "-" ]; then DATE=""; fi
 if [ "$REF" = "snapshot" ]; then
-  if ! printf '%s' "$DATE" | grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$'; then
+  if ! grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$' <<< "$DATE"; then
     echo "ref=snapshot needs date in ddMMyy (e.g. 20Oct26), got '${DATE:-unset}'" >&2
     exit 2
   fi

@@ -8,7 +8,14 @@ let reply = () => ({ status: 200, body: { id: "x", identifier: "M-1" } });
 const fake = http.createServer(async (req, res) => {
   let raw = "";
   for await (const c of req) raw += c;
-  calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, ws: req.headers["x-workspace-id"], idem: req.headers["idempotency-key"], body: raw ? JSON.parse(raw) : undefined });
+  calls.push({
+    method: req.method,
+    url: req.url,
+    auth: req.headers.authorization,
+    ws: req.headers["x-workspace-id"],
+    idem: req.headers["idempotency-key"],
+    body: raw ? JSON.parse(raw) : undefined,
+  });
   const r = reply();
   res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify(r.body));
 });
@@ -22,7 +29,12 @@ const tool = (n) => w.WRITE_TOOLS.find((t) => t.def.name === n);
 
 test("every write uses the agent token and workspace, never the owner PAT", async () => {
   calls.length = 0;
-  await tool("add_comment").run({ issue: "M-9", content: "hi", parent_comment_id: "p1", idempotency_key: "k" });
+  await tool("add_comment").run({
+    issue: "M-9",
+    content: "hi",
+    parent_comment_id: "p1",
+    idempotency_key: "k",
+  });
   await tool("create_issue").run({ title: "t", assignee_id: "a", assignee_type: "agent" });
   await tool("update_issue").run({ issue: "M-9", status: "in_review", assignee_id: "" });
   await tool("create_doc").run({ title: "d" });
@@ -42,13 +54,22 @@ test("every write uses the agent token and workspace, never the owner PAT", asyn
 test("a rejected agent token fails with a clear error and sends no second request", async () => {
   calls.length = 0;
   reply = () => ({ status: 401, body: { error: "invalid token" } });
-  await assert.rejects(tool("add_comment").run({ issue: "M-9", content: "hi" }), /agent token is invalid, expired or revoked.*owner token is not used as a fallback/);
+  await assert.rejects(
+    tool("add_comment").run({ issue: "M-9", content: "hi" }),
+    /agent token is invalid, expired or revoked.*owner token is not used as a fallback/,
+  );
   assert.equal(calls.length, 1);
   reply = () => ({ status: 200, body: {} });
 });
 
 test("write tools are exactly the five gateway writes and none is read-only", () => {
-  assert.deepEqual(w.WRITE_TOOLS.map((t) => t.def.name).sort(), ["add_comment", "create_doc", "create_issue", "edit_doc", "update_issue"]);
+  assert.deepEqual(w.WRITE_TOOLS.map((t) => t.def.name).sort(), [
+    "add_comment",
+    "create_doc",
+    "create_issue",
+    "edit_doc",
+    "update_issue",
+  ]);
   for (const t of w.WRITE_TOOLS) assert.equal(t.def.annotations.readOnlyHint, false);
 });
 
@@ -56,10 +77,24 @@ test("identity check refuses missing, non-mag_ and owner tokens", async () => {
   assert.equal(w.writeIdentityProblem(), "");
   const { execFileSync } = await import("node:child_process");
   const probe = (agent) =>
-    execFileSync(process.execPath, ["--input-type=module", "-e", `const w=await import("./writes.mjs");try{await w.WRITE_TOOLS[2].run({issue:"M-1",content:"x"})}catch(e){console.log(e.message)}`], {
-      cwd: import.meta.dirname,
-      env: { PATH: process.env.PATH, MULTICA_URL: process.env.MULTICA_URL, MULTICA_TOKEN: "mul_owner_pat", MULTICA_WORKSPACE_ID: "ws-1", MULTICA_AGENT_TOKEN: agent },
-    }).toString();
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const w=await import("./writes.mjs");try{await w.WRITE_TOOLS[2].run({issue:"M-1",content:"x"})}catch(e){console.log(e.message)}`,
+      ],
+      {
+        cwd: import.meta.dirname,
+        env: {
+          PATH: process.env.PATH,
+          MULTICA_URL: process.env.MULTICA_URL,
+          MULTICA_TOKEN: "mul_owner_pat",
+          MULTICA_WORKSPACE_ID: "ws-1",
+          MULTICA_AGENT_TOKEN: agent,
+        },
+      },
+    ).toString();
   calls.length = 0;
   assert.match(probe(""), /no mag_ agent token is configured/);
   assert.match(probe("mul_owner_pat"), /is not a mag_ agent token/);

@@ -16,14 +16,37 @@ const READ_TIMEOUT_MS = Number(process.env.MULTICA_WRITE_TIMEOUT_MS || 30000);
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
-const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
-const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
-const START = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const schema = (properties, required = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+const RO = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const DESTRUCTIVE = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+const START = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
 
 export class ControlError extends Error {}
 
-const clip = (text, max) => (typeof text === "string" && text.length > max ? `${text.slice(0, max)}… [+${text.length - max} chars]` : text);
+const clip = (text, max) =>
+  typeof text === "string" && text.length > max
+    ? `${text.slice(0, max)}… [+${text.length - max} chars]`
+    : text;
 const clipJson = (value, max) => {
   if (value === undefined || value === null) return undefined;
   const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -48,14 +71,23 @@ async function readGet(path) {
   let res;
   try {
     res = await fetch(base + path, {
-      headers: { Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`, "X-Workspace-ID": currentWorkspaceId(), Accept: "application/json" },
+      headers: {
+        Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`,
+        "X-Workspace-ID": currentWorkspaceId(),
+        Accept: "application/json",
+      },
       signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new ControlError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new ControlError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   const text = await res.text();
-  if (!res.ok) throw new ControlError(`Multica returned HTTP ${res.status} for GET ${path}: ${text.slice(0, 200)}`);
+  if (!res.ok)
+    throw new ControlError(
+      `Multica returned HTTP ${res.status} for GET ${path}: ${text.slice(0, 200)}`,
+    );
   return text.trim() ? JSON.parse(text) : {};
 }
 
@@ -67,18 +99,30 @@ async function taskGet(path, what) {
   let res;
   try {
     res = await fetch(base + path, {
-      headers: { Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`, "X-Workspace-ID": currentWorkspaceId(), Accept: "application/json" },
+      headers: {
+        Authorization: `Bearer ${process.env.MULTICA_TOKEN || cfg.token}`,
+        "X-Workspace-ID": currentWorkspaceId(),
+        Accept: "application/json",
+      },
       signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new ControlError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new ControlError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   const text = await res.text();
   if (!res.ok) {
     let msg = text.slice(0, 300);
-    try { msg = JSON.parse(text).error || JSON.parse(text).message || msg; } catch { /* not json */ }
+    try {
+      msg = JSON.parse(text).error || JSON.parse(text).message || msg;
+    } catch {
+      /* not json */
+    }
     if (res.status === 404 && /404 page not found|method not allowed/i.test(text)) {
-      throw new ControlError(`${what} is not available on this Multica server (GET ${path.replace(UUID, "{taskId}")} is missing): deploy multica-x with the M-1145 task endpoint, then restart mmx-mcp`);
+      throw new ControlError(
+        `${what} is not available on this Multica server (GET ${path.replace(UUID, "{taskId}")} is missing): deploy multica-x with the M-1145 task endpoint, then restart mmx-mcp`,
+      );
     }
     throw new ControlError(`Multica returned HTTP ${res.status} for GET ${path}: ${msg}`);
   }
@@ -159,7 +203,13 @@ export const CONTROL_TOOLS = [
       description:
         "Cancel one agent run (running or queued) by task id, recorded as the Claude Arc agent. Returns the previous status (from the live snapshot, when found) and the run after cancellation. reason is recorded in the result only; Multica's cancel endpoint takes no reason.",
       annotations: DESTRUCTIVE,
-      inputSchema: schema({ task_id: str("Run (task) UUID to cancel."), reason: str("Optional short reason, recorded in the audit result.") }, ["task_id"]),
+      inputSchema: schema(
+        {
+          task_id: str("Run (task) UUID to cancel."),
+          reason: str("Optional short reason, recorded in the audit result."),
+        },
+        ["task_id"],
+      ),
     },
     async run(a) {
       const taskId = uuid(a, "task_id");
@@ -186,11 +236,22 @@ export const CONTROL_TOOLS = [
       inputSchema: schema(
         {
           agent_id: str("Agent UUID whose active runs to inspect/cancel."),
-          issue: str("Only runs on this issue: identifier like M-1145, issue UUID, or part of the title."),
+          issue: str(
+            "Only runs on this issue: identifier like M-1145, issue UUID, or part of the title.",
+          ),
           kind: str("Only runs of this kind (e.g. issue, autopilot, chat, quick_create)."),
-          status: str("Only runs with this exact status (queued, dispatched, running, waiting_local_directory, deferred)."),
-          dry_run: { type: "boolean", description: "Preview only (default true). Nothing is cancelled unless confirm is true." },
-          confirm: { type: "boolean", description: "Set true to actually cancel the matched runs." },
+          status: str(
+            "Only runs with this exact status (queued, dispatched, running, waiting_local_directory, deferred).",
+          ),
+          dry_run: {
+            type: "boolean",
+            description:
+              "Preview only (default true). Nothing is cancelled unless confirm is true.",
+          },
+          confirm: {
+            type: "boolean",
+            description: "Set true to actually cancel the matched runs.",
+          },
         },
         ["agent_id"],
       ),
@@ -198,7 +259,9 @@ export const CONTROL_TOOLS = [
     async run(a) {
       const agent = uuid(a, "agent_id");
       const snap = await readGet("/api/agent-task-snapshot");
-      const rows = (Array.isArray(snap) ? snap : []).filter((t) => t.agent_id === agent && !TERMINAL.has(t.status));
+      const rows = (Array.isArray(snap) ? snap : []).filter(
+        (t) => t.agent_id === agent && !TERMINAL.has(t.status),
+      );
       const wantIssue = typeof a.issue === "string" ? a.issue.trim().toLowerCase() : "";
       const wantKind = typeof a.kind === "string" ? a.kind.trim() : "";
       const wantStatus = typeof a.status === "string" ? a.status.trim() : "";
@@ -206,7 +269,9 @@ export const CONTROL_TOOLS = [
         if (wantKind && String(t.kind || "") !== wantKind) return false;
         if (wantStatus && String(t.status || "") !== wantStatus) return false;
         if (wantIssue) {
-          const hay = [t.issue_identifier, t.issue_id, t.issue_title].filter(Boolean).map((s) => String(s).toLowerCase());
+          const hay = [t.issue_identifier, t.issue_id, t.issue_title]
+            .filter(Boolean)
+            .map((s) => String(s).toLowerCase());
           if (!hay.some((s) => s === wantIssue || s.includes(wantIssue))) return false;
         }
         return true;
@@ -219,17 +284,28 @@ export const CONTROL_TOOLS = [
           ...audit(),
           dry_run: true,
           agent_id: agent,
-          filters: { issue: wantIssue || undefined, kind: wantKind || undefined, status: wantStatus || undefined },
+          filters: {
+            issue: wantIssue || undefined,
+            kind: wantKind || undefined,
+            status: wantStatus || undefined,
+          },
           matched_count: preview.length,
           matched: preview,
-          note: preview.length ? `Preview only. Re-run with confirm:true to cancel ${preview.length} run(s).` : "No active runs matched; nothing to cancel.",
+          note: preview.length
+            ? `Preview only. Re-run with confirm:true to cancel ${preview.length} run(s).`
+            : "No active runs matched; nothing to cancel.",
         };
       }
       const results = [];
       for (const t of matched) {
         try {
           const res = await writeApi("POST", `/api/tasks/${enc(t.id)}/cancel`);
-          results.push({ task_id: t.id, ok: true, status_before: t.status, status_after: res?.status });
+          results.push({
+            task_id: t.id,
+            ok: true,
+            status_before: t.status,
+            status_after: res?.status,
+          });
         } catch (err) {
           results.push({ task_id: t.id, ok: false, status_before: t.status, error: err.message });
         }
@@ -273,7 +349,9 @@ export const CONTROL_TOOLS = [
           task_id: str("Run (task) UUID."),
           since: int("Only messages with seq greater than this."),
           limit: int("How many of the newest messages to return (default 40, max 200)."),
-          max_chars: int("Clip each content/input/output field to this many characters (default 2000, max 20000)."),
+          max_chars: int(
+            "Clip each content/input/output field to this many characters (default 2000, max 20000).",
+          ),
         },
         ["task_id"],
       ),
@@ -285,7 +363,9 @@ export const CONTROL_TOOLS = [
       const max = Math.min(Math.max(Number(a.max_chars) || 2000, 100), 20000);
       const q = since !== null ? `?since=${since}` : "";
       const all = await taskGet(`/api/tasks/${enc(taskId)}/messages${q}`, "run_logs");
-      const list = (Array.isArray(all) ? all : all.messages || []).slice().sort((x, y) => Number(x.seq || 0) - Number(y.seq || 0));
+      const list = (Array.isArray(all) ? all : all.messages || [])
+        .slice()
+        .sort((x, y) => Number(x.seq || 0) - Number(y.seq || 0));
       const tail = list.slice(-limit);
       return {
         tool: "run_logs",
@@ -306,7 +386,16 @@ export const CONTROL_TOOLS = [
       description:
         "Start a new run from an existing issue-linked run, recorded as the Claude Arc agent. fresh:true starts without the previous run's session context. Returns the new run.",
       annotations: START,
-      inputSchema: schema({ task_id: str("Source run (task) UUID to rerun."), fresh: { type: "boolean", description: "Start fresh (no prior session context). Default false." } }, ["task_id"]),
+      inputSchema: schema(
+        {
+          task_id: str("Source run (task) UUID to rerun."),
+          fresh: {
+            type: "boolean",
+            description: "Start fresh (no prior session context). Default false.",
+          },
+        },
+        ["task_id"],
+      ),
     },
     async run(a) {
       const taskId = uuid(a, "task_id");
@@ -322,7 +411,10 @@ export const CONTROL_TOOLS = [
       description:
         "Switch a still-queued issue run to another agent, recorded as the Claude Arc agent. Returns the cancelled source run, the replacement run, and whether the issue assignee was updated.",
       annotations: START,
-      inputSchema: schema({ task_id: str("Queued run (task) UUID."), agent_id: str("Target agent UUID.") }, ["task_id", "agent_id"]),
+      inputSchema: schema(
+        { task_id: str("Queued run (task) UUID."), agent_id: str("Target agent UUID.") },
+        ["task_id", "agent_id"],
+      ),
     },
     async run(a) {
       const taskId = uuid(a, "task_id");

@@ -11,12 +11,18 @@ function str(args: Record<string, unknown>, key: string): string {
   return String(v).trim();
 }
 
-async function ownerPresence(store: Store, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function ownerPresence(
+  store: Store,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   const workspaceId = str(args, "workspaceId") || str(args, "workspace_id");
   if (!workspaceId) {
     return { ok: false, error: "workspaceId is required" };
   }
-  const result = await store.presence.getOwnerPresence({ workspaceId, ...(args["now"] !== undefined ? { now: args["now"] } : {}) });
+  const result = await store.presence.getOwnerPresence({
+    workspaceId,
+    ...(args["now"] !== undefined ? { now: args["now"] } : {}),
+  });
   return { ok: true, ...result };
 }
 

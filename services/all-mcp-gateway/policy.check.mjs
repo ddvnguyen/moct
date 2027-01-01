@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { beforeToolCall, classifyTool, setPolicyOverride, clearPolicyOverrides, beforeToolCallWithOverrides } from "./policy.mjs";
+import {
+  beforeToolCall,
+  classifyTool,
+  setPolicyOverride,
+  clearPolicyOverrides,
+  beforeToolCallWithOverrides,
+} from "./policy.mjs";
 
 test("explicit read-only namespace allowed", () => {
   for (const tool of ["search", "list_things"]) {
@@ -35,15 +41,30 @@ test("unknown namespaces fail closed without readOnlyHint", () => {
 
 test("readOnlyHint allows reads in any namespace", () => {
   for (const ns of ["mmx", "grafana", "github", "termix", "newupstream"]) {
-    const viaAnnotations = beforeToolCall({ namespace: ns, tool: "anything", args: {}, annotations: { readOnlyHint: true } });
+    const viaAnnotations = beforeToolCall({
+      namespace: ns,
+      tool: "anything",
+      args: {},
+      annotations: { readOnlyHint: true },
+    });
     assert.equal(viaAnnotations.allow, true, `${ns} annotations`);
-    const viaFlag = beforeToolCall({ namespace: ns, tool: "anything", args: {}, readOnlyHint: true });
+    const viaFlag = beforeToolCall({
+      namespace: ns,
+      tool: "anything",
+      args: {},
+      readOnlyHint: true,
+    });
     assert.equal(viaFlag.allow, true, `${ns} flag`);
   }
 });
 
 test("readOnlyHint: false still allowed for allowlisted namespaces", () => {
-  const r = beforeToolCall({ namespace: "mmx", tool: "create_issue", args: {}, annotations: { readOnlyHint: false } });
+  const r = beforeToolCall({
+    namespace: "mmx",
+    tool: "create_issue",
+    args: {},
+    annotations: { readOnlyHint: false },
+  });
   assert.equal(r.allow, true);
 });
 
@@ -53,7 +74,12 @@ test("termix writes are allowed through the gateway", () => {
 });
 
 test("termix reads allowed with readOnlyHint", () => {
-  const r = beforeToolCall({ namespace: "termix", tool: "list_runs", args: {}, annotations: { readOnlyHint: true } });
+  const r = beforeToolCall({
+    namespace: "termix",
+    tool: "list_runs",
+    args: {},
+    annotations: { readOnlyHint: true },
+  });
   assert.equal(r.allow, true);
 });
 
@@ -63,7 +89,12 @@ test("github writes are allowed through the gateway", () => {
 });
 
 test("github reads allowed with readOnlyHint", () => {
-  const r = beforeToolCall({ namespace: "github", tool: "list_pull_requests", args: {}, annotations: { readOnlyHint: true } });
+  const r = beforeToolCall({
+    namespace: "github",
+    tool: "list_pull_requests",
+    args: {},
+    annotations: { readOnlyHint: true },
+  });
   assert.equal(r.allow, true);
 });
 
@@ -78,13 +109,20 @@ test("policy override works", () => {
 });
 
 test("beforeToolCallWithOverrides forwards readOnlyHint", () => {
-  const r = beforeToolCallWithOverrides({ namespace: "mmx", tool: "memory_search", annotations: { readOnlyHint: true } });
+  const r = beforeToolCallWithOverrides({
+    namespace: "mmx",
+    tool: "memory_search",
+    annotations: { readOnlyHint: true },
+  });
   assert.equal(r.allow, true);
 });
 
 test("classifyTool kinds", () => {
   assert.equal(classifyTool("searxng", "search"), "read");
-  assert.equal(classifyTool("mmx", "memory_search", { annotations: { readOnlyHint: true } }), "read");
+  assert.equal(
+    classifyTool("mmx", "memory_search", { annotations: { readOnlyHint: true } }),
+    "read",
+  );
   assert.equal(classifyTool("mmx", "memory_search"), "unknown");
   assert.equal(classifyTool("termix", "run_command"), "write");
   assert.equal(classifyTool("github", "get_repo"), "unknown");

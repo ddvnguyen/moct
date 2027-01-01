@@ -28,8 +28,16 @@ test("iconEntries prefers the data: URI and honours MMX_ICON_URL / MMX_ICON_DATA
   assert.equal(list[0].mimeType, "image/png");
   assert.deepEqual(list[0].sizes, ["256x256"]);
   assert.equal(list[1].src, "https://multica.ddvnguyen.com/mmx/icon.png");
-  assert.deepEqual(icons.iconEntries({ MMX_ICON_URL: "" }).map((i) => i.src.startsWith("data:")), [true]);
-  assert.deepEqual(icons.iconEntries({ MMX_ICON_DATA_URI: "0", MMX_ICON_URL: "https://example.test/mmx/icon.png" }).map((i) => i.src), ["https://example.test/mmx/icon.png"]);
+  assert.deepEqual(
+    icons.iconEntries({ MMX_ICON_URL: "" }).map((i) => i.src.startsWith("data:")),
+    [true],
+  );
+  assert.deepEqual(
+    icons
+      .iconEntries({ MMX_ICON_DATA_URI: "0", MMX_ICON_URL: "https://example.test/mmx/icon.png" })
+      .map((i) => i.src),
+    ["https://example.test/mmx/icon.png"],
+  );
 });
 
 test("a running server serves the icons without auth and advertises them in initialize", async () => {
@@ -74,8 +82,20 @@ test("a running server serves the icons without auth and advertises them in init
 
     const init = await fetch(`${base}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "icon-check", version: "0" } } }),
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "icon-check", version: "0" },
+        },
+      }),
     });
     assert.equal(init.status, 200);
     const payload = await init.json();

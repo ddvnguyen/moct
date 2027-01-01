@@ -37,7 +37,8 @@ export function pluginEnvFromEnv(env: NodeJS.ProcessEnv = process.env): PluginEn
   const rawInstallations = env["MOCT_PLUGIN_INSTALLATIONS"];
   if (!rawPort || !rawInstallations) return undefined;
   const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("MOCT_PLUGIN_PORT must be a TCP port");
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error("MOCT_PLUGIN_PORT must be a TCP port");
   return {
     port,
     installations: parseInstallations(rawInstallations),
@@ -50,11 +51,17 @@ export function parseInstallations(raw: string): ReadonlyMap<string, PluginInsta
   if (!isRecord(parsed)) throw new Error("MOCT_PLUGIN_INSTALLATIONS must be a JSON object");
   const out = new Map<string, PluginInstallationBinding>();
   for (const [installationId, value] of Object.entries(parsed)) {
-    if (!UUID.test(installationId)) throw new Error("MOCT_PLUGIN_INSTALLATIONS keys must be installation UUIDs");
-    if (!isRecord(value) || typeof value["workspaceId"] !== "string" || value["workspaceId"] === "") {
+    if (!UUID.test(installationId))
+      throw new Error("MOCT_PLUGIN_INSTALLATIONS keys must be installation UUIDs");
+    if (
+      !isRecord(value) ||
+      typeof value["workspaceId"] !== "string" ||
+      value["workspaceId"] === ""
+    ) {
       throw new Error(`MOCT_PLUGIN_INSTALLATIONS.${installationId} needs a workspaceId`);
     }
-    if (typeof value["secret"] !== "string") throw new Error(`MOCT_PLUGIN_INSTALLATIONS.${installationId} needs a secret`);
+    if (typeof value["secret"] !== "string")
+      throw new Error(`MOCT_PLUGIN_INSTALLATIONS.${installationId} needs a secret`);
     out.set(installationId.toLowerCase(), {
       installationId: installationId.toLowerCase(),
       workspaceId: value["workspaceId"],
@@ -69,8 +76,10 @@ export function parseMcpTokens(raw: string): ReadonlyMap<string, string> {
   if (!isRecord(parsed)) throw new Error("MOCT_PLUGIN_MCP_TOKENS must be a JSON object");
   const out = new Map<string, string>();
   for (const [token, workspaceId] of Object.entries(parsed)) {
-    if (token.length < 32) throw new Error("MOCT_PLUGIN_MCP_TOKENS tokens must be at least 32 characters");
-    if (typeof workspaceId !== "string" || workspaceId === "") throw new Error("MOCT_PLUGIN_MCP_TOKENS values must be workspace ids");
+    if (token.length < 32)
+      throw new Error("MOCT_PLUGIN_MCP_TOKENS tokens must be at least 32 characters");
+    if (typeof workspaceId !== "string" || workspaceId === "")
+      throw new Error("MOCT_PLUGIN_MCP_TOKENS values must be workspace ids");
     out.set(token, workspaceId);
   }
   return out;

@@ -414,6 +414,7 @@ function scopedWorkspaceSteps(
         args: { settings: { features: { [featureId]: false } } },
         args_from: { agentId: AGENT_ID_FROM },
         // eslint-disable-next-line unicorn/no-thenable -- wire contract: post-spawn steps carry a `then` key
+        // biome-ignore lint/suspicious/noThenProperty: wire contract: post-spawn steps carry a `then` key
         then: "re-read features[].value once",
         note: "REVOKE then ESCALATE to the owner — the agent is not in a scoped worktree, so it must not hold auto-allow. Never loop.",
       },
@@ -444,6 +445,7 @@ function autoPermissionPlan(
             args: { settings: { features: { [featureId]: true } } },
             args_from: { agentId: AGENT_ID_FROM },
             // eslint-disable-next-line unicorn/no-thenable -- wire contract: post-spawn steps carry a `then` key
+            // biome-ignore lint/suspicious/noThenProperty: wire contract: post-spawn steps carry a `then` key
             then: `re-read features[${featureId}].value once`,
           },
           note:

@@ -12,9 +12,11 @@ export function parseClientTokens(raw) {
   } catch {
     throw new Error("MMX_CLIENT_TOKENS must be a JSON object (client name -> token)"); // never echo the value
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("MMX_CLIENT_TOKENS must be a JSON object (client name -> token)");
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error("MMX_CLIENT_TOKENS must be a JSON object (client name -> token)");
   return Object.entries(parsed).map(([client, token]) => {
-    if (typeof token !== "string" || token.length < 32) throw new Error(`MMX_CLIENT_TOKENS: token for ${client} must be at least 32 characters`);
+    if (typeof token !== "string" || token.length < 32)
+      throw new Error(`MMX_CLIENT_TOKENS: token for ${client} must be at least 32 characters`);
     return { client, hash: digest(token) };
   });
 }

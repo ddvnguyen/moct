@@ -129,7 +129,9 @@ function lastActivityMs(record) {
 export function planCompaction(records, opts = {}) {
   const staleDays = Number.isFinite(opts.staleDays) ? opts.staleDays : DEFAULT_STALE_DAYS;
   const maxStaleUses = Number.isFinite(opts.maxStaleUses) ? opts.maxStaleUses : 0;
-  const nearThreshold = Number.isFinite(opts.nearThreshold) ? opts.nearThreshold : DEFAULT_NEAR_THRESHOLD;
+  const nearThreshold = Number.isFinite(opts.nearThreshold)
+    ? opts.nearThreshold
+    : DEFAULT_NEAR_THRESHOLD;
   const includeDecisions = Boolean(opts.includeDecisions);
   const includeRules = Boolean(opts.includeRules);
   const nowMs = opts.now ? Date.parse(opts.now) : Date.now();
@@ -168,7 +170,13 @@ export function planCompaction(records, opts = {}) {
   for (const r of active) {
     const prot = protectionReason(r, { includeRules });
     if (prot !== null) {
-      protectedRecords.push({ id: r.id, type: r.type, reason: prot, tokens: recordTokens(r), title: r.title ?? "" });
+      protectedRecords.push({
+        id: r.id,
+        type: r.type,
+        reason: prot,
+        tokens: recordTokens(r),
+        title: r.title ?? "",
+      });
     }
   }
 
@@ -224,7 +232,12 @@ export function planCompaction(records, opts = {}) {
       if (match) {
         const score = titleJaccard(match.title, r.title).toFixed(2);
         keptIds.add(match.id);
-        addCandidate(r, "near_duplicate", `near-duplicate title (${score}) of ${match.id}`, match.id);
+        addCandidate(
+          r,
+          "near_duplicate",
+          `near-duplicate title (${score}) of ${match.id}`,
+          match.id,
+        );
       } else {
         kept.push(r);
       }
@@ -258,7 +271,9 @@ export function planCompaction(records, opts = {}) {
     }
   }
 
-  const candidates = [...candidatesById.values()].sort((a, b) => b.tokens - a.tokens || a.id.localeCompare(b.id));
+  const candidates = [...candidatesById.values()].sort(
+    (a, b) => b.tokens - a.tokens || a.id.localeCompare(b.id),
+  );
   const reclaimableTokens = candidates.reduce((sum, c) => sum + c.tokens, 0);
   const protectedTokens = protectedRecords.reduce((sum, p) => sum + p.tokens, 0);
 
@@ -279,7 +294,8 @@ export function planCompaction(records, opts = {}) {
       protectedTokens,
       candidateRecords: candidates.length,
       reclaimableTokens,
-      reclaimablePct: totalTokens > 0 ? Number(((reclaimableTokens / totalTokens) * 100).toFixed(1)) : 0,
+      reclaimablePct:
+        totalTokens > 0 ? Number(((reclaimableTokens / totalTokens) * 100).toFixed(1)) : 0,
       retainedRecords: active.length - candidates.length,
       retainedTokens: totalTokens - reclaimableTokens,
     },
@@ -305,10 +321,17 @@ export function formatReportMarkdown(plan, applyResult = null) {
     lines.push(`| \`${cat}\` | ${stats.count} | ${stats.tokens.toLocaleString("en-US")} |`);
   }
   if (plan.candidates.length > 0) {
-    lines.push("", "### Top Candidates (up to 20)", "| ID | Type | Home | Tokens | Category | Reason | Title |", "| --- | --- | --- | ---: | --- | --- | --- |");
+    lines.push(
+      "",
+      "### Top Candidates (up to 20)",
+      "| ID | Type | Home | Tokens | Category | Reason | Title |",
+      "| --- | --- | --- | ---: | --- | --- | --- |",
+    );
     for (const c of plan.candidates.slice(0, 20)) {
       const title = c.title.replace(/\|/g, "\\|").slice(0, 60);
-      lines.push(`| \`${c.id}\` | ${c.type} | ${c.home} | ${c.tokens} | \`${c.category}\` | ${c.reason} | ${title} |`);
+      lines.push(
+        `| \`${c.id}\` | ${c.type} | ${c.home} | ${c.tokens} | \`${c.category}\` | ${c.reason} | ${title} |`,
+      );
     }
   }
   if (applyResult) {
@@ -325,7 +348,12 @@ export function formatReportMarkdown(plan, applyResult = null) {
   return lines.join("\n");
 }
 
-export async function fetchActiveRecords({ baseUrl, workspaceId, expertId = "-", fetchImpl = fetch }) {
+export async function fetchActiveRecords({
+  baseUrl,
+  workspaceId,
+  expertId = "-",
+  fetchImpl = fetch,
+}) {
   const base = baseUrl.replace(/\/+$/, "");
   const all = [];
   let cursor = null;
@@ -354,7 +382,18 @@ export async function fetchActiveRecords({ baseUrl, workspaceId, expertId = "-",
   return all;
 }
 
-export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxActions = Infinity, includeNear = false, includeDiary = false, fetchImpl = fetch }) {
+export async function applyCompaction(
+  plan,
+  {
+    baseUrl,
+    workspaceId,
+    token,
+    maxActions = Infinity,
+    includeNear = false,
+    includeDiary = false,
+    fetchImpl = fetch,
+  },
+) {
   if (!token || !token.trim()) {
     throw new Error("MOCT_TEAM_TOKEN (or --token) is required for --apply");
   }
@@ -381,18 +420,21 @@ export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxAc
       continue;
     }
     const qs = new URLSearchParams({ workspaceId, all: "1" });
-    const res = await fetchImpl(`${base}/team/v1/memory/${encodeURIComponent(c.id)}/retract?${qs.toString()}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token.trim()}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
+    const res = await fetchImpl(
+      `${base}/team/v1/memory/${encodeURIComponent(c.id)}/retract?${qs.toString()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token.trim()}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          baseVersion: c.version,
+          reason: `M-1333 compaction (${c.category}): ${c.reason}`,
+        }),
       },
-      body: JSON.stringify({
-        baseVersion: c.version,
-        reason: `M-1333 compaction (${c.category}): ${c.reason}`,
-      }),
-    });
+    );
     if (!res.ok) {
       const body = await res.text();
       failed.push({ id: c.id, status: res.status, error: body.slice(0, 200) });
@@ -432,25 +474,60 @@ function parseArgs(argv) {
       return argv[i];
     };
     switch (arg) {
-      case "--base-url": out.baseUrl = next(); break;
-      case "--workspace": out.workspaceId = next(); break;
-      case "--expert": out.expertId = next(); break;
-      case "--token": out.token = next(); break;
-      case "--input": out.input = next(); break;
-      case "--stale-days": out.staleDays = Number(next()); break;
-      case "--max-stale-uses": out.maxStaleUses = Number(next()); break;
-      case "--near-threshold": out.nearThreshold = Number(next()); break;
-      case "--include-decisions": out.includeDecisions = true; break;
-      case "--include-rules": out.includeRules = true; break;
-      case "--include-near": out.includeNear = true; break;
-      case "--include-diary": out.includeDiary = true; break;
-      case "--max-actions": out.maxActions = Number(next()); break;
-      case "--apply": out.apply = true; break;
-      case "--json": out.json = true; break;
-      case "--now": out.now = next(); break;
+      case "--base-url":
+        out.baseUrl = next();
+        break;
+      case "--workspace":
+        out.workspaceId = next();
+        break;
+      case "--expert":
+        out.expertId = next();
+        break;
+      case "--token":
+        out.token = next();
+        break;
+      case "--input":
+        out.input = next();
+        break;
+      case "--stale-days":
+        out.staleDays = Number(next());
+        break;
+      case "--max-stale-uses":
+        out.maxStaleUses = Number(next());
+        break;
+      case "--near-threshold":
+        out.nearThreshold = Number(next());
+        break;
+      case "--include-decisions":
+        out.includeDecisions = true;
+        break;
+      case "--include-rules":
+        out.includeRules = true;
+        break;
+      case "--include-near":
+        out.includeNear = true;
+        break;
+      case "--include-diary":
+        out.includeDiary = true;
+        break;
+      case "--max-actions":
+        out.maxActions = Number(next());
+        break;
+      case "--apply":
+        out.apply = true;
+        break;
+      case "--json":
+        out.json = true;
+        break;
+      case "--now":
+        out.now = next();
+        break;
       case "-h":
-      case "--help": out.help = true; break;
-      default: throw new Error(`unknown option: ${arg}`);
+      case "--help":
+        out.help = true;
+        break;
+      default:
+        throw new Error(`unknown option: ${arg}`);
     }
   }
   return out;
@@ -459,19 +536,34 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("Usage: node tools/memory-compact/memory-compact.mjs [--input file | --base-url url --workspace id] [--apply --token tok] [--json]");
+    console.log(
+      "Usage: node tools/memory-compact/memory-compact.mjs [--input file | --base-url url --workspace id] [--apply --token tok] [--json]",
+    );
     return;
   }
   let records;
   if (args.input) {
     const raw = JSON.parse(await readFile(args.input, "utf8"));
-    records = Array.isArray(raw) ? raw : Array.isArray(raw.results) ? raw.results : Array.isArray(raw.records) ? raw.records : null;
-    if (!records) throw new Error("--input JSON must be an array or an object with results/records array");
+    records = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw.results)
+        ? raw.results
+        : Array.isArray(raw.records)
+          ? raw.records
+          : null;
+    if (!records)
+      throw new Error("--input JSON must be an array or an object with results/records array");
   } else {
     if (!args.baseUrl || !args.workspaceId) {
-      throw new Error("provide --input <file> or both --base-url and --workspace (or MOCT_BASE_URL / MOCT_WORKSPACE_ID)");
+      throw new Error(
+        "provide --input <file> or both --base-url and --workspace (or MOCT_BASE_URL / MOCT_WORKSPACE_ID)",
+      );
     }
-    records = await fetchActiveRecords({ baseUrl: args.baseUrl, workspaceId: args.workspaceId, expertId: args.expertId });
+    records = await fetchActiveRecords({
+      baseUrl: args.baseUrl,
+      workspaceId: args.workspaceId,
+      expertId: args.expertId,
+    });
   }
 
   const plan = planCompaction(records, {

@@ -43,7 +43,9 @@ function tar(args) {
 function filesOf(dir, skip = []) {
   const out = [];
   const walk = (current, prefix) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    for (const entry of fs
+      .readdirSync(current, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (prefix === "" && skip.includes(entry.name)) continue;
       const full = path.join(current, entry.name);
       const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
@@ -116,10 +118,12 @@ function verify(tarball, installed) {
       }
       const a = sha256(path.join(installed, rel));
       const b = sha256(path.join(root, rel));
-      if (a !== b) differences.push(`DIFFERS ${rel} installed=${a.slice(0, 12)} artifact=${b.slice(0, 12)}`);
+      if (a !== b)
+        differences.push(`DIFFERS ${rel} installed=${a.slice(0, 12)} artifact=${b.slice(0, 12)}`);
     }
     for (const rel of actual) {
-      if (!expectedSet.has(rel)) differences.push(`EXTRA   ${rel} is installed but not in the artifact`);
+      if (!expectedSet.has(rel))
+        differences.push(`EXTRA   ${rel} is installed but not in the artifact`);
     }
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

@@ -28,7 +28,8 @@ export function gatewayUrlProblem(url) {
 
 /** Id of the workspace the current call targets (the default when none was chosen). */
 export const currentWorkspaceId = () => als.getStore()?.id || defaultWorkspaceId();
-export const currentWorkspace = () => als.getStore() || { id: defaultWorkspaceId(), slug: "", name: "" };
+export const currentWorkspace = () =>
+  als.getStore() || { id: defaultWorkspaceId(), slug: "", name: "" };
 
 let cache = { at: 0, list: [] };
 const TTL_MS = 60_000;
@@ -40,15 +41,25 @@ export async function listWorkspaces({ fresh = false } = {}) {
   let res;
   try {
     res = await fetch(`${base}/api/workspaces`, {
-      headers: { Authorization: `Bearer ${process.env.MULTICA_TOKEN || ""}`, Accept: "application/json" },
+      headers: {
+        Authorization: `Bearer ${process.env.MULTICA_TOKEN || ""}`,
+        Accept: "application/json",
+      },
       signal: AbortSignal.timeout(Number(process.env.MULTICA_TIMEOUT_MS || 10000)),
     });
   } catch (err) {
-    throw new WorkspaceError(`Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`);
+    throw new WorkspaceError(
+      `Multica is unreachable (${err.name === "TimeoutError" ? "timeout" : err.message})`,
+    );
   }
   if (!res.ok) throw new WorkspaceError(`could not list workspaces: HTTP ${res.status}`);
   const rows = await res.json();
-  const list = (Array.isArray(rows) ? rows : []).map((w) => ({ id: w.id, slug: w.slug, name: w.name, issue_prefix: w.issue_prefix }));
+  const list = (Array.isArray(rows) ? rows : []).map((w) => ({
+    id: w.id,
+    slug: w.slug,
+    name: w.name,
+    issue_prefix: w.issue_prefix,
+  }));
   cache = { at: Date.now(), list };
   return list;
 }
@@ -62,9 +73,13 @@ export async function resolveWorkspace(ref) {
     return d || { id: defaultWorkspaceId(), slug: "", name: "" };
   }
   const q = want.toLowerCase();
-  const hit = list.find((w) => w.id.toLowerCase() === q || w.slug?.toLowerCase() === q || w.name?.toLowerCase() === q);
+  const hit = list.find(
+    (w) => w.id.toLowerCase() === q || w.slug?.toLowerCase() === q || w.name?.toLowerCase() === q,
+  );
   if (!hit) {
-    throw new WorkspaceError(`unknown workspace "${want}". Available: ${list.map((w) => w.slug).join(", ") || "(none: the owner token may be bound to one workspace)"}`);
+    throw new WorkspaceError(
+      `unknown workspace "${want}". Available: ${list.map((w) => w.slug).join(", ") || "(none: the owner token may be bound to one workspace)"}`,
+    );
   }
   return hit;
 }
@@ -87,17 +102,24 @@ function parseTokens() {
     } catch {
       console.error("warning: MULTICA_AGENT_TOKENS is not valid JSON; ignored");
     }
-    if (obj && typeof obj === "object") for (const [k, v] of Object.entries(obj)) if (typeof v === "string" && v) out.set(k.toLowerCase(), v);
+    if (obj && typeof obj === "object")
+      for (const [k, v] of Object.entries(obj))
+        if (typeof v === "string" && v) out.set(k.toLowerCase(), v);
   }
   const legacy = process.env.MULTICA_AGENT_TOKEN;
-  if (legacy && defaultWorkspaceId() && !out.has(defaultWorkspaceId().toLowerCase())) out.set(defaultWorkspaceId().toLowerCase(), legacy);
+  if (legacy && defaultWorkspaceId() && !out.has(defaultWorkspaceId().toLowerCase()))
+    out.set(defaultWorkspaceId().toLowerCase(), legacy);
   return out;
 }
 
 /** mag_ agent token for a workspace (by id or slug), or "". */
 export function agentTokenFor(ws = currentWorkspace()) {
   const tokens = parseTokens();
-  return tokens.get(String(ws.id || "").toLowerCase()) || tokens.get(String(ws.slug || "").toLowerCase()) || "";
+  return (
+    tokens.get(String(ws.id || "").toLowerCase()) ||
+    tokens.get(String(ws.slug || "").toLowerCase()) ||
+    ""
+  );
 }
 
 /** Keys that have a write token (for the status view; never the tokens). */
