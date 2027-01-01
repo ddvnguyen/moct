@@ -211,14 +211,14 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
     await assert.rejects(() => applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "" }));
 
     // Default: near_duplicate is report-only and skipped on --apply.
-    const defaultRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch" });
+    const defaultRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch", includeDiary: true });
     assert.deepEqual(defaultRes.retracted, ["r1"]);
     assert.equal(defaultRes.skippedNear, 1);
     assert.equal(defaultRes.skipped, 0);
     assert.equal(defaultRes.failed.length, 0);
 
     // Explicit includeNear: retracts both (capped at 1 to verify maxActions still applies).
-    const nearRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch", includeNear: true, maxActions: 1 });
+    const nearRes = await applyCompaction(plan, { baseUrl, workspaceId: "ws-1", token: "tok_orch", includeNear: true, includeDiary: true, maxActions: 1 });
     assert.equal(nearRes.retracted.length, 1);
     assert.equal(nearRes.skippedNear, 0);
     assert.equal(nearRes.skipped, 1);
@@ -229,4 +229,19 @@ test("fetchActiveRecords paginates and applyCompaction skips near_duplicate unle
   } finally {
     server.close();
   }
+});
+
+test("applyCompaction never retracts run_diary title matches unless includeDiary is set", async () => {
+  const plan = { candidates: [{ id: "d1", category: "run_diary", version: 1, tokens: 10, reason: "x" }] };
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    return new Response("{}", { status: 200 });
+  };
+  const opts = { baseUrl: "http://moct.test", workspaceId: "ws-1", token: "t", fetchImpl };
+  const skipped = await applyCompaction(plan, opts);
+  assert.equal(skipped.skippedDiary, 1);
+  assert.equal(calls.length, 0);
+  await applyCompaction(plan, { ...opts, includeDiary: true });
+  assert.equal(calls.length, 1);
 });

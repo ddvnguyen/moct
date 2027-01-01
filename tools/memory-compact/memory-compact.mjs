@@ -22,6 +22,7 @@
  *   --near-threshold <f>    Title Jaccard similarity for near duplicates (default: 0.7)
  *   --include-decisions     Allow stale detection on unpinned non-owner decisions
  *   --include-rules         Allow duplicate/superseded detection on unpinned non-owner rules
+ *   --include-diary         Allow --apply to retract title-matched run_diary records (report-only by default)
  *   --include-near          Allow --apply to retract title-only near_duplicate matches (report-only by default)
  *   --max-actions <n>       Cap records retracted when --apply is set
  *   --apply                 Retract candidate records via POST /team/v1/memory/:id/retract
@@ -318,6 +319,7 @@ export function formatReportMarkdown(plan, applyResult = null) {
       `- Failed: **${applyResult.failed.length}**`,
       `- Skipped (cap): **${applyResult.skipped}**`,
       `- Skipped (near_duplicate, report-only): **${applyResult.skippedNear ?? 0}**`,
+      `- Skipped (run_diary, report-only): **${applyResult.skippedDiary ?? 0}**`,
     );
   }
   return lines.join("\n");
@@ -352,7 +354,7 @@ export async function fetchActiveRecords({ baseUrl, workspaceId, expertId = "-",
   return all;
 }
 
-export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxActions = Infinity, includeNear = false, fetchImpl = fetch }) {
+export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxActions = Infinity, includeNear = false, includeDiary = false, fetchImpl = fetch }) {
   if (!token || !token.trim()) {
     throw new Error("MOCT_TEAM_TOKEN (or --token) is required for --apply");
   }
@@ -362,8 +364,14 @@ export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxAc
   let retractedTokens = 0;
   let skipped = 0;
   let skippedNear = 0;
+  let skippedDiary = 0;
 
   for (const c of plan.candidates) {
+    // Title patterns also match durable lessons about router/checkup runs: report-only.
+    if (c.category === "run_diary" && !includeDiary) {
+      skippedDiary += 1;
+      continue;
+    }
     if (c.category === "near_duplicate" && !includeNear) {
       skippedNear += 1;
       continue;
@@ -393,7 +401,7 @@ export async function applyCompaction(plan, { baseUrl, workspaceId, token, maxAc
     retracted.push(c.id);
     retractedTokens += c.tokens;
   }
-  return { retracted, retractedTokens, failed, skipped, skippedNear };
+  return { retracted, retractedTokens, failed, skipped, skippedNear, skippedDiary };
 }
 
 function parseArgs(argv) {
@@ -409,6 +417,7 @@ function parseArgs(argv) {
     includeDecisions: false,
     includeRules: false,
     includeNear: false,
+    includeDiary: false,
     maxActions: Infinity,
     apply: false,
     json: false,
@@ -434,6 +443,7 @@ function parseArgs(argv) {
       case "--include-decisions": out.includeDecisions = true; break;
       case "--include-rules": out.includeRules = true; break;
       case "--include-near": out.includeNear = true; break;
+      case "--include-diary": out.includeDiary = true; break;
       case "--max-actions": out.maxActions = Number(next()); break;
       case "--apply": out.apply = true; break;
       case "--json": out.json = true; break;
@@ -484,6 +494,7 @@ async function main() {
       token: args.token,
       maxActions: args.maxActions,
       includeNear: args.includeNear,
+      includeDiary: args.includeDiary,
     });
   }
 
