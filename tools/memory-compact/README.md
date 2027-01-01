@@ -9,17 +9,19 @@ Dry-run and apply compaction helper for MOCT team memory (`/team/v1/memory`).
 - Uses `POST /team/v1/memory/:id/retract` with `baseVersion` and an audit reason so full version history stays intact.
 
 ## Usage
+`--workspace` (and `MOCT_WORKSPACE_ID`) must use the `multica:ws:<uuid>` prefix; passing a bare UUID silently returns only 1 record.
+
 ```bash
 # Dry-run against live MOCT backend
 node tools/memory-compact/memory-compact.mjs \
-  --base-url "$MOCT_BASE_URL" --workspace "$MOCT_WORKSPACE_ID"
+  --base-url "$MOCT_BASE_URL" --workspace "multica:ws:$MULTICA_WORKSPACE_ID"
 
 # Dry-run against an offline JSON snapshot
 node tools/memory-compact/memory-compact.mjs --input snapshot.json --json
 
 # Apply (retract) up to 25 candidates as an orchestrator/human actor
 MOCT_TEAM_TOKEN="..." node tools/memory-compact/memory-compact.mjs \
-  --base-url "$MOCT_BASE_URL" --workspace "$MOCT_WORKSPACE_ID" \
+  --base-url "$MOCT_BASE_URL" --workspace "multica:ws:$MULTICA_WORKSPACE_ID" \
   --apply --max-actions 25
 ```
 
