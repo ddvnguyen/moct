@@ -2962,7 +2962,7 @@ cooling_ledger = {
 agent_row = s.ledger_row_agents(cooling_ledger)
 roster = {
     s.CLAUDE_ARC_ID: {"name": "Claude Arc", "status": "idle"},
-    s.ARCHITECT_ROLE_ID: {"name": "Architect", "status": "idle"},
+    s.ARCHITECT_ROLE_ID: {"name": "Architect", "status": "idle", "subtype": "role"},
 }
 q = {"owner_asks": [{"cluster": "c1", "cards": ["M-1335"]}],
      "decisions": [], "plans": [], "reassign": [], "verdicts": [], "cut_next": [], "items": 1}
@@ -2977,6 +2977,11 @@ assert ping.get("agent") != s.CLAUDE_ARC_ID, ping
 
 n = s.notify_leader("epic", "test", T, agent_row, roster, card=s.LEADER_CARD)
 assert n.get("agent") == s.ARCHITECT_ROLE_ID, n
+# 6) the reset is anchored at the failure: no next-day roll for an old failure
+s.now = lambda: s.parse_ts("2027-01-01T17:00:00Z")
+old = s.classify_failure("You've hit your session limit · resets 12pm (UTC)",
+                         at=s.parse_ts("2027-01-01T11:10:00Z"))
+assert old[3] == "2027-01-01T12:00:00Z", old
 print("PASS M-1335 Claude 5-hour limit, UTC reset parsing, and cooldown fallback to Architect")
 EOF
   npass=$((npass+1)); echo "ok - m1335-claude-5h-utc-and-cooldown-fallback"
