@@ -40,7 +40,7 @@ rl.on("line", (line) => {
       return;
     }
     if (name === "env_probe") {
-      send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ marker: process.env.FAKE_ENV_MARKER || null, hasPath: Boolean(process.env.PATH), cwd: process.cwd() }) }] } });
+      send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ marker: process.env.FAKE_ENV_MARKER || null, hasPath: Boolean(process.env.PATH), leaked: process.env.FAKE_GATEWAY_SECRET || null, cwd: process.cwd() }) }] } });
       return;
     }
     send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unknown tool: ${name}` } });

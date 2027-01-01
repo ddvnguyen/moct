@@ -80,11 +80,11 @@ Notes:
 `STITCH_API_KEY` must be delivered at service start from Infisical (vault.ddvnguyen.com) and must never be written
 to `/etc/all-mcp/env` or committed. Recommended systemd pattern (confirm Infisical project/env/path on deploy):
 
-- Preferred: run the gateway under `infisical run` so the secret exists only in memory, e.g.
-  `ExecStart=/usr/bin/infisical run --projectId=<id> --env=prod --path=/all-mcp -- node /opt/all-mcp-gateway/server.mjs`
-  with a scoped read-only Infisical machine identity credential stored `0600` on `ctrl-mcp`.
-- Fallback (if the CLI wraps signals poorly): an `ExecStartPre` that writes a `umask 077` tmpfs file
-  `/run/all-mcp/runtime.env` (loaded via `EnvironmentFile=-/run/all-mcp/runtime.env`) and `ExecStopPost` that removes it.
+- Fetch into a tmpfs file with an `ExecStartPre=-` step (the leading `-` ignores failure): with
+  `RuntimeDirectory=all-mcp`, write `/run/all-mcp/runtime.env` under `umask 077` using a scoped read-only Infisical
+  machine identity (credential stored `0600` on `ctrl-mcp`), and load it with `EnvironmentFile=-/run/all-mcp/runtime.env`.
+- Do **not** wrap `ExecStart` in `infisical run`: a vault outage would then stop the whole gateway, all upstreams included.
+- A stdio child inherits only `PATH`, `HOME`, `TMPDIR`, `LANG` from the gateway; anything else it needs goes in its `env`.
 - Fail-soft: when `STITCH_API_KEY` is absent/missing in Infisical, the gateway must still boot and keep other upstreams
   healthy; the `stitch` upstream is skipped by config secret-skip (`upstream stitch skipped: unset secret(s) STITCH_API_KEY`).
   Do not use an Infisical flag that crashes the whole gateway for one optional missing key.
@@ -120,9 +120,10 @@ Stitch workspaces can hold large result sets (insights/solutions). Raw unfiltere
 the 40 KB codemode output cap. Filter/summarize inside `codemode` and return only what you need, e.g.:
 
 ```js
-const r = await tools.stitch_stitch_find({ resource: "insights", workspace: "d1343f3a-9b46-4325-9454-5663bd9dcc20" });
-const items = (r?.insights || r?.items || []).map(i => ({ id: i.id, title: i.title, status: i.status }));
-return { count: items.length, items: items.slice(0, 20) };
+// Arguments come from describe_tool; the call returns an MCP result, not the payload itself.
+const r = await tools.stitch_stitch_find({ /* ... */ });
+const data = r.structuredContent ?? JSON.parse(r.content[0].text);
+return Object.keys(data); // inspect the shape first, then return only the fields you need
 ```
 
 (Use `tools.stitch_stitch_find` / the exact names returned by `describe_tool`; codemode names are `${namespace}_${toolName}`.)

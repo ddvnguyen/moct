@@ -32,8 +32,11 @@ test("connectAll isolates a failing upstream so the rest still report", async ()
   await up.close();
 });
 
-test("stdio upstream connects, lists tools, calls a tool, and receives merged env", async () => {
+test("stdio child gets its entry env and PATH, not other gateway secrets", async (t) => {
+  process.env.FAKE_GATEWAY_SECRET = "other-upstream-token";
+  t.after(() => { delete process.env.FAKE_GATEWAY_SECRET; });
   const up = new UpstreamManager();
+  t.after(() => up.close());
   const config = { mcpServers: {
     fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: { FAKE_ENV_MARKER: "stitch-secret-value" } },
   } };
@@ -49,25 +52,28 @@ test("stdio upstream connects, lists tools, calls a tool, and receives merged en
   const parsed = JSON.parse(text);
   assert.equal(parsed.marker, "stitch-secret-value");
   assert.equal(parsed.hasPath, true);
+  assert.equal(parsed.leaked, null);
   await up.close();
   assert.equal(up.clients.size, 0);
 });
 
-test("stdio upstream forwards cwd to the child process", async () => {
+test("stdio upstream forwards cwd to the child process", async (t) => {
   const up = new UpstreamManager();
+  t.after(() => up.close());
   const config = { mcpServers: {
-    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], cwd: __dirname, env: {} },
+    fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], cwd: path.dirname(__dirname), env: {} },
   } };
   const results = await up.connectAll(config, {});
   assert.equal(results[0].ok, true);
   const call = await up.callTool("fake", "env_probe", {});
   const parsed = JSON.parse(call.content[0].text);
-  assert.equal(parsed.cwd, __dirname);
+  assert.equal(parsed.cwd, path.dirname(__dirname));
   await up.close();
 });
 
-test("stdio upstream echo tool returns provided args", async () => {
+test("stdio upstream echo tool returns provided args", async (t) => {
   const up = new UpstreamManager();
+  t.after(() => up.close());
   const config = { mcpServers: {
     fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
   } };
@@ -78,14 +84,17 @@ test("stdio upstream echo tool returns provided args", async () => {
   await up.close();
 });
 
-test("reconnectAll closes stdio children and reconnects cleanly", async () => {
+test("reconnectAll closes stdio children and reconnects cleanly", async (t) => {
   const up = new UpstreamManager();
+  t.after(() => up.close());
   const config = { mcpServers: {
     fake: { transport: "stdio", command: NODE, args: [FAKE_SERVER], env: {} },
   } };
   await up.connectAll(config, {});
   assert.equal(up.clients.size, 1);
+  const oldPid = up.clients.get("fake").transport.pid;
   const res = await up.reconnectAll(config, {});
+  assert.throws(() => process.kill(oldPid, 0), { code: "ESRCH" });
   assert.equal(res.length, 1);
   assert.equal(res[0].ok, true);
   assert.equal(up.clients.size, 1);

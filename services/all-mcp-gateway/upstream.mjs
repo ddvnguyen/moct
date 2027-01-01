@@ -2,6 +2,8 @@
 import { McpClient, StreamableHttpTransport, StdioTransport } from "@earendil-works/pi-mcp";
 import { getMissingSecrets } from "./config.mjs";
 
+const STDIO_ENV_PASSTHROUGH = ["PATH", "HOME", "TMPDIR", "LANG"];
+
 export class UpstreamManager {
   constructor() {
     this.clients = new Map(); // namespace -> { client, tools: [] }
@@ -94,9 +96,19 @@ function buildTransport(entry) {
   }
   if (transportType === "stdio") {
     if (!entry.command) throw new Error("upstream command required");
-    // StdioTransport merges entry.env over process.env by default (inheritEnv !== false),
-    // so PATH/HOME/BUN_INSTALL_CACHE_DIR survive; forward optional cwd for the child.
-    return new StdioTransport({ command: entry.command, args: entry.args || [], env: entry.env, cwd: entry.cwd });
+    // The gateway env holds every upstream's secrets and client tokens, so a child gets
+    // only these process basics plus what its own entry declares.
+    const env = {};
+    for (const name of STDIO_ENV_PASSTHROUGH) {
+      if (process.env[name]) env[name] = process.env[name];
+    }
+    return new StdioTransport({
+      command: entry.command,
+      args: entry.args || [],
+      env: { ...env, ...entry.env },
+      inheritEnv: false,
+      cwd: entry.cwd,
+    });
   }
   throw new Error(`unknown transport: ${transportType}`);
 }
