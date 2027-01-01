@@ -373,6 +373,10 @@ describe("team memory — workspace containment (M-546)", () => {
     const rebuilt = (await repo.teamDb().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'")) as Record<string, unknown>;
     expect(String(rebuilt["sql"])).not.toContain("workspace_id IS NULL");
     expect(String(rebuilt["sql"])).toContain("owner_workspace_id");
+    const rebuiltVersions = (await repo.teamDb().get(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'",
+    )) as Record<string, unknown>;
+    expect(String(rebuiltVersions["sql"])).toContain("'conflicts'");
     expect((await memory.get("mem_v8legacy"))?.ownerWorkspaceId).toBe(ALICE.id);
   });
 
@@ -616,14 +620,55 @@ describe("team memory — task and branch records", () => {
 });
 
 describe("team memory — near matches, supersede and conflicts", () => {
-  it("holds back a near match unless confirmed, and records the conflict", async () => {
+  it("holds back a near match unless confirmed, and confirming stamps no conflict", async () => {
     const { memory } = await makeWorld();
-    const first = await write(memory, convention("deploy uses copy install"), HUMAN);
+    const first = await write(memory, convention("deploy uses copy install", homes.team), HUMAN);
     const held = await note(memory, convention("deploy uses copy install only", homes.team), LEAD);
     expect(held.record).toBeNull();
     expect(held.nearMatches.map((m) => m.id)).toEqual([first.id]);
     const confirmed = await note(memory, convention("deploy uses copy install only", homes.team, { confirmNew: true }), LEAD);
-    expect(confirmed.record?.conflictsWith).toEqual([first.id]);
+    expect(confirmed.record?.conflictsWith).toEqual([]);
+  });
+
+  it("scopes near matches to the same home and workspace", async () => {
+    const { memory } = await makeWorld();
+    const team = await write(memory, convention("deploy uses copy install", homes.team), HUMAN);
+    const otherWs = await write(memory, convention("deploy uses copy install", homes.channel, { workspaceId: "ws-2" }), HUMAN);
+    // Different home in the same workspace: not a near match.
+    const channel = await note(memory, convention("deploy uses copy install only"), LEAD);
+    expect(channel.record).not.toBeNull();
+    expect(channel.nearMatches).toEqual([]);
+    // Same home in another workspace: not a near match for ws-1.
+    expect(otherWs.workspaceId).toBe("ws-2");
+    // Same home and workspace as a live record: still held back.
+    const sameTeam = await note(memory, convention("deploy uses copy install now", homes.team), LEAD);
+    expect(sameTeam.record).toBeNull();
+    expect(sameTeam.nearMatches.map((m) => m.id)).toEqual([team.id]);
+    // Same home and workspace in ws-2: held back by the ws-2 record only.
+    const heldOther = await note(memory, convention("deploy uses copy install now", homes.channel, { workspaceId: "ws-2" }), LEAD);
+    expect(heldOther.record).toBeNull();
+    expect(heldOther.nearMatches.map((m) => m.id)).toEqual([otherWs.id]);
+  });
+
+  it("edits and clears conflictsWith via patch, orchestrator-only", async () => {
+    const { memory } = await makeWorld();
+    const a = await write(memory, convention("conflict alpha", homes.team), HUMAN);
+    const b = await write(memory, convention("conflict beta", homes.team), HUMAN);
+    expect((await refusal(memory.patch(a.id, { baseVersion: 1, actor: ALICE, conflictsWith: [b.id] }))).code).toBe(
+      "ORCHESTRATOR_ONLY",
+    );
+    const linked = await memory.patch(a.id, { baseVersion: 1, actor: LEAD, conflictsWith: [b.id, b.id] });
+    expect(linked).toMatchObject({ conflictsWith: [b.id], version: 2 });
+    expect((await memory.versions(a.id))[0]).toMatchObject({ action: "conflicts", actorId: LEAD.id });
+    expect((await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: "b" }))).code).toBe("INVALID_INPUT");
+    expect((await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [a.id] }))).code).toBe(
+      "INVALID_INPUT",
+    );
+    expect(
+      (await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [b.id], priority: 90 }))).code,
+    ).toBe("INVALID_PATCH");
+    const cleared = await memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [] });
+    expect(cleared).toMatchObject({ conflictsWith: [], version: 3 });
   });
 
   it("supersedes the named record, retires it, and lets a worker supersede only its own", async () => {
@@ -633,6 +678,44 @@ describe("team memory — near matches, supersede and conflicts", () => {
     expect(next).toMatchObject({ supersedes: old.id, conflictsWith: [old.id], status: "active" });
     expect(await memory.get(old.id)).toMatchObject({ status: "superseded", supersededBy: next.id, version: 2 });
     expect((await refusal(note(memory, convention("bob takeover", homes.channel, { supersedes: next.id }), BOB))).code).toBe("NOT_OWNER");
+  });
+});
+
+describe("team memory — startup conflicts cleanup", () => {
+  it("clears legacy conflict edges on open, keeps supersede links, and is idempotent", async () => {
+    const { root, repo, memory, clock } = await makeWorld();
+    const dbPath = path.join(root, "fleet.db");
+    const old = await write(memory, convention("legacy convention"), HUMAN);
+    const next = await write(
+      memory,
+      convention("legacy convention, two eyes", homes.channel, { supersedes: old.id, supersedesVersion: 1 }),
+      HUMAN,
+    );
+    const a = await write(memory, convention("poisoned alpha"), HUMAN);
+    const b = await write(memory, convention("poisoned beta"), HUMAN);
+    const db = repo.teamDb();
+    await db.run("UPDATE team_memory_records SET conflicts_with = ? WHERE id = ?", JSON.stringify([b.id]), a.id);
+    const countVersions = async (r: TursoRepository) =>
+      Number((await r.teamDb().get("SELECT COUNT(*) AS n FROM team_memory_versions"))?.["n"]);
+    const before = await countVersions(repo);
+    await repo.close();
+
+    const reopened = await TursoRepository.open(root, dbPath);
+    repos.push(reopened);
+    const after = new TeamRoomStore(reopened.teamDb(), dbPath, null, () => new Date(clock.t)).memory;
+    expect((await after.get(a.id))?.conflictsWith).toEqual([]);
+    expect((await after.get(b.id))?.conflictsWith).toEqual([]);
+    expect((await after.get(next.id))?.conflictsWith).toEqual([old.id]);
+    expect((await after.get(old.id))?.status).toBe("superseded");
+    expect(await countVersions(reopened)).toBe(before);
+
+    await reopened.close();
+    const again = await TursoRepository.open(root, dbPath);
+    repos.push(again);
+    const third = new TeamRoomStore(again.teamDb(), dbPath, null, () => new Date(clock.t)).memory;
+    expect((await third.get(a.id))?.conflictsWith).toEqual([]);
+    expect((await third.get(next.id))?.conflictsWith).toEqual([old.id]);
+    expect(await countVersions(again)).toBe(before);
   });
 });
 
@@ -754,8 +837,9 @@ describe("team memory — injection", () => {
     await write(memory, rule("same text"), HUMAN);
     await write(memory, convention("same text", homes.team), HUMAN);
     const loser = await write(memory, convention("tabs for indent", homes.team), HUMAN);
-    const winner = await write(memory, convention("tabs for indent always", homes.channel, { confirmNew: true }), HUMAN);
-    expect(winner.conflictsWith).toEqual([loser.id]);
+    const winner = await write(memory, convention("tabs for indent always", homes.channel), HUMAN);
+    const edged = await memory.patch(winner.id, { baseVersion: 1, actor: HUMAN, conflictsWith: [loser.id] });
+    expect(edged.conflictsWith).toEqual([loser.id]);
     const before = await memory.get(loser.id);
     const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH });
     expect(inj.duplicates).toBe(1);
@@ -766,6 +850,52 @@ describe("team memory — injection", () => {
     expect(ids).not.toContain(loser.id);
     expect(inj.index.flatMap((i) => i.items).find((i) => i.id === loser.id)).toBeDefined();
     expect(await memory.get(loser.id)).toEqual(before);
+  });
+
+  it("always loads rules and pinned records regardless of conflict edges", async () => {
+    const { memory } = await makeWorld();
+    const rival = await write(memory, convention("rival convention", homes.team), HUMAN);
+    await memory.patch(rival.id, { baseVersion: 1, actor: LEAD, priority: 200 });
+    const r = await write(memory, rule("protected rule", homes.team), HUMAN);
+    const pinned = await write(memory, convention("protected pin", homes.team, { pinned: true }), HUMAN);
+    await memory.patch(r.id, { baseVersion: 1, actor: LEAD, conflictsWith: [rival.id] });
+    await memory.patch(pinned.id, { baseVersion: 1, actor: LEAD, conflictsWith: [rival.id] });
+    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS });
+    const ids = inj.entries.map((e) => e.id);
+    expect(ids).toEqual(expect.arrayContaining([rival.id, r.id, pinned.id]));
+    expect(inj.conflicts).toBe(0);
+  });
+
+  it("does not suppress a loser when the winner is omitted by the layer budget", async () => {
+    const { memory } = await makeWorld();
+    const winner = await write(memory, convention("budget winner", homes.channel, { body: big(1) }), HUMAN);
+    const loser = await write(memory, convention("budget loser", homes.channel), HUMAN);
+    await memory.patch(winner.id, { baseVersion: 1, actor: LEAD, priority: 90 });
+    const edged = await memory.patch(winner.id, { baseVersion: 2, actor: LEAD, conflictsWith: [loser.id] });
+    expect(edged.conflictsWith).toEqual([loser.id]);
+    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH, layerTokens: 100 });
+    const ids = inj.entries.map((e) => e.id);
+    expect(ids).toContain(loser.id);
+    expect(ids).not.toContain(winner.id);
+    expect(inj.omitted).toBe(1);
+    expect(inj.conflicts).toBe(0);
+  });
+
+  it("does not suppress a loser when the winner is a skipped duplicate", async () => {
+    const { memory } = await makeWorld();
+    const duplicate = await write(memory, rule("shared text"), HUMAN);
+    const winner = await write(memory, convention("shared text", homes.team), HUMAN);
+    const loser = await write(memory, convention("conflict loser", homes.team), HUMAN);
+    await memory.patch(winner.id, { baseVersion: 1, actor: LEAD, priority: 90 });
+    const edged = await memory.patch(winner.id, { baseVersion: 2, actor: LEAD, conflictsWith: [loser.id] });
+    expect(edged.conflictsWith).toEqual([loser.id]);
+    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH });
+    const ids = inj.entries.map((e) => e.id);
+    expect(ids).toContain(duplicate.id);
+    expect(ids).not.toContain(winner.id);
+    expect(ids).toContain(loser.id);
+    expect(inj.duplicates).toBe(1);
+    expect(inj.conflicts).toBe(0);
   });
 
   it("uses the setting by default and never exceeds the cap", async () => {
@@ -933,6 +1063,39 @@ describe("team memory — HTTP surface", () => {
     expect(versions.versions[0]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
     expect(versions.versions[1]).toMatchObject({ actorKind: "member", actorId: HTTP_ALICE.id });
     expect(versions.versions[2]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
+  });
+
+  it("patches conflictsWith through HTTP and refuses workers", async () => {
+    const h = await startHarness({ teamTokens: HTTP_TOKENS });
+    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    const createdA = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("conflict alpha", homes.team), actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    const a = ((await createdA.json()) as { record: MemoryRecord }).record;
+    const createdB = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...convention("unrelated beta", homes.team), actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
+    const b = ((await createdB.json()) as { record: MemoryRecord }).record;
+    const denied = await h.request(
+      `/team/v1/memory/${a.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 1, actor: HTTP_ALICE, conflictsWith: [b.id] }, ALICE_TOKEN),
+    );
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ ok: false, code: "ORCHESTRATOR_ONLY" });
+    const linked = await h.request(
+      `/team/v1/memory/${a.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 1, actor: HTTP_LEAD, conflictsWith: [b.id] }, LEAD_TOKEN),
+    );
+    expect(linked.status).toBe(200);
+    expect(await linked.json()).toMatchObject({ conflictsWith: [b.id], version: 2 });
+    const cleared = await h.request(
+      `/team/v1/memory/${a.id}?workspaceId=${WS}`,
+      json("PATCH", { baseVersion: 2, actor: HTTP_LEAD, conflictsWith: [] }, LEAD_TOKEN),
+    );
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ conflictsWith: [], version: 3 });
   });
 
   it("keeps a pending channel convention out of default search until an orchestrator approves it (M-929)", async () => {

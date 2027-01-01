@@ -1008,7 +1008,7 @@ export class TeamMemoryStore {
   private async commit(next: MemoryRecord, action: string, actor: MemoryActor, reason: string): Promise<MemoryRecord> {
     await this.db.run(
       `UPDATE team_memory_records SET title = ?, body = ?, attrs = ?, home_kind = ?, home_ref = ?, priority = ?, pinned = ?,
-         status = ?, flag = ?, superseded_by = ?, unique_key = ?, updated_at = ?, version = ?, owner_workspace_id = ?
+         status = ?, flag = ?, superseded_by = ?, conflicts_with = ?, unique_key = ?, updated_at = ?, version = ?, owner_workspace_id = ?
        WHERE id = ?`,
       next.title,
       next.body,
@@ -1020,6 +1020,7 @@ export class TeamMemoryStore {
       next.status,
       next.flag,
       next.supersededBy,
+      JSON.stringify(next.conflictsWith),
       next.uniqueKey,
       next.updatedAt,
       next.version,
@@ -1154,12 +1155,16 @@ export class TeamMemoryStore {
     await this.db.run("INSERT OR IGNORE INTO team_memory_links(from_id, to_id, kind) VALUES (?, ?, ?)", fromId, toId, kind);
   }
 
-  private async nearMatches(type: MemoryType, workspaceId: string, _home: MemoryHome, title: string): Promise<NearMatch[]> {
-    // Dedupes compare one expert home inside one workspace, never across them.
+  private async nearMatches(type: MemoryType, workspaceId: string, home: MemoryHome, title: string): Promise<NearMatch[]> {
+    // Dedupes compare one home inside one workspace, never across homes or workspaces.
     const rows = await this.db.all(
-      "SELECT * FROM team_memory_records WHERE type = ? AND status IN ('active', 'pending') AND workspace_id = ? ORDER BY updated_at DESC, id",
+      `SELECT * FROM team_memory_records WHERE type = ? AND status IN ('active', 'pending')
+         AND workspace_id = ? AND home_kind = ? AND home_ref = ?
+       ORDER BY updated_at DESC, id`,
       type,
       workspaceId,
+      home.kind,
+      home.ref,
     );
     const out: NearMatch[] = [];
     for (const row of rows) {
@@ -1183,8 +1188,8 @@ export class TeamMemoryStore {
    * memory_note create. The home is resolved by the plugin; this store checks it
    * against the type and the writer's role. Task and branch records are an
    * idempotent upsert on their unique key, kept by orchestrators only. Near
-   * matches hold a write back unless the writer confirms it is new (the matches
-   * are then recorded as conflicts).
+   * matches hold a write back unless the writer confirms it is new; confirming
+   * does not stamp conflict edges.
    */
   async note(input: NoteInput): Promise<NoteResult> {
     if (!isType(input.type)) throw invalid(`type must be one of ${MEMORY_TYPES.join(", ")}`);
@@ -1249,8 +1254,8 @@ export class TeamMemoryStore {
       flag: null,
       supersedes: replaced?.id ?? null,
       supersededBy: null,
-      // A superseding or confirmed-new record names what it may contradict.
-      conflictsWith: replaced !== null ? [replaced.id] : matches.map((m) => m.id),
+      // A superseding record names what it replaces; confirmNew writes no conflict edge.
+      conflictsWith: replaced !== null ? [replaced.id] : [],
       taskRef,
       uniqueKey: null,
       authorKind: input.actor.kind,
@@ -1379,13 +1384,16 @@ export class TeamMemoryStore {
       attrs?: unknown;
       pinned?: unknown;
       priority?: unknown;
+      conflictsWith?: unknown;
       reason?: string;
       scope?: MemoryScope;
     },
   ): Promise<MemoryRecord> {
     const textChange = input.title !== undefined || input.body !== undefined || input.attrs !== undefined;
-    const kinds = [textChange, input.pinned !== undefined, input.priority !== undefined].filter(Boolean).length;
-    if (kinds !== 1) throw new MemoryError(400, "INVALID_PATCH", "send exactly one of: text (title/body/attrs), pinned, priority");
+    const kinds = [textChange, input.pinned !== undefined, input.priority !== undefined, input.conflictsWith !== undefined].filter(Boolean).length;
+    if (kinds !== 1) {
+      throw new MemoryError(400, "INVALID_PATCH", "send exactly one of: text (title/body/attrs), pinned, priority, conflictsWith");
+    }
     const role = await this.role(input.actor);
     return this.db.transaction(async () => {
       const record = await this.requireVisible(id, input.scope);
@@ -1428,6 +1436,12 @@ export class TeamMemoryStore {
         }
         next.pinned = input.pinned;
         action = input.pinned ? "pin" : "unpin";
+      } else if (input.conflictsWith !== undefined) {
+        if (role === "worker") throw new MemoryError(403, "ORCHESTRATOR_ONLY", "conflictsWith is set by orchestrators");
+        const conflictsWith = parseConflictsWith(input.conflictsWith);
+        if (conflictsWith.includes(record.id)) throw invalid("a record cannot conflict with itself");
+        next.conflictsWith = conflictsWith;
+        action = "conflicts";
       } else {
         if (role === "worker") throw new MemoryError(403, "ORCHESTRATOR_ONLY", "priority is set by orchestrators");
         if (!Number.isInteger(input.priority) || (input.priority as number) < 0 || (input.priority as number) > 1000) {
@@ -1706,70 +1720,104 @@ export class TeamMemoryStore {
       all.push(...records);
     }
 
-    // Conflicts: a record loses to any conflicting record that outranks it.
+    // Conflicts: always-load records (rules and pinned) ignore conflict edges. A
+    // non-pinned record is suppressed only when a conflicting record that
+    // outranks it survives deduplication and the layer budget into entries.
     const byId = new Map(all.map((r) => [r.id, r]));
-    const losers = new Set<string>();
     const outranks = (a: MemoryRecord, b: MemoryRecord): boolean =>
       a.priority !== b.priority
         ? a.priority > b.priority
         : HOME_RANK[a.home.kind] !== HOME_RANK[b.home.kind]
           ? HOME_RANK[a.home.kind] < HOME_RANK[b.home.kind]
-          : a.updatedAt > b.updatedAt;
+          : a.updatedAt !== b.updatedAt
+            ? a.updatedAt > b.updatedAt
+            : a.id < b.id;
+    const beatenBy = new Map<string, Set<string>>();
+    const noteEdge = (winner: MemoryRecord, loser: MemoryRecord): void => {
+      const winners = beatenBy.get(loser.id);
+      if (winners === undefined) beatenBy.set(loser.id, new Set([winner.id]));
+      else winners.add(winner.id);
+    };
     for (const record of all) {
       for (const otherId of record.conflictsWith) {
+        if (otherId === record.id) continue;
         const other = byId.get(otherId);
         if (other === undefined) continue;
-        losers.add(outranks(record, other) ? other.id : record.id);
+        if (outranks(record, other)) noteEdge(record, other);
+        else if (outranks(other, record)) noteEdge(other, record);
       }
     }
 
-    const result: MemoryInjection = { entries: [], omitted: 0, duplicates: 0, conflicts: 0, tokens: 0, layerTokens, index: [] };
-    const seen = new Set<string>();
     const byRank = (a: MemoryRecord, b: MemoryRecord): number =>
       b.priority - a.priority || (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id.localeCompare(b.id));
-    for (const kind of INJECT_ORDER) {
-      const records = buckets.get(kind);
-      if (records === undefined) continue;
-      const always = records.filter(alwaysLoads).sort(byRank);
-      const rest = records.filter((r) => !alwaysLoads(r)).sort(byRank);
-      const left: MemoryLayerIndex["items"] = [];
-      let used = 0;
-      for (const record of [...always, ...rest]) {
-        if (losers.has(record.id)) {
-          result.conflicts += 1;
-          left.push(indexItem(record));
-          continue;
+    const render = (suppressed: ReadonlySet<string>): MemoryInjection => {
+      const result: MemoryInjection = { entries: [], omitted: 0, duplicates: 0, conflicts: 0, tokens: 0, layerTokens, index: [] };
+      const seen = new Set<string>();
+      for (const kind of INJECT_ORDER) {
+        const records = buckets.get(kind);
+        if (records === undefined) continue;
+        const always = records.filter(alwaysLoads).sort(byRank);
+        const rest = records.filter((r) => !alwaysLoads(r)).sort(byRank);
+        const left: MemoryLayerIndex["items"] = [];
+        let used = 0;
+        for (const record of [...always, ...rest]) {
+          if (suppressed.has(record.id)) {
+            result.conflicts += 1;
+            left.push(indexItem(record));
+            continue;
+          }
+          const key = dedupeKey(record.title, record.body);
+          if (seen.has(key)) {
+            result.duplicates += 1;
+            continue;
+          }
+          if (!alwaysLoads(record) && used + record.tokens > layerTokens) {
+            result.omitted += 1;
+            left.push(indexItem(record));
+            continue;
+          }
+          seen.add(key);
+          result.entries.push({
+            id: record.id,
+            type: record.type,
+            title: record.title,
+            body: record.body,
+            attrs: record.attrs,
+            home: record.home,
+            priority: record.priority,
+            pinned: record.pinned,
+            tokens: record.tokens,
+          });
+          used += record.tokens;
         }
-        const key = dedupeKey(record.title, record.body);
-        if (seen.has(key)) {
-          result.duplicates += 1;
-          continue;
+        result.tokens += used;
+        if (left.length > 0) {
+          result.index.push({ home: { kind, ref: homes[kind]! }, more: left.length, items: left.slice(0, MEMORY_INDEX_IDS_PER_LAYER) });
         }
-        if (!alwaysLoads(record) && used + record.tokens > layerTokens) {
-          result.omitted += 1;
-          left.push(indexItem(record));
-          continue;
-        }
-        seen.add(key);
-        result.entries.push({
-          id: record.id,
-          type: record.type,
-          title: record.title,
-          body: record.body,
-          attrs: record.attrs,
-          home: record.home,
-          priority: record.priority,
-          pinned: record.pinned,
-          tokens: record.tokens,
-        });
-        used += record.tokens;
       }
-      result.tokens += used;
-      if (left.length > 0) {
-        result.index.push({ home: { kind, ref: homes[kind]! }, more: left.length, items: left.slice(0, MEMORY_INDEX_IDS_PER_LAYER) });
+      return result;
+    };
+
+    let suppressed = new Set<string>();
+    for (let round = 0; round <= all.length + 1; round += 1) {
+      const result = render(suppressed);
+      const loaded = new Set(result.entries.map((entry) => entry.id));
+      const next = new Set<string>();
+      for (const record of all) {
+        if (alwaysLoads(record)) continue;
+        const winners = beatenBy.get(record.id);
+        if (winners === undefined) continue;
+        for (const winnerId of winners) {
+          if (loaded.has(winnerId)) {
+            next.add(record.id);
+            break;
+          }
+        }
       }
+      if (next.size === suppressed.size && [...next].every((id) => suppressed.has(id))) return result;
+      suppressed = next;
     }
-    return result;
+    return render(suppressed);
   }
 }
 
@@ -1782,6 +1830,16 @@ function indexItem(record: MemoryRecord): MemoryLayerIndex["items"][number] {
     pinned: record.pinned,
     ...(record.conflictsWith.length > 0 ? { conflictsWith: record.conflictsWith } : {}),
   };
+}
+
+function parseConflictsWith(raw: unknown): string[] {
+  if (!Array.isArray(raw)) throw invalid("conflictsWith must be a list of record ids");
+  const ids: string[] = [];
+  for (const value of raw) {
+    if (!nonEmpty(value)) throw invalid("conflictsWith must be a list of record ids");
+    if (!ids.includes(value)) ids.push(value);
+  }
+  return ids;
 }
 
 function requireHuman(actor: MemoryActor, verb: string): void {

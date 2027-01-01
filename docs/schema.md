@@ -121,7 +121,10 @@ the new table, copy every row (legacy NULLs stay NULL under their owning
 expert), drop the old table, rename, recreate its indexes. Tags, links and
 versions are untouched (they name records by id). The versions table carries
 no CHECK, so it takes a plain `ADD COLUMN` plus the same owner backfill. New
-and already-migrated tables return after one cheap SELECT.
+and already-migrated tables return after one cheap SELECT. A
+`team_memory_versions` whose action CHECK predates `conflicts` is rebuilt on
+open the same way, preserving every row, the feed index and both insert-only
+triggers.
 
 Reads: search, getMany and links confine stamped rows to the requesting
 workspace and legacy rows to their owning expert (`all` adds legacy rows only
@@ -175,7 +178,7 @@ visibility tags (design v5, approved on the MOCT memory thread).
   a record's cited `taskRef`; a model never names a link target.
 - `team_memory_versions(memory_id, version, action, workspace_id, type, home_kind, home_ref, tags_json, title, body, attrs, priority, pinned, status, actor_kind, actor_id, reason, at, PRIMARY KEY(memory_id, version))`.
   One row per change: `create`, `edit`, `pin`, `unpin`, `priority`, `widen`,
-  `approve`, `supersede`, `retract`, `restore`, `expire`, `purge`. **Every version
+  `approve`, `supersede`, `retract`, `restore`, `expire`, `purge`, `conflicts`. **Every version
   is kept**, with a tags snapshot. Triggers make the table insert-only; the single
   exception is a purge scrubbing `title`, `body` and `attrs` to same-length `#`
   filler or NULL.
@@ -215,9 +218,13 @@ Rules the store enforces (`src/team-room/memory.ts`):
   `neededTokens` and the five largest consumers. A refused approval stays
   `pending` with `flag = blocked_budget` and never auto-activates.
 - **Near matches.** A new record whose title shares half its words with an active
-  or pending record of the same type is held back (`record: null`, `nearMatches`)
-  unless `confirmNew`; a confirmed one records them in `conflicts_with`. A
-  superseding record names the one it replaces there too.
+  or pending record of the same type in the same home (`home_kind` + `home_ref`)
+  is held back (`record: null`, `nearMatches`) unless `confirmNew`. Confirming
+  writes no `conflicts_with` edge; only a superseding record names the one it
+  replaces there. Orchestrators and the human may replace `conflicts_with` on an
+  existing record with `PATCH`/`memory_update` (`conflictsWith`, `[]` clears it).
+  Startup clears legacy edges stamped by older `confirmNew` writes, keeping
+  supersede links.
 - **Task and branch** writes are an idempotent upsert on `unique_key`: `created`,
   `unchanged` or `updated`. The same key in another home is 409 `UNIQUE_CONFLICT`.
 - **Widen** (promote) moves a record to a wider allowed home in place
@@ -232,11 +239,13 @@ Rules the store enforces (`src/team-room/memory.ts`):
   never deletes.
 - **Injection** (`GET /team/v1/memory/inject`) is read-only. Buckets narrowest
   first (task, channel, team, expert); the task bucket also holds what is linked
-  to the current task record. In each, rules and pinned records always load; the
-  rest fills the layer budget by priority, then recency. Duplicate text is
-  skipped. Of two conflicting records only the winner (priority, then narrower
-  home, then newer) loads. What did not load is listed in a per-layer index
-  (count, plus up to five ids) for lazy load.
+  to the current task record. In each, rules and pinned records always load
+  regardless of conflict edges; the rest fills the layer budget by priority,
+  then recency. Duplicate text is skipped. A non-pinned conflicting record is
+  suppressed only when the winning record (priority, then narrower home, then
+  newer) survives deduplication and the layer budget into `entries`. What did
+  not load is listed in a per-layer index (count, plus up to five ids) for lazy
+  load.
 
 ### Purge
 
@@ -261,7 +270,7 @@ is the credential's actor id and `isOwner` is the credential's flag.
 - `GET /team/v1/memory?workspaceId=&expertId=&channels=&tasks=&all=1&q=&types=&homes=&status=&limit=&cursor=` — search (not a citation)
 - `POST /team/v1/memory` — note (create, supersede, or task/branch upsert) — credential
 - `POST /team/v1/memory/get?workspaceId=&expertId=&channels=&tasks=&all=1` with `{ids}` — get (a citation)
-- `GET|PATCH /team/v1/memory/:id[?workspaceId=]` — read, or one change (text, `pinned` or `priority`); with a workspace, a foreign-workspace id is 404 — PATCH needs a credential
+- `GET|PATCH /team/v1/memory/:id[?workspaceId=]` — read, or one change (text, `pinned`, `priority` or `conflictsWith`); with a workspace, a foreign-workspace id is 404 — PATCH needs a credential
 - `GET /team/v1/memory/:id/versions[?workspaceId=]` — same scoping
 - `POST /team/v1/memory/:id/{widen|approve|retract|restore|purge}[?workspaceId=]` — same scoping — credential
 - `GET|PUT /team/v1/memory/settings` — PUT needs a human credential

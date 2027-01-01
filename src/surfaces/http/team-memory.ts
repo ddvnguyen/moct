@@ -289,6 +289,7 @@ async function dispatch(
           attrs: body["attrs"],
           pinned: body["pinned"],
           priority: body["priority"],
+          conflictsWith: body["conflictsWith"],
           reason: optString(body["reason"], "reason"),
           scope: parseScope(url.searchParams, { expertRequired: false }),
         }),
