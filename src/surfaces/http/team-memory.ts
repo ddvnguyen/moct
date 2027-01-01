@@ -296,9 +296,10 @@ async function dispatch(
 
   if (parts.length === 1) {
     if (method === "GET") {
-      // Scoped like a getMany of one: a foreign-workspace id is a 404, and
-      // the proxy's lookup gate keeps working because it already checks this.
-      const got = await memory.getMany(
+      // Read-only lookup scoped like a getMany of one: a foreign-workspace id
+      // is a 404, and routine UI/proxy reads never increment use_count or reset
+      // last_used_at.
+      const got = await memory.lookupMany(
         [id],
         parseScope(url.searchParams, { expertRequired: false }),
       );

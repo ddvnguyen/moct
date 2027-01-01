@@ -424,6 +424,8 @@ CREATE TABLE IF NOT EXISTS team_memory_records (
     updated_at TEXT NOT NULL,
     last_used_at TEXT,
     use_count INTEGER NOT NULL DEFAULT 0,
+    last_injected_at TEXT,
+    inject_count INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL,
     embedding BLOB,
     owner_workspace_id TEXT,

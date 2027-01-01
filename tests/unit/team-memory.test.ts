@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TursoRepository } from "../../src/store/turso-repository.js";
 import { TeamRoomStore } from "../../src/team-room/store.js";
 import {
@@ -323,6 +323,20 @@ describe("team memory — visibility", () => {
     // search is not a citation
     await memory.search({ scope: scope(ALICE, { channels: [CH] }) });
     expect((await memory.get(seen.id))?.useCount).toBe(1);
+    // read-only lookupMany returns the same records, links and missing set without citing
+    const looked = await memory.lookupMany(
+      [hidden.id, seen.id, gone.id, "mem_nope"],
+      scope(ALICE, { channels: [CH] }),
+    );
+    expect(looked.records.map((r) => r.id)).toEqual([seen.id]);
+    expect(looked.missing.sort()).toEqual([hidden.id, gone.id, "mem_nope"].sort());
+    expect((await memory.get(seen.id))?.useCount).toBe(1);
+    expect((await memory.get(seen.id))?.lastUsedAt).not.toBeNull();
+    const fresh = await write(memory, convention("never cited guideline"), HUMAN);
+    const freshLook = await memory.lookupMany([fresh.id], scope(ALICE, { channels: [CH] }));
+    expect(freshLook.records.map((r) => r.id)).toEqual([fresh.id]);
+    expect((await memory.get(fresh.id))?.useCount).toBe(0);
+    expect((await memory.get(fresh.id))?.lastUsedAt).toBeNull();
   });
 
   it("finds records by every keyword, case-insensitive, and pages with a cursor", async () => {
@@ -1194,6 +1208,173 @@ describe("team memory — expiry", () => {
       actorId: "system:expiry-sweep",
     });
   });
+
+  it("keeps actively injected unpinned conventions alive past 30 days while expiring omitted/uninjected ones", async () => {
+    const { memory, clock } = await makeWorld();
+    const filler = "z".repeat(1990);
+    const included = await write(
+      memory,
+      convention("injected convention", homes.team, { body: filler }),
+      HUMAN,
+    );
+    const omitted = await write(
+      memory,
+      convention("omitted convention", homes.team, { body: filler }),
+      HUMAN,
+    );
+    const dupCh = await write(
+      memory,
+      convention("dup conv", homes.channel, { body: "same text" }),
+      HUMAN,
+    );
+    const dupTeam = await write(
+      memory,
+      convention("dup conv", homes.team, { body: "same text", confirmNew: true }),
+      HUMAN,
+    );
+    const pinned = await write(
+      memory,
+      convention("pinned conv", homes.team, { pinned: true }),
+      HUMAN,
+    );
+    const habit = await write(memory, howTo("alice injected habit", ALICE), HUMAN);
+
+    // Advance just under 30 days and inject; included/dupCh/habit load, omitted/dupTeam do not.
+    clock.t += MEMORY_EXPIRY_MS - 1000;
+    const injectedAt = new Date(clock.t).toISOString();
+    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH });
+    const entryIds = inj.entries.map((e) => e.id);
+    const winnerId = entryIds.includes(included.id) ? included.id : omitted.id;
+    const loserId = winnerId === included.id ? omitted.id : included.id;
+    expect(entryIds).toContain(dupCh.id);
+    expect(entryIds).not.toContain(dupTeam.id);
+    expect(entryIds).toContain(habit.id);
+
+    // Unpinned included records get lastInjectedAt/injectCount updated, never lastUsedAt/useCount.
+    for (const id of [winnerId, dupCh.id, habit.id]) {
+      const rec = await memory.get(id);
+      expect(rec).toMatchObject({
+        lastInjectedAt: injectedAt,
+        injectCount: 1,
+        lastUsedAt: null,
+        useCount: 0,
+      });
+    }
+    // Omitted, deduped, and pinned records are not updated.
+    for (const id of [loserId, dupTeam.id, pinned.id]) {
+      const rec = await memory.get(id);
+      expect(rec).toMatchObject({
+        lastInjectedAt: null,
+        injectCount: 0,
+        lastUsedAt: null,
+        useCount: 0,
+      });
+    }
+
+    // Past 30 days from creation, injected records survive sweep while omitted/deduped expire.
+    clock.t += 2000;
+    expect(await memory.sweep()).toBe(2);
+    for (const id of [winnerId, dupCh.id, pinned.id, habit.id])
+      expect((await memory.get(id))?.status).toBe("active");
+    for (const id of [loserId, dupTeam.id]) expect((await memory.get(id))?.status).toBe("expired");
+  });
+
+  it("logs and survives a failed inject bookkeeping write without failing turn-start injection", async () => {
+    const { memory } = await makeWorld();
+    const conv = await write(memory, convention("survives bookkeeping error", homes.team), HUMAN);
+    const storeDb = (
+      memory as unknown as { db: { transaction: <T>(fn: () => Promise<T>) => Promise<T> } }
+    ).db;
+    const origTx = storeDb.transaction.bind(storeDb);
+    let failNext = true;
+    storeDb.transaction = (async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      return origTx(fn);
+    }) as typeof storeDb.transaction;
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS });
+      expect(inj.entries.map((e) => e.id)).toContain(conv.id);
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      expect(errSpy.mock.calls[0]?.[0]).toContain("failed to record inject timestamps");
+    } finally {
+      errSpy.mockRestore();
+      storeDb.transaction = origTx;
+    }
+  });
+});
+
+describe("team memory — inject tracking migration", () => {
+  it("adds last_injected_at and inject_count when reopening a DB without them and preserves rows", async () => {
+    const { root, repo, memory, clock } = await makeWorld();
+    const dbPath = path.join(root, "fleet.db");
+    const existing = await write(memory, convention("pre-migration convention"), HUMAN);
+    const db = repo.teamDb();
+    await db.run(`CREATE TABLE team_memory_records_old (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT,
+      type TEXT NOT NULL CHECK (type IN ('rule', 'decision', 'convention', 'how_to_work', 'task', 'branch')),
+      title TEXT,
+      body TEXT,
+      attrs TEXT,
+      home_kind TEXT NOT NULL CHECK (home_kind IN ('task', 'channel', 'team', 'expert')),
+      home_ref TEXT NOT NULL,
+      priority INTEGER NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'superseded', 'retracted', 'expired', 'purged')),
+      flag TEXT,
+      supersedes TEXT,
+      superseded_by TEXT,
+      conflicts_with TEXT NOT NULL DEFAULT '[]',
+      task_ref TEXT,
+      unique_key TEXT,
+      author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'member')),
+      author_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_used_at TEXT,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      version INTEGER NOT NULL,
+      embedding BLOB,
+      owner_workspace_id TEXT
+    )`);
+    await db.run(`INSERT INTO team_memory_records_old
+      (id, workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
+       status, flag, supersedes, superseded_by, conflicts_with, task_ref, unique_key, author_kind, author_id,
+       created_at, updated_at, last_used_at, use_count, version, embedding, owner_workspace_id)
+      SELECT id, workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
+       status, flag, supersedes, superseded_by, conflicts_with, task_ref, unique_key, author_kind, author_id,
+       created_at, updated_at, last_used_at, use_count, version, embedding, owner_workspace_id
+      FROM team_memory_records`);
+    await db.run(`DROP TABLE team_memory_records`);
+    await db.run(`ALTER TABLE team_memory_records_old RENAME TO team_memory_records`);
+    await repo.close();
+
+    const reopened = await TursoRepository.open(root, dbPath);
+    repos.push(reopened);
+    const schemaRow = (await reopened
+      .teamDb()
+      .get(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'",
+      )) as Record<string, unknown> | undefined;
+    const ddl = String(schemaRow?.["sql"] ?? "");
+    expect(ddl).toContain("last_injected_at");
+    expect(ddl).toContain("inject_count");
+
+    const after = new TeamRoomStore(reopened.teamDb(), dbPath, null, () => new Date(clock.t))
+      .memory;
+    const rec = await after.get(existing.id);
+    expect(rec).toMatchObject({
+      id: existing.id,
+      title: existing.title,
+      body: existing.body,
+      lastInjectedAt: null,
+      injectCount: 0,
+    });
+  });
 });
 
 describe("team memory — injection", () => {
@@ -1531,13 +1712,20 @@ describe("team memory — HTTP surface", () => {
       `/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
     );
     expect(((await search.json()) as { total: number }).total).toBe(1);
+    // GET /team/v1/memory/:id is read-only: never increments useCount or sets lastUsedAt.
+    const lookupRes = await h.get(
+      `/team/v1/memory/${record.id}?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+    );
+    expect(lookupRes.status).toBe(200);
+    expect(await lookupRes.json()).toMatchObject({ id: record.id, useCount: 0, lastUsedAt: null });
+    // POST /team/v1/memory/get stays the explicit citation path.
     const got = await h.request(
       `/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
       json("POST", { ids: [record.id] }),
     );
     expect(got.status).toBe(200);
     expect(await got.json()).toMatchObject({
-      records: [expect.objectContaining({ id: record.id })],
+      records: [expect.objectContaining({ id: record.id, useCount: 1 })],
       missing: [],
     });
     const patched = await h.request(

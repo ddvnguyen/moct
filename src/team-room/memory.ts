@@ -84,7 +84,7 @@ export const MEMORY_INJECT_LAYER_TOKENS = 1000;
 export const MEMORY_INJECT_LAYER_CAP_TOKENS = 2000;
 /** The smallest injectLayerTokens setting the backend accepts. */
 export const MEMORY_INJECT_LAYER_MIN_TOKENS = 1;
-/** Unpinned conventions and how_to_work notes expire this long after their last edit or citation. */
+/** Unpinned conventions and how_to_work notes expire this long after their last edit, citation, or injection. */
 export const MEMORY_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
 export const MEMORY_INDEX_IDS_PER_LAYER = 5;
 const NEAR_MATCH_LIMIT = 3;
@@ -156,6 +156,8 @@ export interface MemoryRecord {
   updatedAt: string;
   lastUsedAt: string | null;
   useCount: number;
+  lastInjectedAt: string | null;
+  injectCount: number;
   version: number;
   tokens: number;
 }
@@ -484,6 +486,8 @@ function rowToRecord(row: Record<string, unknown>, tags: MemoryTag[]): MemoryRec
     updatedAt: String(row["updated_at"]),
     lastUsedAt: (row["last_used_at"] as string | null) ?? null,
     useCount: Number(row["use_count"] ?? 0),
+    lastInjectedAt: (row["last_injected_at"] as string | null) ?? null,
+    injectCount: Number(row["inject_count"] ?? 0),
     version: Number(row["version"]),
     tokens: recordTokens(title, body),
   };
@@ -953,6 +957,27 @@ export class TeamMemoryStore {
     ids: readonly string[],
     scope: MemoryScope,
   ): Promise<{ records: (MemoryRecord & { links: LinkedRecord[] })[]; missing: string[] }> {
+    return this.loadMany(ids, scope, true);
+  }
+
+  /**
+   * Read-only scoped lookup: identical visibility rules, links, and `missing`
+   * handling as getMany, without calling cite(). Used by UI detail views and
+   * proxy pre-flight checks so routine reads never inflate use_count or reset
+   * last_used_at.
+   */
+  async lookupMany(
+    ids: readonly string[],
+    scope: MemoryScope,
+  ): Promise<{ records: (MemoryRecord & { links: LinkedRecord[] })[]; missing: string[] }> {
+    return this.loadMany(ids, scope, false);
+  }
+
+  private async loadMany(
+    ids: readonly string[],
+    scope: MemoryScope,
+    shouldCite: boolean,
+  ): Promise<{ records: (MemoryRecord & { links: LinkedRecord[] })[]; missing: string[] }> {
     const unique = [...new Set(ids)];
     if (unique.length === 0 || unique.length > 10 || !unique.every(nonEmpty))
       throw invalid("pass 1..10 ids");
@@ -963,7 +988,7 @@ export class TeamMemoryStore {
       ...vis.params,
     );
     const found = await this.hydrate(rows);
-    await this.cite(found);
+    if (shouldCite) await this.cite(found);
     const records = [];
     for (const record of found)
       records.push({ ...record, links: await this.linksOf(record.id, scope) });
@@ -1453,6 +1478,8 @@ export class TeamMemoryStore {
       updatedAt: at,
       lastUsedAt: null,
       useCount: 0,
+      lastInjectedAt: null,
+      injectCount: 0,
       version: 1,
       tokens,
     };
@@ -1510,6 +1537,8 @@ export class TeamMemoryStore {
           updatedAt: at,
           lastUsedAt: null,
           useCount: 0,
+          lastInjectedAt: null,
+          injectCount: 0,
           version: 1,
           tokens,
         };
@@ -1982,7 +2011,7 @@ export class TeamMemoryStore {
       const rows = await this.db.all(
         `SELECT * FROM team_memory_records WHERE status = 'active' AND pinned = 0
            AND type IN (${placeholders(EXPIRING.length)})
-           AND max(updated_at, coalesce(last_used_at, updated_at)) < ?`,
+           AND max(updated_at, coalesce(last_used_at, updated_at), coalesce(last_injected_at, updated_at)) < ?`,
         ...EXPIRING,
         cutoff,
       );
@@ -2009,7 +2038,8 @@ export class TeamMemoryStore {
    * in the task bucket. A record whose text a narrower bucket already loaded is
    * skipped, and of two conflicting records only the winner (priority, then
    * narrower home, then newer) loads. The rest is indexed for lazy load.
-   * Read-only: injecting writes nothing.
+   * Tracks `last_injected_at` and `inject_count` for unpinned active records
+   * included in `result.entries` (never touches `last_used_at` / `use_count`).
    */
   async inject(query: InjectQuery): Promise<MemoryInjection> {
     if (!nonEmpty(query.expertId) || !nonEmpty(query.workspaceId)) {
@@ -2160,6 +2190,29 @@ export class TeamMemoryStore {
       return result;
     };
 
+    const recordInjection = async (result: MemoryInjection): Promise<MemoryInjection> => {
+      const injectedIds = result.entries.filter((e) => !e.pinned).map((e) => e.id);
+      if (injectedIds.length > 0) {
+        const at = this.iso();
+        try {
+          await this.db.transaction(async () => {
+            await this.db.run(
+              `UPDATE team_memory_records
+               SET last_injected_at = ?, inject_count = inject_count + 1
+               WHERE id IN (${placeholders(injectedIds.length)})`,
+              at,
+              ...injectedIds,
+            );
+          });
+        } catch (err) {
+          console.error(
+            `team-memory: failed to record inject timestamps for ${injectedIds.length} record(s): ${String(err)}`,
+          );
+        }
+      }
+      return result;
+    };
+
     let suppressed = new Set<string>();
     for (let round = 0; round <= all.length + 1; round += 1) {
       const result = render(suppressed);
@@ -2176,11 +2229,12 @@ export class TeamMemoryStore {
           }
         }
       }
-      if (next.size === suppressed.size && [...next].every((id) => suppressed.has(id)))
-        return result;
+      if (next.size === suppressed.size && [...next].every((id) => suppressed.has(id))) {
+        return recordInjection(result);
+      }
       suppressed = next;
     }
-    return render(suppressed);
+    return recordInjection(render(suppressed));
   }
 }
 
