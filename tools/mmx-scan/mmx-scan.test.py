@@ -776,6 +776,142 @@ ok = _okh is not None and _okh2 is None
 fail += not ok
 print(("ok  " if ok else "FAIL"), "flow: _active_metadata_wait filters overdue", _okh, _okh2 if not ok else "")
 
+# M-1340: issues_touched_since requests updated_at without breaking pagination.
+_orig_cli = mod.cli
+_cli_calls = []
+
+
+def _fake_touched_cli(args, allow_fail=False):
+    _cli_calls.append(list(args))
+    if args[:2] == ["issue", "list"]:
+        off = args[args.index("--offset") + 1] if "--offset" in args else "0"
+        if off == "0":
+            return {"issues": [{"id": "i1", "updated_at": "2026-12-01T00:00:00Z"}], "has_more": True}, ""
+        return {"issues": [{"id": "i2", "updated_at": "2026-12-01T01:00:00Z"}], "has_more": False}, ""
+    return [], ""
+
+
+try:
+    mod.cli = _fake_touched_cli
+    _got_touched = mod.issues_touched_since(_T0 - timedelta(days=1), _T0)
+    _fields_arg = _cli_calls[0][_cli_calls[0].index("--fields") + 1] if "--fields" in _cli_calls[0] else ""
+    ok = (len(_got_touched) == 2 and len(_cli_calls) == 2
+          and "updated_at" in _fields_arg.split(","))
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "flow: issues_touched_since includes updated_at and paginates",
+          (_fields_arg, _got_touched) if not ok else "")
+finally:
+    mod.cli = _orig_cli
+
+# M-1340: snapshot_day counts single-day and multi-day stalls via _live_stalled_cards
+# and find_stalled_cards, without false positives on waiting/asked/woken/active cards.
+_snap_day = "2026-12-10"
+_snap_since, _snap_until = mod.day_bounds(_snap_day)
+_snap_calls = []
+_active_by_status = {
+    "in_progress": [
+        # Single-day stall (3h before day_end)
+        {"id": "s-1d", "identifier": "M-1341", "title": "1d stall", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=3)).isoformat()},
+        # Multi-day stall (5d before day_end — missed by updated-since=since)
+        {"id": "s-5d", "identifier": "M-1342", "title": "5d stall", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(days=5)).isoformat()},
+        # Beyond 30-day window (ignored)
+        {"id": "s-old", "identifier": "M-1343", "title": "old stall", "status": "in_progress",
+         "updated_at": (_snap_since - timedelta(days=35)).isoformat()},
+        # Waiting card (non-overdue metadata.wait — not stalled)
+        {"id": "s-wait", "identifier": "M-1344", "title": "waiting", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=2)).isoformat(),
+         "metadata": {"wait": "gh-ci", "wait_timeout_min": 1440}},
+        # Overdue metadata.wait — still stalled
+        {"id": "s-wait-od", "identifier": "M-1345", "title": "overdue wait", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=2)).isoformat(),
+         "metadata": {"wait": "gh-ci", "wait_timeout_min": 60}},
+        # Had a run on snapshot day — not stalled
+        {"id": "s-run", "identifier": "M-1346", "title": "ran today", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=4)).isoformat()},
+        # Live wakeup — not stalled
+        {"id": "s-wake", "identifier": "M-1347", "title": "has wakeup", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=4)).isoformat()},
+        # Open ask — not stalled
+        {"id": "s-ask", "identifier": "M-1348", "title": "has ask", "status": "in_progress",
+         "updated_at": (_snap_until - timedelta(hours=4)).isoformat()},
+    ],
+    "blocked": [
+        # Multi-day blocked stall (2d before day_end)
+        {"id": "s-blk", "identifier": "M-1349", "title": "blocked stall", "status": "blocked",
+         "updated_at": (_snap_until - timedelta(days=2)).isoformat()},
+    ],
+}
+
+
+def _fake_snap_cli(args, allow_fail=False):
+    _snap_calls.append(list(args))
+    if args[:2] == ["issue", "list"]:
+        if "--status" in args:
+            st = args[args.index("--status") + 1]
+            off = int(args[args.index("--offset") + 1]) if "--offset" in args else 0
+            items = _active_by_status.get(st, [])
+            # Simulate pagination on in_progress (page size 4)
+            if st == "in_progress":
+                chunk = items[off:off + 4]
+                return {"issues": chunk, "has_more": (off + 4) < len(items)}, ""
+            return {"issues": items, "has_more": False}, ""
+        return {"issues": [], "has_more": False}, ""
+    if args[:3] == ["issue", "wakeup", "list"]:
+        if args[3] == "s-wake":
+            return [{"id": "w1", "enabled": True, "disabled_at": None, "expires_at": (_snap_until + timedelta(hours=1)).isoformat()}], ""
+        if args[3] == "s-1d":  # already-fired one-shot: not live
+            return [{"id": "w0", "enabled": False, "disabled_at": None,
+                     "expires_at": None, "fire_count": 1}], ""
+        return [], ""
+    if args[:2] == ["question", "list"]:
+        if args[2] == "s-ask":
+            return {"questions": [{"id": "q1", "status": "open"}]}, ""
+        return {"questions": []}, ""
+    return [], ""
+
+
+_orig_all_runs = mod.all_runs
+_orig_prs_opened = mod.prs_opened
+_orig_live_sched = mod._live_scheduler_errors
+_orig_live_paused = mod._live_paused_autopilots
+_orig_live_texts = mod._live_texts_for_lint
+_orig_live_agents = mod._live_agents_map
+_orig_moct_records = mod.moct_records
+try:
+    mod.cli = _fake_snap_cli
+    mod.all_runs = lambda since, until: ({"a1": "Eng"}, [
+        {"id": "r1", "issue_id": "s-run", "agent_id": "a1", "status": "completed", "kind": "issue"}
+    ])
+    mod.prs_opened = lambda day, slugs: {}
+    mod._live_scheduler_errors = lambda: {"count": 0}
+    mod._live_paused_autopilots = lambda: []
+    mod._live_texts_for_lint = lambda: {}
+    mod._live_agents_map = lambda: {}
+    mod.moct_records = lambda *a, **kw: []
+    _snap_rows = mod.snapshot_day(_snap_day)
+    _ws = [r for r in _snap_rows if r.get("agent") == mod.WORKSPACE_ROW][0]
+    _status_calls = [c for c in _snap_calls if c[:2] == ["issue", "list"] and "--status" in c]
+    _no_since = all("--updated-since" not in c for c in _status_calls)
+    _has_metadata = all("metadata" in c[c.index("--fields") + 1].split(",") for c in _status_calls)
+    _expected_h = round(3 + 120 + 2 + 48, 2)  # s-1d (3h) + s-5d (120h) + s-wait-od (2h) + s-blk (48h)
+    ok = (_no_since and _has_metadata
+          and _ws["stalled_cards"] == 4
+          and _ws["stalled_card_hours"] == _expected_h)
+    fail += not ok
+    print(("ok  " if ok else "FAIL"), "flow: snapshot_day detects 1d+multi-day+blocked stalls without wait/run/ask/wake false positives",
+          (_ws["stalled_cards"], _ws["stalled_card_hours"], _expected_h, _no_since, _has_metadata) if not ok else "")
+finally:
+    mod.cli = _orig_cli
+    mod.all_runs = _orig_all_runs
+    mod.prs_opened = _orig_prs_opened
+    mod._live_scheduler_errors = _orig_live_sched
+    mod._live_paused_autopilots = _orig_live_paused
+    mod._live_texts_for_lint = _orig_live_texts
+    mod._live_agents_map = _orig_live_agents
+    mod.moct_records = _orig_moct_records
+
 # scheduler errors: baseline escalations + blocked wakeup writes + archived sweep target.
 base = {"escalations": [{"card": "M-913", "reason": "wakeup-create-failed"}],
         "wakeup_write_perm_error": {"blocked_cards": ["M-913", "M-911"], "note": "rc=3"}}

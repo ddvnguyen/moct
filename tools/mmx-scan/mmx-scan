@@ -512,19 +512,21 @@ def _active_metadata_wait(issue, now):
 
 
 def find_stalled_cards(issues, active_runs, open_asks, live_wakeups, now,
-                       idle_min=FLOW_STALL_MIN, waits=None):
+                       idle_min=FLOW_STALL_MIN, waits=None, statuses=None):
     """Active cards idle >`idle_min` with no active run, no open ask/plan and
     no live wakeup (or non-overdue metadata wait). All inputs are pre-fetched
     maps; pure for tests.
 
     issues: [{id, identifier, title, status, updated_at}]; active_runs,
     open_asks, live_wakeups: {issue_id: truthy-count}; waits: {issue_id: wait}
-    (metadata or parsed wait_info, possibly None). Returns [{card,...}].
+    (metadata or parsed wait_info, possibly None); statuses: optional status
+    set (defaults to ACTIVE_FLOW_STATUSES). Returns [{card,...}].
     """
     out = []
+    allowed = ACTIVE_FLOW_STATUSES if statuses is None else statuses
     cutoff = now - timedelta(minutes=idle_min)
     for i in issues or []:
-        if (i.get("status") or "") not in ACTIVE_FLOW_STATUSES:
+        if (i.get("status") or "") not in allowed:
             continue
         updated = ts(i.get("updated_at"))
         if not updated or not (updated < cutoff):
@@ -891,17 +893,40 @@ def signals(a):
     print(render_signals(out) if a.markdown else json.dumps(out, indent=1, ensure_ascii=False))
 
 
-def _live_stalled_cards(now):
-    """Live stalled-card scan: active cards idle >60m with no run/wakeup/ask."""
-    active = []
-    for st in sorted(ACTIVE_FLOW_STATUSES):
-        page, _ = cli(["issue", "list", "--status", st, "--limit", "100",
-                       "--output", "json",
-                       "--fields", "id,identifier,title,status,updated_at,assignee_id,metadata"],
-                      allow_fail=True)
-        batch = page.get("issues", []) if isinstance(page, dict) else (page or [])
-        active += batch if isinstance(batch, list) else []
-    if not active:
+def _fetch_active_cards(statuses=None):
+    """Fetch active cards across `statuses` with pagination and no updated-since cutoff."""
+    target = sorted(ACTIVE_FLOW_STATUSES if statuses is None else statuses)
+    fields = "id,identifier,title,status,updated_at,assignee_id,metadata"
+    out = []
+    for st in target:
+        off = 0
+        while True:
+            page, _ = cli(["issue", "list", "--status", st, "--limit", "100",
+                           "--offset", str(off), "--output", "json", "--fields", fields],
+                          allow_fail=True)
+            batch = page.get("issues", []) if isinstance(page, dict) else (page or [])
+            if not isinstance(batch, list) or not batch:
+                break
+            out += batch
+            if not (isinstance(page, dict) and page.get("has_more")):
+                break
+            off += len(batch)
+    return out
+
+
+def _live_stalled_cards(now, active_runs=None, window_since=None, statuses=None):
+    """Stalled-card scan: active cards idle >60m with no run/wakeup/ask/wait."""
+    active = _fetch_active_cards(statuses=statuses)
+    cutoff = now - timedelta(minutes=FLOW_STALL_MIN)
+    candidates = []
+    for i in active:
+        upd = ts(i.get("updated_at"))
+        if not upd or not (upd < cutoff):
+            continue
+        if window_since is not None and upd < window_since:
+            continue
+        candidates.append(i)
+    if not candidates:
         return []
 
     def live_wakeup(iid):
@@ -913,7 +938,8 @@ def _live_stalled_cards(now):
             for w in lst:
                 if not isinstance(w, dict):
                     continue
-                if w.get("disabled_at"):
+                # A fired one-shot wakeup is enabled=false with no disabled_at.
+                if w.get("disabled_at") or w.get("enabled") is False:
                     continue
                 exp = ts(w.get("expires_at"))
                 if exp and exp < now:
@@ -940,15 +966,19 @@ def _live_stalled_cards(now):
         except Exception:
             return 0
 
-    ids = [i["id"] for i in active if i.get("id")]
-    with ThreadPoolExecutor(8) as ex:
-        runs_m = dict(zip(ids, ex.map(active_run, ids)))
+    ids = [i["id"] for i in candidates if i.get("id")]
+    if active_runs is None:
+        with ThreadPoolExecutor(8) as ex:
+            runs_m = dict(zip(ids, ex.map(active_run, ids)))
+    else:
+        runs_m = active_runs
     with ThreadPoolExecutor(8) as ex:
         wakes_m = dict(zip(ids, ex.map(live_wakeup, ids)))
     with ThreadPoolExecutor(8) as ex:
         asks_m = dict(zip(ids, ex.map(open_ask, ids)))
-    waits_m = {i["id"]: _active_metadata_wait(i, now) for i in active if i.get("id")}
-    return find_stalled_cards(active, runs_m, asks_m, wakes_m, now, waits=waits_m)
+    waits_m = {i["id"]: _active_metadata_wait(i, now) for i in candidates if i.get("id")}
+    return find_stalled_cards(candidates, runs_m, asks_m, wakes_m, now,
+                              waits=waits_m, statuses=statuses)
 
 
 def render_signals(o):
@@ -1083,7 +1113,7 @@ def issues_touched_since(since, until):
         page, _ = cli(["issue", "list", "--updated-since", since.isoformat(timespec="seconds"),
                        "--updated-until", until.isoformat(timespec="seconds"),
                        "--limit", "100", "--offset", str(off), "--output", "json",
-                       "--fields", "id,identifier,title,status,assignee_type,assignee_id"])
+                       "--fields", "id,identifier,title,status,updated_at,assignee_type,assignee_id"])
         batch = page.get("issues", []) if isinstance(page, dict) else page
         out += batch
         if not (isinstance(page, dict) and page.get("has_more")) or not batch:
@@ -1418,22 +1448,18 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
     except Exception:
         untriggered_day = []
     try:
-        # Stalled as of day-end: active cards updated >60m before `until` with
-        # no runs that day (live wakeup/ask checks only for today).
+        # Stalled as of day-end: active cards updated >60m before `day_end`
+        # (within the 30-day window) with no runs that day, no open ask, no
+        # live wakeup, and no non-overdue metadata wait.
         day_end = until
-        cutoff = day_end - timedelta(minutes=FLOW_STALL_MIN)
-        stalled_day_n, stalled_day_h = 0, 0.0
-        for i in issues:
-            if (i.get("status") or "") not in ACTIVE_FLOW_STATUSES:
-                continue
-            upd = ts(i.get("updated_at"))
-            if not upd or not (upd < cutoff and upd >= since - timedelta(days=30)):
-                continue
-            if runs_by_issue_day.get(i["id"]):
-                continue
-            stalled_day_n += 1
-            stalled_day_h += (day_end - upd).total_seconds() / 3600.0
-        stalled_day_h = round(stalled_day_h, 2)
+        stalled_day = _live_stalled_cards(
+            day_end,
+            active_runs=runs_by_issue_day,
+            window_since=since - timedelta(days=30),
+            statuses=ACTIVE_FLOW_STATUSES | {"blocked"},
+        )
+        stalled_day_n = len(stalled_day)
+        stalled_day_h = round(sum(s.get("idle_hours", 0.0) for s in stalled_day), 2)
     except Exception:
         stalled_day_n, stalled_day_h = 0, 0.0
     try:
