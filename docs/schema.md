@@ -223,8 +223,9 @@ Rules the store enforces (`src/team-room/memory.ts`):
   writes no `conflicts_with` edge; only a superseding record names the one it
   replaces there. Orchestrators and the human may replace `conflicts_with` on an
   existing record with `PATCH`/`memory_update` (`conflictsWith`, `[]` clears it).
-  Startup clears legacy edges stamped by older `confirmNew` writes, keeping
-  supersede links.
+  The first startup after this change clears legacy edges stamped by older
+  `confirmNew` writes, keeping supersede links; a `meta` marker stops it from
+  running again.
 - **Task and branch** writes are an idempotent upsert on `unique_key`: `created`,
   `unchanged` or `updated`. The same key in another home is 409 `UNIQUE_CONFLICT`.
 - **Widen** (promote) moves a record to a wider allowed home in place

@@ -682,7 +682,7 @@ describe("team memory — near matches, supersede and conflicts", () => {
 });
 
 describe("team memory — startup conflicts cleanup", () => {
-  it("clears legacy conflict edges on open, keeps supersede links, and is idempotent", async () => {
+  it("clears legacy conflict edges once, keeps supersede links and later PATCH edges", async () => {
     const { root, repo, memory, clock } = await makeWorld();
     const dbPath = path.join(root, "fleet.db");
     const old = await write(memory, convention("legacy convention"), HUMAN);
@@ -695,6 +695,8 @@ describe("team memory — startup conflicts cleanup", () => {
     const b = await write(memory, convention("poisoned beta"), HUMAN);
     const db = repo.teamDb();
     await db.run("UPDATE team_memory_records SET conflicts_with = ? WHERE id = ?", JSON.stringify([b.id]), a.id);
+    // makeWorld opened a fresh database; drop the marker to look like a legacy one.
+    await db.run("DELETE FROM meta WHERE key = 'migration:clear_legacy_memory_conflicts'");
     const countVersions = async (r: TursoRepository) =>
       Number((await r.teamDb().get("SELECT COUNT(*) AS n FROM team_memory_versions"))?.["n"]);
     const before = await countVersions(repo);
@@ -709,13 +711,15 @@ describe("team memory — startup conflicts cleanup", () => {
     expect((await after.get(old.id))?.status).toBe("superseded");
     expect(await countVersions(reopened)).toBe(before);
 
+    await after.patch(a.id, { conflictsWith: [b.id], baseVersion: 1, actor: HUMAN });
+    const patched = await countVersions(reopened);
     await reopened.close();
     const again = await TursoRepository.open(root, dbPath);
     repos.push(again);
     const third = new TeamRoomStore(again.teamDb(), dbPath, null, () => new Date(clock.t)).memory;
-    expect((await third.get(a.id))?.conflictsWith).toEqual([]);
+    expect((await third.get(a.id))?.conflictsWith).toEqual([b.id]);
     expect((await third.get(next.id))?.conflictsWith).toEqual([old.id]);
-    expect(await countVersions(again)).toBe(before);
+    expect(await countVersions(again)).toBe(patched);
   });
 });
 

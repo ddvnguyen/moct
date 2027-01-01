@@ -251,7 +251,7 @@ export class TursoRepository implements Store {
     // joined the CHECK constraint. Idempotent: current tables return at once.
     await repo.migrateMemoryVersionsAction();
     // Clear conflicts_with edges stamped by legacy confirmNew writes (the only
-    // edge kept is a supersede link). Idempotent: no rows, no writes.
+    // edge kept is a supersede link). Runs once, recorded in meta.
     await repo.clearLegacyMemoryConflicts();
     // Record every applied schema version (idempotent, one meta row each).
     // FLEET_SCHEMA_SQL is CREATE TABLE IF NOT EXISTS, so opening a fleet.db
@@ -411,33 +411,35 @@ export class TursoRepository implements Store {
   }
 
   /**
-   * Startup migration: drop conflicts_with edges stamped by legacy
+   * One-time migration: drop conflicts_with edges stamped by legacy
    * confirmNew writes. A supersede link ([supersedes]) is kept; every other
-   * edge is cleared. Idempotent: a database without poisoned edges does no
-   * writes, and version rows are untouched.
+   * edge is cleared. The meta marker is written in the same transaction, even
+   * with nothing to clear, so edges set later through PATCH survive restarts.
+   * Version rows are untouched.
    */
   private async clearLegacyMemoryConflicts(): Promise<void> {
-    const rows = (await this.conn().all(
-      "SELECT id, supersedes, conflicts_with FROM team_memory_records WHERE conflicts_with IS NOT NULL AND conflicts_with <> '[]'",
-    )) as Record<string, unknown>[];
-    const clear: string[] = [];
-    for (const row of rows) {
-      const supersedes = (row["supersedes"] as string | null) ?? null;
-      let parsed: unknown = null;
-      try {
-        parsed = JSON.parse(String(row["conflicts_with"]));
-      } catch {
-        parsed = null;
-      }
-      const keep = supersedes !== null && Array.isArray(parsed) && parsed.length === 1 && parsed[0] === supersedes;
-      if (!keep) clear.push(String(row["id"]));
-    }
-    if (clear.length === 0) return;
+    const key = "migration:clear_legacy_memory_conflicts";
+    const done = async (): Promise<boolean> => Boolean(await this.conn().get("SELECT value FROM meta WHERE key=?", key));
+    if (await done()) return;
     await this.lock("team-room", async () => {
+      // Re-check under the write lock: another process may have just run it.
+      if (await done()) return;
       const db = this.conn();
-      for (const id of clear) {
-        await db.run("UPDATE team_memory_records SET conflicts_with = '[]' WHERE id = ?", id);
+      const rows = (await db.all(
+        "SELECT id, supersedes, conflicts_with FROM team_memory_records WHERE conflicts_with IS NOT NULL AND conflicts_with <> '[]'",
+      )) as Record<string, unknown>[];
+      for (const row of rows) {
+        const supersedes = (row["supersedes"] as string | null) ?? null;
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(String(row["conflicts_with"]));
+        } catch {
+          parsed = null;
+        }
+        const keep = supersedes !== null && Array.isArray(parsed) && parsed.length === 1 && parsed[0] === supersedes;
+        if (!keep) await db.run("UPDATE team_memory_records SET conflicts_with = '[]' WHERE id = ?", String(row["id"]));
       }
+      await db.run("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", key, utcnowIso());
     });
   }
 
