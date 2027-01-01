@@ -37,7 +37,7 @@ BACKUPS="$CLOUDS_ROOT/$SERVICE/data/backups"
 SCRATCH="$CLOUDS_ROOT/$SERVICE/.scratch/$RELEASE_SHA"
 LOGDIR="$CLOUDS_ROOT/$SERVICE/logs"
 BASE_URL="http://127.0.0.1:$PORT"
-UNIT_FILE="/home/ddv/.config/systemd/user/$SERVICE.service"
+UNIT_FILE="${UNIT_FILE:-/home/ddv/.config/systemd/user/$SERVICE.service}"
 
 PKG_VERSION="$(node -p "require('$REPO_ROOT/package.json').version")"
 # The previous release only counts when `current` is a symlink INTO releases/.
@@ -170,7 +170,32 @@ fi
 # --- 2. migrate against a COPY first ---------------------------------------
 # The schema is idempotent DDL applied on open, so the rehearsal is: boot the NEW
 # release against a COPY of the live db on an ephemeral port and let it migrate.
-log "migration rehearsal against a copy of the live db"
+SCHEMA_MODULE="$RELDIR/dist/store/schema.js"
+[ -f "$SCHEMA_MODULE" ] || die "schema module missing: $SCHEMA_MODULE"
+SCHEMA_META="$(node --input-type=module -e '
+  import { pathToFileURL } from "node:url";
+  const mod = await import(pathToFileURL(process.argv[1]).href);
+  const { SCHEMA_VERSION, APPLIED_SCHEMA_VERSIONS } = mod;
+  if (!Number.isInteger(SCHEMA_VERSION) || SCHEMA_VERSION <= 0) {
+    throw new Error("SCHEMA_VERSION must be a positive integer, got " + JSON.stringify(SCHEMA_VERSION));
+  }
+  if (!Array.isArray(APPLIED_SCHEMA_VERSIONS) || APPLIED_SCHEMA_VERSIONS.length === 0) {
+    throw new Error("APPLIED_SCHEMA_VERSIONS must be a non-empty array, got " + JSON.stringify(APPLIED_SCHEMA_VERSIONS));
+  }
+  for (const v of APPLIED_SCHEMA_VERSIONS) {
+    if (!Number.isInteger(v) || v <= 0) {
+      throw new Error("APPLIED_SCHEMA_VERSIONS entries must be positive integers, got " + JSON.stringify(v));
+    }
+  }
+  if (!APPLIED_SCHEMA_VERSIONS.includes(SCHEMA_VERSION)) {
+    throw new Error("APPLIED_SCHEMA_VERSIONS (" + JSON.stringify(APPLIED_SCHEMA_VERSIONS) + ") must include SCHEMA_VERSION (" + SCHEMA_VERSION + ")");
+  }
+  process.stdout.write(SCHEMA_VERSION + "\n" + APPLIED_SCHEMA_VERSIONS.join(",") + "\n");
+' "$SCHEMA_MODULE")" || die "invalid schema metadata in $SCHEMA_MODULE"
+EXPECTED_SCHEMA_VERSION="$(printf '%s\n' "$SCHEMA_META" | sed -n '1p')"
+EXPECTED_APPLIED_VERSIONS="$(printf '%s\n' "$SCHEMA_META" | sed -n '2p')"
+
+log "migration rehearsal against a copy of the live db (expecting schema $EXPECTED_SCHEMA_VERSION, markers [$EXPECTED_APPLIED_VERSIONS])"
 rm -rf "$SCRATCH"; mkdir -p "$SCRATCH/state" "$SCRATCH/backups"
 if [ -f "$DB" ]; then
   cp -a "$DB" "$SCRATCH/moct.db"
@@ -202,17 +227,41 @@ if ! wait_health "http://127.0.0.1:$PREMIG_PORT" 60; then
 fi
 check_health "$(curl -fsS "http://127.0.0.1:$PREMIG_PORT/health")" "$PKG_VERSION" "$RELEASE_SHA" \
   || { kill "$PREMIG_PID" 2>/dev/null || true; die "migration rehearsal health mismatch"; }
+TEAM_HEALTH="$(curl -fsS "http://127.0.0.1:$PREMIG_PORT/team/v1/health")" \
+  || { kill "$PREMIG_PID" 2>/dev/null || true; die "migration rehearsal /team/v1/health request failed"; }
+node -e '
+  const h = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  const want = Number(process.argv[1]);
+  if (h.ok !== true) throw new Error("team health.ok is not true");
+  if (h.schema !== want) throw new Error("team health.schema " + JSON.stringify(h.schema) + " != " + want);
+' "$EXPECTED_SCHEMA_VERSION" <<<"$TEAM_HEALTH" \
+  || { kill "$PREMIG_PID" 2>/dev/null || true; die "migration rehearsal /team/v1/health mismatch (expected schema $EXPECTED_SCHEMA_VERSION)"; }
 # Verify the migrated COPY through a daemon snapshot, never the live file: Turso
 # holds an exclusive lock, so sqlite3 can only read a snapshot the daemon wrote.
 SNAP="$(curl -fsS -X POST "http://127.0.0.1:$PREMIG_PORT/team/v1/backup" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
 [ -n "$SNAP" ] && [ -f "$SNAP" ] || { kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal daemon wrote no snapshot"; }
 sqlite3 -readonly "$SNAP" 'PRAGMA integrity_check;' | grep -qx ok \
-  || { kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal snapshot integrity_check failed"; }
-HAVE_V8="$(sqlite3 -readonly "$SNAP" "SELECT COUNT(*) FROM meta WHERE key='schema_version:8'")"
-[ "$HAVE_V8" = "1" ] || { kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal snapshot did not reach schema_version:8 (got '$HAVE_V8')"; }
+  || { rm -f "$SNAP" "$SNAP-wal" "$SNAP-shm"; kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal snapshot integrity_check failed"; }
+MISSING_MARKERS=""
+IFS=',' read -r -a APPLIED_ARRAY <<< "$EXPECTED_APPLIED_VERSIONS"
+for v in "${APPLIED_ARRAY[@]}"; do
+  HAVE_V="$(sqlite3 -readonly "$SNAP" "SELECT COUNT(*) FROM meta WHERE key='schema_version:$v'")"
+  if [ "$HAVE_V" != "1" ]; then
+    if [ -n "$MISSING_MARKERS" ]; then
+      MISSING_MARKERS="$MISSING_MARKERS, schema_version:$v (got '$HAVE_V')"
+    else
+      MISSING_MARKERS="schema_version:$v (got '$HAVE_V')"
+    fi
+  fi
+done
+if [ -n "$MISSING_MARKERS" ]; then
+  rm -f "$SNAP" "$SNAP-wal" "$SNAP-shm"
+  kill "$PREMIG_PID" 2>/dev/null || true; wait "$PREMIG_PID" 2>/dev/null || true; PREMIG_PID=""
+  die "rehearsal snapshot schema verification failed (expected SCHEMA_VERSION=$EXPECTED_SCHEMA_VERSION); missing markers: $MISSING_MARKERS"
+fi
 rm -f "$SNAP" "$SNAP-wal" "$SNAP-shm"
 kill "$PREMIG_PID" 2>/dev/null || true; wait "$PREMIG_PID" 2>/dev/null || true; PREMIG_PID=""
-log "migration rehearsal green on port $PREMIG_PORT (schema_version:8 present, integrity_check ok, snapshot $SNAP verified and discarded)"
+log "migration rehearsal green on port $PREMIG_PORT (schema $EXPECTED_SCHEMA_VERSION, markers [$EXPECTED_APPLIED_VERSIONS] present, integrity_check ok, snapshot $SNAP verified and discarded)"
 
 # --- 3. back up the live db before anything can change it ------------------
 if systemctl --user is-active --quiet "$SERVICE"; then
