@@ -2299,10 +2299,10 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     for comp in legacy_components:
         metric = GATE_METRICS[comp]
         before, after = gate_series(rows, metric, start, end)
-        # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. When fewer
-        # than 2 measured before-days exist, skip the component instead of
-        # leaving every verdict pending until a full post-fix baseline accrues.
-        if comp == "flow_liveness" and len(before) < 2:
+        # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. The before
+        # window of an edit never grows, so below GATE_MIN_BEFORE_DAYS skip the
+        # component instead of leaving the verdict pending forever.
+        if comp == "flow_liveness" and len(before) < GATE_MIN_BEFORE_DAYS:
             skipped_components.append(comp)
             comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
                                "after_days": len(after_days), "before_mean": None,

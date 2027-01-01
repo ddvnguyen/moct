@@ -1052,6 +1052,17 @@ fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: post-fix baseline still rejects real stall regression",
       _j_post["verdict"], _j_post["reasons"] if not ok else "")
 
+# M-1343: 3 measured before-days can never reach the 5-day minimum: skip, not pending.
+_partial_rows = gate_rows(22000, stalled=30)
+for _r in _partial_rows:
+    _r["measured_at"] = "2027-01-01T18:00:00Z" if _r["date"] < "2026-11-12" else "2027-01-01T18:10:00Z"
+_j_part = mod.gate_judge(_partial_rows, "2026-11-15", "2026-11-28")
+ok = (_j_part["verdict"] == "kept" and "flow_liveness" in _j_part["components_skipped"]
+      and _j_part["components"]["flow_liveness"]["before_days"] == 3)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: partial post-fix baseline skips flow_liveness (no pending)",
+      _j_part["verdict"], _j_part["reasons"] if not ok else "")
+
 # dsh-telemetry reads the central sessions.sqlite views over a UTC window.
 tmp = tempfile.mkdtemp(prefix="mmx-scan-dsh-", dir=HERE)
 try:
