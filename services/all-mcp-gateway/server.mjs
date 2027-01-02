@@ -224,7 +224,9 @@ async function authenticate(req, { gate = false } = {}) {
   }
   const bc = bearerClient(req.headers.authorization);
   if (req.headers.authorization) {
-    return bc ? { ok: true, actor: bc.label || "bearer", via: "bearer" } : { ok: false, status: 403 };
+    return bc
+      ? { ok: true, actor: bc.label || "bearer", via: "bearer" }
+      : { ok: false, status: 403 };
   }
   if (gate) {
     // Direct access to the gate listener without credentials fails closed.
