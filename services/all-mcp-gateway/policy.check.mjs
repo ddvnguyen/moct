@@ -25,6 +25,9 @@ test("connected namespaces allow reads and writes without readOnlyHint", () => {
     ["grafana", "query"],
     ["searxng", "search"],
     ["stitch", "create_project"],
+    ["stitch_actions", "start_task"],
+    ["stitch_actions", "send_message"],
+    ["stitch_actions", "insight_action"],
   ]) {
     const r = beforeToolCall({ namespace: ns, tool, args: {} });
     assert.equal(r.allow, true, `${ns}.${tool}`);

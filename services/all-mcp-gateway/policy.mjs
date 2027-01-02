@@ -13,7 +13,15 @@ const READ_ONLY_NAMESPACES = new Set(["searxng"]);
 
 // Namespaces allowed full execution through codemode (M-1308). Keep in sync
 // with connected upstreams in /etc/all-mcp/mcpServers.json.
-const FULL_ACCESS_NAMESPACES = new Set(["mmx", "github", "termix", "grafana", "searxng", "stitch"]);
+const FULL_ACCESS_NAMESPACES = new Set([
+  "mmx",
+  "github",
+  "termix",
+  "grafana",
+  "searxng",
+  "stitch",
+  "stitch_actions",
+]);
 
 // Tool-name patterns treated as mutating for denial messaging/classification.
 const WRITE_TOOL_RE =

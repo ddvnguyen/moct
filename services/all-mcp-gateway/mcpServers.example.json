@@ -10,6 +10,15 @@
         "BUN_INSTALL_CACHE_DIR": "/var/cache/all-mcp-bun"
       }
     },
+    "stitch_actions": {
+      "transport": "stdio",
+      "command": "/usr/local/bin/node",
+      "args": ["/opt/all-mcp-gateway/stitch-actions.mjs"],
+      "env": {
+        "STITCH_API_KEY": "${STITCH_API_KEY}",
+        "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20"
+      }
+    },
     "mmx": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:8794/mcp",
