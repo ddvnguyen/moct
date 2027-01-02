@@ -9,7 +9,16 @@
  * The proof has to be the bytes.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,13 +42,20 @@ function work(): string {
 function packTarball(root: string, ledger: string): string {
   const pkg = path.join(root, "pkg");
   mkdirSync(path.join(pkg, "lib"), { recursive: true });
-  writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "fake-plugin", version: "0.0.1" }));
+  writeFileSync(
+    path.join(pkg, "package.json"),
+    JSON.stringify({ name: "fake-plugin", version: "0.0.1" }),
+  );
   writeFileSync(path.join(pkg, "lib", "ledger.js"), ledger);
   mkdirSync(path.join(root, "artifacts"), { recursive: true });
-  const packed = execFileSync("npm", ["pack", "--ignore-scripts", "--pack-destination", path.join(root, "artifacts")], {
-    cwd: pkg,
-    encoding: "utf8",
-  });
+  const packed = execFileSync(
+    "npm",
+    ["pack", "--ignore-scripts", "--pack-destination", path.join(root, "artifacts")],
+    {
+      cwd: pkg,
+      encoding: "utf8",
+    },
+  );
   const name = packed.trim().split("\n").pop()!.trim();
   return path.join(root, "artifacts", name);
 }
@@ -50,7 +66,10 @@ function extract(tarball: string, into: string): string {
   return path.join(into, "package");
 }
 
-function run(args: string[], env: NodeJS.ProcessEnv = process.env): { status: number; stdout: string; stderr: string } {
+function run(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { status: number; stdout: string; stderr: string } {
   const result = spawnSync("node", [HELPER, ...args], { encoding: "utf8", env });
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
@@ -91,32 +110,42 @@ describe("package-artifact", () => {
     expect(readFileSync(path.join(unpacked, "lib", "ledger.js"), "utf8")).toBe("build one\n");
   });
 
-  it.skipIf(foreignTmp === null)("injects when TMPDIR is on another device than the artifact", () => {
-    const root = work();
-    const tarball = packTarball(root, "build one\n");
-    const marker = path.join(root, "build-info.json");
-    writeFileSync(marker, JSON.stringify({ pluginsSha: "c11c5ccd" }));
+  it.skipIf(foreignTmp === null)(
+    "injects when TMPDIR is on another device than the artifact",
+    () => {
+      const root = work();
+      const tarball = packTarball(root, "build one\n");
+      const marker = path.join(root, "build-info.json");
+      writeFileSync(marker, JSON.stringify({ pluginsSha: "c11c5ccd" }));
 
-    // The lane's shape: TMPDIR (tmpfs) and the artifact dir (nvme) are
-    // different devices, and a file cannot be renamed across them. The
-    // helper's scratch space therefore has to live beside the artifact.
-    const env = { ...process.env, TMPDIR: foreignTmp! };
-    expect(run(["inject", tarball, marker], env).status).toBe(0);
+      // The lane's shape: TMPDIR (tmpfs) and the artifact dir (nvme) are
+      // different devices, and a file cannot be renamed across them. The
+      // helper's scratch space therefore has to live beside the artifact.
+      const env = { ...process.env, TMPDIR: foreignTmp! };
+      expect(run(["inject", tarball, marker], env).status).toBe(0);
 
-    const unpacked = extract(tarball, work());
-    expect(JSON.parse(readFileSync(path.join(unpacked, "build-info.json"), "utf8")).pluginsSha).toBe("c11c5ccd");
-    // The scratch dir does not survive the injection.
-    expect(readdirSync(path.dirname(tarball)).filter((name) => name.startsWith(".pkg-artifact-"))).toEqual([]);
-    // The content check reads both trees; it is unaffected by the boundary.
-    expect(run(["verify", tarball, unpacked], env).status).toBe(0);
-  });
+      const unpacked = extract(tarball, work());
+      expect(
+        JSON.parse(readFileSync(path.join(unpacked, "build-info.json"), "utf8")).pluginsSha,
+      ).toBe("c11c5ccd");
+      // The scratch dir does not survive the injection.
+      expect(
+        readdirSync(path.dirname(tarball)).filter((name) => name.startsWith(".pkg-artifact-")),
+      ).toEqual([]);
+      // The content check reads both trees; it is unaffected by the boundary.
+      expect(run(["verify", tarball, unpacked], env).status).toBe(0);
+    },
+  );
 
   it("accepts an installed tree that carries the artifact's bytes", () => {
     const root = work();
     const tarball = packTarball(root, "build one\n");
     const installed = path.join(root, "installed");
     mkdirSync(path.join(installed, "lib"), { recursive: true });
-    writeFileSync(path.join(installed, "package.json"), JSON.stringify({ name: "fake-plugin", version: "0.0.1" }));
+    writeFileSync(
+      path.join(installed, "package.json"),
+      JSON.stringify({ name: "fake-plugin", version: "0.0.1" }),
+    );
     writeFileSync(path.join(installed, "lib", "ledger.js"), "build one\n");
 
     const result = run(["verify", tarball, installed]);
@@ -129,7 +158,10 @@ describe("package-artifact", () => {
     const tarball = packTarball(root, "build two\n");
     const installed = path.join(root, "installed");
     mkdirSync(path.join(installed, "lib"), { recursive: true });
-    writeFileSync(path.join(installed, "package.json"), JSON.stringify({ name: "fake-plugin", version: "0.0.1" }));
+    writeFileSync(
+      path.join(installed, "package.json"),
+      JSON.stringify({ name: "fake-plugin", version: "0.0.1" }),
+    );
     writeFileSync(path.join(installed, "lib", "ledger.js"), "build one\n");
 
     const result = run(["verify", tarball, installed]);
@@ -143,7 +175,10 @@ describe("package-artifact", () => {
     const tarball = packTarball(root, "build one\n");
     const installed = path.join(root, "installed");
     mkdirSync(installed, { recursive: true });
-    writeFileSync(path.join(installed, "package.json"), JSON.stringify({ name: "fake-plugin", version: "0.0.1" }));
+    writeFileSync(
+      path.join(installed, "package.json"),
+      JSON.stringify({ name: "fake-plugin", version: "0.0.1" }),
+    );
 
     const result = run(["verify", tarball, installed]);
     expect(result.status).toBe(1);
@@ -163,12 +198,18 @@ describe("package-artifact", () => {
     const tarball = packTarball(root, "build one\n");
     const installed = path.join(root, "installed");
     mkdirSync(path.join(installed, "lib"), { recursive: true });
-    writeFileSync(path.join(installed, "package.json"), JSON.stringify({ name: "fake-plugin", version: "0.0.1" }));
+    writeFileSync(
+      path.join(installed, "package.json"),
+      JSON.stringify({ name: "fake-plugin", version: "0.0.1" }),
+    );
     writeFileSync(path.join(installed, "lib", "ledger.js"), "build one\n");
     // pnpm links the package's own dependencies under it: they belong to the
     // resolver, not to the artifact.
     mkdirSync(path.join(installed, "node_modules", "some-dep"), { recursive: true });
-    writeFileSync(path.join(installed, "node_modules", "some-dep", "index.js"), "not part of the package\n");
+    writeFileSync(
+      path.join(installed, "node_modules", "some-dep", "index.js"),
+      "not part of the package\n",
+    );
 
     expect(run(["verify", tarball, installed]).status).toBe(0);
   });
@@ -177,7 +218,10 @@ describe("package-artifact", () => {
     const root = work();
     const installed = path.join(root, "installed");
     mkdirSync(installed, { recursive: true });
-    writeFileSync(path.join(installed, "build-info.json"), JSON.stringify({ pluginsSha: "c11c5ccd" }));
+    writeFileSync(
+      path.join(installed, "build-info.json"),
+      JSON.stringify({ pluginsSha: "c11c5ccd" }),
+    );
 
     const result = run(["show", installed]);
     expect(result.status).toBe(0);

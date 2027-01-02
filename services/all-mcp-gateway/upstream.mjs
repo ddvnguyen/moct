@@ -53,7 +53,9 @@ export class UpstreamManager {
   async reconnectAll(config, missing = getMissingSecrets()) {
     // close existing
     for (const [ns, { client }] of this.clients) {
-      try { await client.close(); } catch {}
+      try {
+        await client.close();
+      } catch {}
     }
     this.clients.clear();
     return this.connectAll(config, missing);
@@ -80,7 +82,9 @@ export class UpstreamManager {
 
   async close() {
     for (const [ns, { client }] of this.clients) {
-      try { await client.close(); } catch {}
+      try {
+        await client.close();
+      } catch {}
     }
     this.clients.clear();
   }

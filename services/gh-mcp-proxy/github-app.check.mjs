@@ -198,7 +198,10 @@ describe("token minter", () => {
       );
     });
     const minter = makeMinter();
-    await assert.rejects(() => minter.getToken(), (e) => !e.message.includes("ghs_should_not_leak"));
+    await assert.rejects(
+      () => minter.getToken(),
+      (e) => !e.message.includes("ghs_should_not_leak"),
+    );
   });
 
   test("refuses a token with no repositories granted", async () => {

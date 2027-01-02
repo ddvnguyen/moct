@@ -11,13 +11,35 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 // Same auth code as mmx-mcp; on the host this resolves to /opt/mmx-mcp/auth.mjs.
 import { parseClientTokens, bearerClient } from "../mmx-mcp/auth.mjs";
 
-const REQUEST_HEADERS = ["content-type", "content-length", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
+const REQUEST_HEADERS = [
+  "content-type",
+  "content-length",
+  "accept",
+  "mcp-session-id",
+  "mcp-protocol-version",
+  "last-event-id",
+];
 const DROP_RESPONSE_HEADERS = new Set([
-  "www-authenticate", "set-cookie", "connection", "keep-alive", "proxy-authenticate",
-  "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+  "www-authenticate",
+  "set-cookie",
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
 ]);
 
-export function createProxyServer({ upstreamUrl, upstreamToken, clients = [], jwks, issuer, audiences = [] }) {
+export function createProxyServer({
+  upstreamUrl,
+  upstreamToken,
+  clients = [],
+  jwks,
+  issuer,
+  audiences = [],
+}) {
   const upstream = new URL(upstreamUrl);
 
   const signedIn = async (req) => {
@@ -39,16 +61,20 @@ export function createProxyServer({ upstreamUrl, upstreamToken, clients = [], jw
     const path = req.url.split("?")[0];
     if (path === "/healthz") return reply(res, 200, "ok");
     if (path !== "/mcp") return reply(res, 404, "Not found\n");
-    if (!(await signedIn(req))) return reply(res, 403, "Cloudflare Access sign-in or a client token required\n");
-    if (!["GET", "POST", "DELETE"].includes(req.method)) return reply(res, 405, "Method not allowed\n", { allow: "GET, POST, DELETE" });
+    if (!(await signedIn(req)))
+      return reply(res, 403, "Cloudflare Access sign-in or a client token required\n");
+    if (!["GET", "POST", "DELETE"].includes(req.method))
+      return reply(res, 405, "Method not allowed\n", { allow: "GET, POST, DELETE" });
     if (res.destroyed) return;
 
     const headers = { authorization: `Bearer ${upstreamToken}` };
-    for (const name of REQUEST_HEADERS) if (req.headers[name] !== undefined) headers[name] = req.headers[name];
+    for (const name of REQUEST_HEADERS)
+      if (req.headers[name] !== undefined) headers[name] = req.headers[name];
 
     const upstreamReq = http.request(upstream, { method: req.method, headers }, (upstreamRes) => {
       const out = {};
-      for (const [k, v] of Object.entries(upstreamRes.headers)) if (!DROP_RESPONSE_HEADERS.has(k)) out[k] = v;
+      for (const [k, v] of Object.entries(upstreamRes.headers))
+        if (!DROP_RESPONSE_HEADERS.has(k)) out[k] = v;
       res.writeHead(upstreamRes.statusCode, out);
       res.flushHeaders(); // SSE: the client must see the stream open before the first event
       pipeline(upstreamRes, res, () => {});
@@ -69,7 +95,10 @@ export function createProxyServer({ upstreamUrl, upstreamToken, clients = [], jw
 function main() {
   const env = process.env;
   const issuer = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/+$/, "");
-  const audiences = (env.ACCESS_AUD || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const audiences = (env.ACCESS_AUD || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (!env.DSH_MCP_URL || !env.DSH_MCP_TOKEN || !issuer || !audiences.length) {
     console.error("DSH_MCP_URL, DSH_MCP_TOKEN, ACCESS_TEAM_DOMAIN and ACCESS_AUD must be set");
     process.exit(1);

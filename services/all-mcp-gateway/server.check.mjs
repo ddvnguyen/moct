@@ -37,10 +37,17 @@ test("codemode returns storeWrites and load() reads passed store", async () => {
   await server.connect(st);
   const client = new Client({ name: "test", version: "1.0.0" });
   await client.connect(ct);
-  const first = JSON.parse((await client.callTool({
-    name: "codemode",
-    arguments: { code: "store('runs', (load('runs') ?? 0) + 1); return load('runs');", store: { runs: 4 } },
-  })).content[0].text);
+  const first = JSON.parse(
+    (
+      await client.callTool({
+        name: "codemode",
+        arguments: {
+          code: "store('runs', (load('runs') ?? 0) + 1); return load('runs');",
+          store: { runs: 4 },
+        },
+      })
+    ).content[0].text,
+  );
   assert.equal(first.ok, true);
   assert.equal(first.value, 5);
   assert.deepEqual(first.storeWrites, { set: { runs: 5 }, delete: [] });
@@ -70,11 +77,15 @@ test("authenticate: gate listener rejects missing creds with 403", async () => {
 });
 
 test("validateStartupConfig refuses Access with empty owner list", () => {
-  assert.throws(() => validateStartupConfig({
-    ACCESS_TEAM_DOMAIN: "https://ddvcloud.cloudflareaccess.com",
-    ACCESS_AUD: "aud-123",
-    MMX_OWNER_EMAILS: "",
-  }), /MMX_OWNER_EMAILS/);
+  assert.throws(
+    () =>
+      validateStartupConfig({
+        ACCESS_TEAM_DOMAIN: "https://ddvcloud.cloudflareaccess.com",
+        ACCESS_AUD: "aud-123",
+        MMX_OWNER_EMAILS: "",
+      }),
+    /MMX_OWNER_EMAILS/,
+  );
 });
 
 test("validateStartupConfig accepts Access with owner emails", () => {

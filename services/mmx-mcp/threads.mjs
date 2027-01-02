@@ -20,15 +20,33 @@ const enc = encodeURIComponent;
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
-const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
-const SCOPE = str("Omit (or \"workspace\") for the Workspace thread; pass a project UUID for that Project's thread.");
-const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const POST = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const schema = (properties, required = []) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+const SCOPE = str(
+  'Omit (or "workspace") for the Workspace thread; pass a project UUID for that Project\'s thread.',
+);
+const RO = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const POST = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
 
 const projectOf = (a) => {
   const v = typeof a.project_id === "string" ? a.project_id.trim() : "";
   if (!v || v.toLowerCase() === "workspace") return "";
-  if (!UUID.test(v)) throw new ThreadError("project_id must be a project UUID, or omitted for the Workspace thread");
+  if (!UUID.test(v))
+    throw new ThreadError("project_id must be a project UUID, or omitted for the Workspace thread");
   return v;
 };
 
@@ -57,7 +75,10 @@ const shape = (t, project) => ({
   allowed_agent_ids: t.allowed_agent_ids || [],
 });
 
-const clip = (text, max) => (typeof text === "string" && text.length > max ? `${text.slice(0, max)}… [+${text.length - max} chars]` : text);
+const clip = (text, max) =>
+  typeof text === "string" && text.length > max
+    ? `${text.slice(0, max)}… [+${text.length - max} chars]`
+    : text;
 
 export const THREAD_TOOLS = [
   {
@@ -67,7 +88,13 @@ export const THREAD_TOOLS = [
       description:
         "List MMX Threads: the Workspace thread, and with include_projects also every Project thread. A thread that does not exist yet is created on first look (an empty hidden backing issue). Use the returned issue_id/scope with thread_read and thread_post. Starts no agent run.",
       annotations: { ...RO, readOnlyHint: false },
-      inputSchema: schema({ include_projects: { type: "boolean", description: "Also resolve a thread for every project (creates missing ones). Default false." } }),
+      inputSchema: schema({
+        include_projects: {
+          type: "boolean",
+          description:
+            "Also resolve a thread for every project (creates missing ones). Default false.",
+        },
+      }),
     },
     async run(a) {
       const out = [shape(await resolveThread(""))];
@@ -77,7 +104,12 @@ export const THREAD_TOOLS = [
           try {
             out.push(shape(await resolveThread(p.id), p.title));
           } catch (err) {
-            out.push({ scope: "project", project_id: p.id, project_title: p.title, error: err.message });
+            out.push({
+              scope: "project",
+              project_id: p.id,
+              project_title: p.title,
+              error: err.message,
+            });
           }
         }
       }
@@ -102,9 +134,12 @@ export const THREAD_TOOLS = [
       const t = await resolveThread(projectOf(a));
       const limit = Math.min(Math.max(Number(a.limit) || 30, 1), 200);
       const max = Math.min(Math.max(Number(a.max_chars) || 2000, 100), 20000);
-      const q = typeof a.since === "string" && a.since.trim() ? `?since=${enc(a.since.trim())}` : "";
+      const q =
+        typeof a.since === "string" && a.since.trim() ? `?since=${enc(a.since.trim())}` : "";
       const all = await api("GET", `/api/issues/${enc(t.issue_id)}/comments${q}`);
-      const list = (Array.isArray(all) ? all : all.comments || []).slice().sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)));
+      const list = (Array.isArray(all) ? all : all.comments || [])
+        .slice()
+        .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)));
       const comments = list.slice(-limit).map((c) => ({
         id: c.id,
         author_type: c.author_type,
@@ -137,11 +172,22 @@ export const THREAD_TOOLS = [
       const content = need(a, "content");
       const t = await resolveThread(projectOf(a));
       const payload = { content };
-      if (typeof a.parent_comment_id === "string" && a.parent_comment_id.trim()) payload.parent_id = a.parent_comment_id.trim();
-      const headers = typeof a.idempotency_key === "string" && a.idempotency_key.trim() ? { "Idempotency-Key": a.idempotency_key.trim() } : {};
-      const comment = await api("POST", `/api/issues/${enc(t.issue_id)}/comments`, payload, headers);
+      if (typeof a.parent_comment_id === "string" && a.parent_comment_id.trim())
+        payload.parent_id = a.parent_comment_id.trim();
+      const headers =
+        typeof a.idempotency_key === "string" && a.idempotency_key.trim()
+          ? { "Idempotency-Key": a.idempotency_key.trim() }
+          : {};
+      const comment = await api(
+        "POST",
+        `/api/issues/${enc(t.issue_id)}/comments`,
+        payload,
+        headers,
+      );
       const outcomes = Array.isArray(comment?.trigger_outcomes) ? comment.trigger_outcomes : [];
-      const queued = outcomes.some((o) => o.status === "queued" || o.status === "coalesced" || o.status === "steered");
+      const queued = outcomes.some(
+        (o) => o.status === "queued" || o.status === "coalesced" || o.status === "steered",
+      );
       const result = { thread: shape(t), comment };
       result.run_started = queued;
       if (!queued) {

@@ -240,7 +240,7 @@ node -e '
 # holds an exclusive lock, so sqlite3 can only read a snapshot the daemon wrote.
 SNAP="$(curl -fsS -X POST "http://127.0.0.1:$PREMIG_PORT/team/v1/backup" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
 [ -n "$SNAP" ] && [ -f "$SNAP" ] || { kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal daemon wrote no snapshot"; }
-sqlite3 -readonly "$SNAP" 'PRAGMA integrity_check;' | grep -qx ok \
+grep -qx ok < <(sqlite3 -readonly "$SNAP" 'PRAGMA integrity_check;') \
   || { rm -f "$SNAP" "$SNAP-wal" "$SNAP-shm"; kill "$PREMIG_PID" 2>/dev/null || true; die "rehearsal snapshot integrity_check failed"; }
 MISSING_MARKERS=""
 IFS=',' read -r -a APPLIED_ARRAY <<< "$EXPECTED_APPLIED_VERSIONS"

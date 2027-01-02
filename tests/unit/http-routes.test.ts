@@ -48,7 +48,9 @@ describe("GET /health (backend.py:95)", () => {
   });
 
   it("reports the package version, so a deploy reads as the sha it runs", async () => {
-    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+    const pkg = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
     expect(BACKEND_VERSION).toBe(pkg.version);
     const harness = await startHarness();
     expect((await json(await harness.get("/health")))["version"]).toBe(pkg.version);

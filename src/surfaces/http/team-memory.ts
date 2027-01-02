@@ -32,7 +32,8 @@ function invalid(message: string): MemoryError {
 }
 
 function asObject(body: unknown): Json {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) throw invalid("body must be a JSON object");
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    throw invalid("body must be a JSON object");
   return body as Json;
 }
 
@@ -66,10 +67,19 @@ function optBool(value: unknown, field: string): boolean | undefined {
 }
 
 function csv(raw: string | null): string[] {
-  return raw === null || raw === "" ? [] : raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+  return raw === null || raw === ""
+    ? []
+    : raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
 }
 
-function parseList<T extends string>(raw: string | null, allowed: readonly string[], field: string): T[] | undefined {
+function parseList<T extends string>(
+  raw: string | null,
+  allowed: readonly string[],
+  field: string,
+): T[] | undefined {
   const items = csv(raw);
   if (items.length === 0) return undefined;
   for (const item of items) if (!allowed.includes(item)) throw invalid(`unknown ${field} ${item}`);
@@ -78,7 +88,8 @@ function parseList<T extends string>(raw: string | null, allowed: readonly strin
 
 function parseStatus(raw: string | null): MemoryStatus | "all" | undefined {
   if (raw === null || raw === "") return undefined;
-  if (raw !== "all" && !(MEMORY_STATUSES as readonly string[]).includes(raw)) throw invalid(`unknown status ${raw}`);
+  if (raw !== "all" && !(MEMORY_STATUSES as readonly string[]).includes(raw))
+    throw invalid(`unknown status ${raw}`);
   return raw as MemoryStatus | "all";
 }
 
@@ -145,7 +156,12 @@ export async function routeMemory(
     await dispatch(req, res, memory, teamTokens, url, path, method, readBody);
   } catch (exc) {
     if (!(exc instanceof MemoryError)) throw exc;
-    sendJson(res, exc.status, { ok: false, code: exc.code, error: exc.message, ...(exc.details ? { details: exc.details } : {}) });
+    sendJson(res, exc.status, {
+      ok: false,
+      code: exc.code,
+      error: exc.message,
+      ...(exc.details ? { details: exc.details } : {}),
+    });
   }
   return true;
 }
@@ -161,13 +177,16 @@ async function dispatch(
   readBody: () => Promise<unknown>,
 ): Promise<void> {
   const query = url.searchParams;
-  const principal = isMemoryMutation(path, method) ? teamTokens.authenticate(req.headers.authorization) : null;
+  const principal = isMemoryMutation(path, method)
+    ? teamTokens.authenticate(req.headers.authorization)
+    : null;
   if (isMemoryMutation(path, method) && principal === null) {
     sendTeamUnauthorized(res);
     return;
   }
   const actorOf = (): MemoryActor => {
-    if (principal === null) throw new MemoryError(401, "UNAUTHORIZED", "missing or invalid team credential");
+    if (principal === null)
+      throw new MemoryError(401, "UNAUTHORIZED", "missing or invalid team credential");
     return principal.actor;
   };
 
@@ -255,13 +274,20 @@ async function dispatch(
   if (path === "/memory/rule-feed") {
     if (method !== "GET") return methodNotAllowed(res);
     return sendJson(res, 200, {
-      versions: await memory.ruleFeed(reqString(query.get("workspaceId"), "workspaceId"), queryNumber(query, "limit")),
+      versions: await memory.ruleFeed(
+        reqString(query.get("workspaceId"), "workspaceId"),
+        queryNumber(query, "limit"),
+      ),
     });
   }
 
   if (path === "/memory/usage") {
     if (method !== "GET") return methodNotAllowed(res);
-    return sendJson(res, 200, await memory.usage(reqString(query.get("workspaceId"), "workspaceId")));
+    return sendJson(
+      res,
+      200,
+      await memory.usage(reqString(query.get("workspaceId"), "workspaceId")),
+    );
   }
 
   const parts = path.slice("/memory/".length).split("/").map(decodeURIComponent);
@@ -272,8 +298,12 @@ async function dispatch(
     if (method === "GET") {
       // Scoped like a getMany of one: a foreign-workspace id is a 404, and
       // the proxy's lookup gate keeps working because it already checks this.
-      const got = await memory.getMany([id], parseScope(url.searchParams, { expertRequired: false }));
-      if (got.records.length === 0) throw new MemoryError(404, "NOT_FOUND", "no such memory record");
+      const got = await memory.getMany(
+        [id],
+        parseScope(url.searchParams, { expertRequired: false }),
+      );
+      if (got.records.length === 0)
+        throw new MemoryError(404, "NOT_FOUND", "no such memory record");
       return sendJson(res, 200, got.records[0]);
     }
     if (method === "PATCH") {
@@ -301,7 +331,9 @@ async function dispatch(
   const verb = parts[1] ?? "";
   if (verb === "versions") {
     if (method !== "GET") return methodNotAllowed(res);
-    return sendJson(res, 200, { versions: await memory.versions(id, parseScope(url.searchParams, { expertRequired: false })) });
+    return sendJson(res, 200, {
+      versions: await memory.versions(id, parseScope(url.searchParams, { expertRequired: false })),
+    });
   }
   if (!RECORD_VERBS.has(verb)) return notFound(res);
   if (method !== "POST") return methodNotAllowed(res);
@@ -315,13 +347,37 @@ async function dispatch(
       return sendJson(
         res,
         200,
-        await memory.widen(id, { to: { kind: to["kind"], ref: to["ref"] }, baseVersion: reqVersion(body["baseVersion"], "baseVersion"), actor, reason, scope }),
+        await memory.widen(id, {
+          to: { kind: to["kind"], ref: to["ref"] },
+          baseVersion: reqVersion(body["baseVersion"], "baseVersion"),
+          actor,
+          reason,
+          scope,
+        }),
       );
     }
     case "approve":
-      return sendJson(res, 200, await memory.approve(id, { baseVersion: reqVersion(body["baseVersion"], "baseVersion"), actor, reason, scope }));
+      return sendJson(
+        res,
+        200,
+        await memory.approve(id, {
+          baseVersion: reqVersion(body["baseVersion"], "baseVersion"),
+          actor,
+          reason,
+          scope,
+        }),
+      );
     case "retract":
-      return sendJson(res, 200, await memory.retract(id, { baseVersion: reqVersion(body["baseVersion"], "baseVersion"), actor, reason, scope }));
+      return sendJson(
+        res,
+        200,
+        await memory.retract(id, {
+          baseVersion: reqVersion(body["baseVersion"], "baseVersion"),
+          actor,
+          reason,
+          scope,
+        }),
+      );
     case "restore":
       return sendJson(
         res,

@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { MessageChannel, MessagePort } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../plugins/moct-memory-insights");
+const PLUGIN_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../plugins/moct-memory-insights",
+);
 const ISSUE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 interface BridgeRequest {
@@ -70,7 +73,11 @@ describe("memory-insights panel", () => {
           },
         });
       } else {
-        port2.postMessage({ id: request.id, ok: false, error: `unexpected ${request.method} ${request.path}` });
+        port2.postMessage({
+          id: request.id,
+          ok: false,
+          error: `unexpected ${request.method} ${request.path}`,
+        });
       }
     };
     port2.start();
@@ -103,7 +110,9 @@ describe("memory-insights panel", () => {
 
 describe("memory-insights manifest", () => {
   it("declares the moct-memory skill resource and the skill covers only the two MCP tools", () => {
-    const manifest = JSON.parse(readFileSync(path.join(PLUGIN_DIR, "multica.plugin.json"), "utf8")) as {
+    const manifest = JSON.parse(
+      readFileSync(path.join(PLUGIN_DIR, "multica.plugin.json"), "utf8"),
+    ) as {
       contributes: { resources?: { type: string; key: string; entry: string }[] };
     };
     expect(manifest.contributes.resources).toEqual([
@@ -111,6 +120,9 @@ describe("memory-insights manifest", () => {
     ]);
     const content = readFileSync(path.join(PLUGIN_DIR, "skills/moct-memory/SKILL.md"), "utf8");
     expect(content).toMatch(/^---\nname: moct-memory\ndescription: .+\n---\n/);
-    expect([...new Set(content.match(/\bmemory_[a-z_]+\b/g) ?? [])].sort()).toEqual(["memory_get", "memory_inject"]);
+    expect([...new Set(content.match(/\bmemory_[a-z_]+\b/g) ?? [])].sort()).toEqual([
+      "memory_get",
+      "memory_inject",
+    ]);
   });
 });

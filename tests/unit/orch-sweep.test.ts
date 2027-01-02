@@ -9,9 +9,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const TEST = fileURLToPath(
-  new URL("../../tools/orch-sweep/orch-sweep.test.sh", import.meta.url),
-);
+const TEST = fileURLToPath(new URL("../../tools/orch-sweep/orch-sweep.test.sh", import.meta.url));
 const TEST_M927 = fileURLToPath(
   new URL("../../tools/orch-sweep/test_orch_sweep_m927.py", import.meta.url),
 );

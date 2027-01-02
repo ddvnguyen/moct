@@ -73,18 +73,30 @@ async function makeV8World(): Promise<World> {
   const dbPath = path.join(root, "fleet.db");
   const sql = readFileSync(new URL("../fixtures/v8-team-memory.sql", import.meta.url), "utf8");
   const seed = new DatabaseSync(dbPath);
-  for (const stmt of sql.split(/\n\s*\n/).map((s) => s.trim()).filter((s) => s.length > 0)) seed.exec(stmt);
-  seed.prepare(`INSERT INTO team_memory_records(id, workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
+  for (const stmt of sql
+    .split(/\n\s*\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0))
+    seed.exec(stmt);
+  seed
+    .prepare(`INSERT INTO team_memory_records(id, workspace_id, type, title, body, attrs, home_kind, home_ref, priority, pinned,
        status, flag, supersedes, superseded_by, conflicts_with, task_ref, unique_key, author_kind, author_id,
        created_at, updated_at, last_used_at, use_count, version)
      VALUES ('mem_v8legacy', NULL, 'how_to_work', 'v8 habit', 'v8 habit — body', NULL, 'expert', 'member:alice',
        60, 0, 'active', NULL, NULL, NULL, '[]', NULL, NULL, 'member', 'member:alice',
-       '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z', NULL, 0, 1)`).run();
-  seed.prepare("INSERT INTO team_memory_tags(record_id, kind, ref) VALUES ('mem_v8legacy', 'expert', 'member:alice')").run();
-  seed.prepare(`INSERT INTO team_memory_versions(memory_id, version, action, workspace_id, type, home_kind, home_ref, tags_json,
+       '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z', NULL, 0, 1)`)
+    .run();
+  seed
+    .prepare(
+      "INSERT INTO team_memory_tags(record_id, kind, ref) VALUES ('mem_v8legacy', 'expert', 'member:alice')",
+    )
+    .run();
+  seed
+    .prepare(`INSERT INTO team_memory_versions(memory_id, version, action, workspace_id, type, home_kind, home_ref, tags_json,
        title, body, attrs, priority, pinned, status, actor_kind, actor_id, reason, at)
      VALUES ('mem_v8legacy', 1, 'create', NULL, 'how_to_work', 'expert', 'member:alice', '[]',
-       'v8 habit', 'v8 habit — body', NULL, 60, 0, 'active', 'member', 'member:alice', '', '2026-10-01T00:00:00.000Z')`).run();
+       'v8 habit', 'v8 habit — body', NULL, 60, 0, 'active', 'member', 'member:alice', '', '2026-10-01T00:00:00.000Z')`)
+    .run();
   seed.close();
   // Opening with the PR head must rebuild the records table (dropping the old
   // CHECK), backfill both owners, and leave tags, links and versions intact.
@@ -166,15 +178,24 @@ const howTo = (title: string, expert: MemoryActor): Input => ({
   workspaceId: WS,
 });
 
-const note = (memory: TeamMemoryStore, input: Input, actor: MemoryActor) => memory.note({ ...(input as unknown as NoteInput), actor });
+const note = (memory: TeamMemoryStore, input: Input, actor: MemoryActor) =>
+  memory.note({ ...(input as unknown as NoteInput), actor });
 
-async function write(memory: TeamMemoryStore, input: Input, actor: MemoryActor): Promise<MemoryRecord> {
+async function write(
+  memory: TeamMemoryStore,
+  input: Input,
+  actor: MemoryActor,
+): Promise<MemoryRecord> {
   const result = await note(memory, input, actor);
-  if (result.record === null) throw new Error(`held back by near matches: ${JSON.stringify(result.nearMatches)}`);
+  if (result.record === null)
+    throw new Error(`held back by near matches: ${JSON.stringify(result.nearMatches)}`);
   return result.record;
 }
 
-const scope = (expert: MemoryActor, extra: { channels?: string[]; tasks?: string[]; all?: boolean } = {}) => ({
+const scope = (
+  expert: MemoryActor,
+  extra: { channels?: string[]; tasks?: string[]; all?: boolean } = {},
+) => ({
   workspaceId: WS,
   expertId: expert.id,
   ...extra,
@@ -186,12 +207,30 @@ const big = (n: number) => `${n}`.padEnd(1999, "x");
 describe("team memory — types, homes and validation", () => {
   it("refuses a type in a home it cannot live in, and bad attrs", async () => {
     const { memory } = await makeWorld();
-    expect((await refusal(note(memory, rule("r", homes.task), HUMAN))).code).toBe("SCOPE_FORBIDDEN");
-    expect((await refusal(note(memory, convention("c", { kind: "team", ref: "ws-other" }), HUMAN))).code).toBe("SCOPE_FORBIDDEN");
-    expect((await refusal(note(memory, rule("r", homes.channel, { attrs: { level: "maybe" } }), HUMAN))).code).toBe("INVALID_INPUT");
-    expect((await refusal(note(memory, decision("d", homes.task, { attrs: { decidedBy: "human" } }), HUMAN))).code).toBe("INVALID_INPUT");
-    expect((await refusal(note(memory, convention("c", homes.channel, { attrs: { extra: 1 } }), HUMAN))).code).toBe("INVALID_INPUT");
-    expect((await refusal(note(memory, convention("x".repeat(201)), HUMAN))).code).toBe("CONTENT_TOO_LONG");
+    expect((await refusal(note(memory, rule("r", homes.task), HUMAN))).code).toBe(
+      "SCOPE_FORBIDDEN",
+    );
+    expect(
+      (await refusal(note(memory, convention("c", { kind: "team", ref: "ws-other" }), HUMAN))).code,
+    ).toBe("SCOPE_FORBIDDEN");
+    expect(
+      (await refusal(note(memory, rule("r", homes.channel, { attrs: { level: "maybe" } }), HUMAN)))
+        .code,
+    ).toBe("INVALID_INPUT");
+    expect(
+      (
+        await refusal(
+          note(memory, decision("d", homes.task, { attrs: { decidedBy: "human" } }), HUMAN),
+        )
+      ).code,
+    ).toBe("INVALID_INPUT");
+    expect(
+      (await refusal(note(memory, convention("c", homes.channel, { attrs: { extra: 1 } }), HUMAN)))
+        .code,
+    ).toBe("INVALID_INPUT");
+    expect((await refusal(note(memory, convention("x".repeat(201)), HUMAN))).code).toBe(
+      "CONTENT_TOO_LONG",
+    );
   });
 
   it("refuses credentials in title, body or attrs and names only the rule", async () => {
@@ -211,7 +250,12 @@ describe("team memory — types, homes and validation", () => {
   it("tags the task picture with the team, and branches with repo and branch", async () => {
     const { memory } = await makeWorld();
     const d = await write(memory, decision("use typed records"), HUMAN);
-    expect(d.tags).toEqual(expect.arrayContaining([{ kind: "task", ref: TASK }, { kind: "team", ref: WS }]));
+    expect(d.tags).toEqual(
+      expect.arrayContaining([
+        { kind: "task", ref: TASK },
+        { kind: "team", ref: WS },
+      ]),
+    );
     const b = await write(memory, branch(), LEAD);
     expect(b.tags).toEqual(
       expect.arrayContaining([
@@ -232,16 +276,27 @@ describe("team memory — visibility", () => {
     const { memory } = await makeWorld();
     const teamConv = await write(memory, convention("team naming", homes.team), HUMAN);
     const ch1 = await write(memory, convention("frontend style guide"), HUMAN);
-    const ch2 = await write(memory, convention("backend logging format", { kind: "channel", ref: CH2 }), HUMAN);
+    const ch2 = await write(
+      memory,
+      convention("backend logging format", { kind: "channel", ref: CH2 }),
+      HUMAN,
+    );
     const d = await write(memory, decision("task decision"), HUMAN);
     const mine = await write(memory, howTo("alice habit", ALICE), HUMAN);
     const bobs = await write(memory, howTo("bob habit", BOB), HUMAN);
-    const other = await write(memory, convention("other ws", { kind: "team", ref: "ws-2" }, { workspaceId: "ws-2" }), HUMAN);
+    const other = await write(
+      memory,
+      convention("other ws", { kind: "team", ref: "ws-2" }, { workspaceId: "ws-2" }),
+      HUMAN,
+    );
 
-    const ids = async (s: ReturnType<typeof scope>) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id).sort();
+    const ids = async (s: ReturnType<typeof scope>) =>
+      (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id).sort();
     // No channel or task: team, the task picture (team-tagged) and own expert notes.
     expect(await ids(scope(ALICE))).toEqual([teamConv.id, d.id, mine.id].sort());
-    expect(await ids(scope(ALICE, { channels: [CH] }))).toEqual([teamConv.id, ch1.id, d.id, mine.id].sort());
+    expect(await ids(scope(ALICE, { channels: [CH] }))).toEqual(
+      [teamConv.id, ch1.id, d.id, mine.id].sort(),
+    );
     // Orchestrator scope: everything in the Workspace and every how_to_work, never another Workspace.
     const all = await ids(scope(LEAD, { all: true }));
     expect(all).toEqual([teamConv.id, ch1.id, ch2.id, d.id, mine.id, bobs.id].sort());
@@ -250,11 +305,18 @@ describe("team memory — visibility", () => {
 
   it("get answers invisible, unknown and purged ids as missing, and counts as a citation", async () => {
     const { memory } = await makeWorld();
-    const hidden = await write(memory, convention("alpha secret plan", { kind: "channel", ref: CH2 }), HUMAN);
+    const hidden = await write(
+      memory,
+      convention("alpha secret plan", { kind: "channel", ref: CH2 }),
+      HUMAN,
+    );
     const seen = await write(memory, convention("visible guideline"), HUMAN);
     const gone = await write(memory, convention("purgeable entry"), HUMAN);
     await memory.purge(gone.id, { actor: HUMAN });
-    const got = await memory.getMany([hidden.id, seen.id, gone.id, "mem_nope"], scope(ALICE, { channels: [CH] }));
+    const got = await memory.getMany(
+      [hidden.id, seen.id, gone.id, "mem_nope"],
+      scope(ALICE, { channels: [CH] }),
+    );
     expect(got.records.map((r) => r.id)).toEqual([seen.id]);
     expect(got.missing.sort()).toEqual([hidden.id, gone.id, "mem_nope"].sort());
     expect((await memory.get(seen.id))?.useCount).toBe(1);
@@ -272,7 +334,9 @@ describe("team memory — visibility", () => {
     const page = await memory.search({ scope: scope(ALICE), limit: 1 });
     expect(page.total).toBe(2);
     expect(page.nextCursor).toBe("1");
-    expect((await memory.search({ scope: scope(ALICE), limit: 1, cursor: page.nextCursor })).nextCursor).toBeNull();
+    expect(
+      (await memory.search({ scope: scope(ALICE), limit: 1, cursor: page.nextCursor })).nextCursor,
+    ).toBeNull();
   });
 });
 describe("team memory — workspace containment (M-546)", () => {
@@ -283,7 +347,11 @@ describe("team memory — workspace containment (M-546)", () => {
     tasks?: string[];
     all?: boolean;
   }
-  const scopeWs = (workspaceId: string, expert: MemoryActor, extra: { channels?: string[]; tasks?: string[]; all?: boolean } = {}): ScopeWs => ({
+  const scopeWs = (
+    workspaceId: string,
+    expert: MemoryActor,
+    extra: { channels?: string[]; tasks?: string[]; all?: boolean } = {},
+  ): ScopeWs => ({
     workspaceId,
     expertId: expert.id,
     ...extra,
@@ -300,7 +368,8 @@ describe("team memory — workspace containment (M-546)", () => {
     const mine = await write(memory, howTo("alice habit", ALICE), HUMAN);
     const theirs = await write(memory, other("alice other habit"), HUMAN);
 
-    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id).sort();
+    const ids = async (s: ScopeWs) =>
+      (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id).sort();
     expect(await ids(scopeWs(WS, ALICE))).toEqual([mine.id]);
     expect(await ids(scopeWs("ws-2", ALICE))).toEqual([theirs.id]);
     expect(await ids(scopeWs(WS, BOB))).toEqual([]);
@@ -344,9 +413,14 @@ describe("team memory — workspace containment (M-546)", () => {
       at,
       at,
     );
-    await db.run("INSERT INTO team_memory_tags(record_id, kind, ref) VALUES (?, 'expert', ?)", "mem_legacy", ALICE.id);
+    await db.run(
+      "INSERT INTO team_memory_tags(record_id, kind, ref) VALUES (?, 'expert', ?)",
+      "mem_legacy",
+      ALICE.id,
+    );
 
-    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
+    const ids = async (s: ScopeWs) =>
+      (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
     // The owning expert still sees its legacy row, in any workspace; nobody else does.
     expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_legacy"]);
     expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_legacy"]);
@@ -358,7 +432,8 @@ describe("team memory — workspace containment (M-546)", () => {
 
   it("migrates a v8 database to v9: legacy row survives, stamped writes land", async () => {
     const { memory, repo } = await makeV8World();
-    const ids = async (s: ScopeWs) => (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
+    const ids = async (s: ScopeWs) =>
+      (await memory.search({ scope: s, limit: 20 })).results.map((r) => r.id);
     // The legacy row survives with its tag and version intact.
     expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_v8legacy"]);
     expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_v8legacy"]);
@@ -370,12 +445,18 @@ describe("team memory — workspace containment (M-546)", () => {
     expect(await ids(scopeWs(WS, ALICE))).toEqual(["mem_v8legacy", stamped.id].sort());
     expect(await ids(scopeWs("ws-2", ALICE))).toEqual(["mem_v8legacy"]);
     // The rebuilt table carries no old CHECK and the owner backfill stuck.
-    const rebuilt = (await repo.teamDb().get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'")) as Record<string, unknown>;
+    const rebuilt = (await repo
+      .teamDb()
+      .get(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'",
+      )) as Record<string, unknown>;
     expect(String(rebuilt["sql"])).not.toContain("workspace_id IS NULL");
     expect(String(rebuilt["sql"])).toContain("owner_workspace_id");
-    const rebuiltVersions = (await repo.teamDb().get(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'",
-    )) as Record<string, unknown>;
+    const rebuiltVersions = (await repo
+      .teamDb()
+      .get(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_versions'",
+      )) as Record<string, unknown>;
     expect(String(rebuiltVersions["sql"])).toContain("'conflicts'");
     expect((await memory.get("mem_v8legacy"))?.ownerWorkspaceId).toBe(ALICE.id);
   });
@@ -392,7 +473,9 @@ describe("team memory — workspace containment (M-546)", () => {
     const mine = await write(memory, howTo("squash before merging", ALICE), HUMAN);
     await memory.patch(mine.id, { baseVersion: 1, actor: HUMAN, pinned: true });
     const usage = await memory.usage(WS);
-    expect(usage.homes.find((h) => h.home.kind === "expert")?.largest.map((c) => c.id)).toEqual([mine.id]);
+    expect(usage.homes.find((h) => h.home.kind === "expert")?.largest.map((c) => c.id)).toEqual([
+      mine.id,
+    ]);
     expect(await memory.usage("ws-other")).toEqual(
       expect.objectContaining({ workspaceId: "ws-other", homes: [] }),
     );
@@ -406,33 +489,64 @@ describe("team memory — roles", () => {
     expect((await refusal(note(memory, branch(), ALICE))).code).toBe("SCOPE_FORBIDDEN");
     const t = await write(memory, task(), LEAD);
     expect(t.status).toBe("active");
-    expect((await refusal(memory.patch(t.id, { baseVersion: 1, actor: ALICE, body: "x" }))).code).toBe("SCOPE_FORBIDDEN");
+    expect(
+      (await refusal(memory.patch(t.id, { baseVersion: 1, actor: ALICE, body: "x" }))).code,
+    ).toBe("SCOPE_FORBIDDEN");
   });
 
   it("lets a worker change only its own records, and never pins, priority or widen", async () => {
     const { memory } = await makeWorld();
     const conv = await write(memory, convention("alice convention"), ALICE);
-    expect((await refusal(memory.patch(conv.id, { baseVersion: 1, actor: BOB, body: "bob was here" }))).code).toBe("NOT_OWNER");
-    expect((await refusal(memory.retract(conv.id, { baseVersion: 1, actor: BOB }))).code).toBe("NOT_OWNER");
-    expect((await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, pinned: true }))).code).toBe("PIN_FORBIDDEN");
-    expect((await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, priority: 90 }))).code).toBe("ORCHESTRATOR_ONLY");
-    expect((await refusal(memory.widen(conv.id, { to: homes.team, baseVersion: 1, actor: ALICE }))).code).toBe("ORCHESTRATOR_ONLY");
-    expect((await refusal(note(memory, howTo("bob habit", BOB), ALICE))).code).toBe("SCOPE_FORBIDDEN");
-    const edited = await memory.patch(conv.id, { baseVersion: 1, actor: ALICE, body: "alice convention, revised" });
+    expect(
+      (await refusal(memory.patch(conv.id, { baseVersion: 1, actor: BOB, body: "bob was here" })))
+        .code,
+    ).toBe("NOT_OWNER");
+    expect((await refusal(memory.retract(conv.id, { baseVersion: 1, actor: BOB }))).code).toBe(
+      "NOT_OWNER",
+    );
+    expect(
+      (await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, pinned: true }))).code,
+    ).toBe("PIN_FORBIDDEN");
+    expect(
+      (await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, priority: 90 }))).code,
+    ).toBe("ORCHESTRATOR_ONLY");
+    expect(
+      (await refusal(memory.widen(conv.id, { to: homes.team, baseVersion: 1, actor: ALICE }))).code,
+    ).toBe("ORCHESTRATOR_ONLY");
+    expect((await refusal(note(memory, howTo("bob habit", BOB), ALICE))).code).toBe(
+      "SCOPE_FORBIDDEN",
+    );
+    const edited = await memory.patch(conv.id, {
+      baseVersion: 1,
+      actor: ALICE,
+      body: "alice convention, revised",
+    });
     expect(edited.version).toBe(2);
-    expect((await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, body: "stale" }))).code).toBe("VERSION_STALE");
+    expect(
+      (await refusal(memory.patch(conv.id, { baseVersion: 1, actor: ALICE, body: "stale" }))).code,
+    ).toBe("VERSION_STALE");
     // Orchestrators change anyone's records.
-    expect((await memory.patch(conv.id, { baseVersion: 2, actor: LEAD, pinned: true })).pinned).toBe(true);
+    expect(
+      (await memory.patch(conv.id, { baseVersion: 2, actor: LEAD, pinned: true })).pinned,
+    ).toBe(true);
   });
 
   it("reserves restore, purge and settings for the human", async () => {
     const { memory } = await makeWorld();
     const conv = await write(memory, convention("lead convention"), LEAD);
     expect((await refusal(memory.purge(conv.id, { actor: LEAD }))).code).toBe("HUMAN_ONLY");
-    expect((await refusal(memory.restore(conv.id, { version: 1, baseVersion: 1, actor: LEAD }))).code).toBe("HUMAN_ONLY");
-    expect((await refusal(memory.updateSettings({ expertApproval: "off", actor: LEAD }))).code).toBe("HUMAN_ONLY");
-    expect((await refusal(memory.updateSettings({ injectLayerTokens: 5000, actor: HUMAN }))).code).toBe("INVALID_SETTING");
-    expect((await refusal(memory.updateSettings({ orchestrators: [""], actor: HUMAN }))).code).toBe("INVALID_SETTING");
+    expect(
+      (await refusal(memory.restore(conv.id, { version: 1, baseVersion: 1, actor: LEAD }))).code,
+    ).toBe("HUMAN_ONLY");
+    expect(
+      (await refusal(memory.updateSettings({ expertApproval: "off", actor: LEAD }))).code,
+    ).toBe("HUMAN_ONLY");
+    expect(
+      (await refusal(memory.updateSettings({ injectLayerTokens: 5000, actor: HUMAN }))).code,
+    ).toBe("INVALID_SETTING");
+    expect((await refusal(memory.updateSettings({ orchestrators: [""], actor: HUMAN }))).code).toBe(
+      "INVALID_SETTING",
+    );
   });
 });
 
@@ -444,7 +558,10 @@ describe("team memory — approval", () => {
     expect((await write(memory, howTo("worker habit", ALICE), ALICE)).status).toBe("pending");
     // M-929 hardening (Architect approval 2026-12-16): a channel rule always
     // loads, so even an orchestrator's channel rule waits for review.
-    expect((await write(memory, rule("lead channel policy", homes.channel, { confirmNew: true }), LEAD)).status).toBe("pending");
+    expect(
+      (await write(memory, rule("lead channel policy", homes.channel, { confirmNew: true }), LEAD))
+        .status,
+    ).toBe("pending");
   });
 
   // M-929: a team/channel rule or convention always loads into every future run,
@@ -452,53 +569,142 @@ describe("team memory — approval", () => {
   // included (mem_c1ed6457 auto-activated and silenced every later tick).
   it("holds a team or channel convention as pending for any non-human writer", async () => {
     const { memory } = await makeWorld();
-    expect((await write(memory, convention("sunrise gate ritual", homes.team, { confirmNew: true }), ALICE)).status).toBe("pending");
-    expect((await write(memory, convention("harbor lantern drill", homes.channel, { confirmNew: true }), ALICE)).status).toBe("pending");
-    expect((await write(memory, convention("granite ledger review", homes.team, { confirmNew: true }), LEAD)).status).toBe("pending");
-    expect((await write(memory, convention("cedar signal practice", homes.channel, { confirmNew: true }), LEAD)).status).toBe("pending");
+    expect(
+      (
+        await write(
+          memory,
+          convention("sunrise gate ritual", homes.team, { confirmNew: true }),
+          ALICE,
+        )
+      ).status,
+    ).toBe("pending");
+    expect(
+      (
+        await write(
+          memory,
+          convention("harbor lantern drill", homes.channel, { confirmNew: true }),
+          ALICE,
+        )
+      ).status,
+    ).toBe("pending");
+    expect(
+      (
+        await write(
+          memory,
+          convention("granite ledger review", homes.team, { confirmNew: true }),
+          LEAD,
+        )
+      ).status,
+    ).toBe("pending");
+    expect(
+      (
+        await write(
+          memory,
+          convention("cedar signal practice", homes.channel, { confirmNew: true }),
+          LEAD,
+        )
+      ).status,
+    ).toBe("pending");
     // The human is the review.
-    expect((await write(memory, convention("owner team convention", homes.team, { confirmNew: true }), HUMAN)).status).toBe("active");
-    expect((await write(memory, convention("owner channel convention", homes.channel, { confirmNew: true }), HUMAN)).status).toBe("active");
+    expect(
+      (
+        await write(
+          memory,
+          convention("owner team convention", homes.team, { confirmNew: true }),
+          HUMAN,
+        )
+      ).status,
+    ).toBe("active");
+    expect(
+      (
+        await write(
+          memory,
+          convention("owner channel convention", homes.channel, { confirmNew: true }),
+          HUMAN,
+        )
+      ).status,
+    ).toBe("active");
   });
 
   it("keeps a pending convention out of search and inject until it is approved", async () => {
     const { memory } = await makeWorld();
-    const pending = await note(memory, convention("never trust a green gate alone", homes.team, { confirmNew: true }), LEAD);
+    const pending = await note(
+      memory,
+      convention("never trust a green gate alone", homes.team, { confirmNew: true }),
+      LEAD,
+    );
     const record = pending.record!;
     expect(record.status).toBe("pending");
     expect(pending.notice).toMatch(/pending/);
-    const found = await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"] });
+    const found = await memory.search({
+      scope: scope(ALICE, { all: true }),
+      types: ["convention"],
+    });
     expect(found.results.map((r) => r.id)).not.toContain(record.id);
-    expect((await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"], status: "pending" }))
-      .results.map((r) => r.id)).toContain(record.id);
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).not.toContain(record.id);
+    expect(
+      (
+        await memory.search({
+          scope: scope(ALICE, { all: true }),
+          types: ["convention"],
+          status: "pending",
+        })
+      ).results.map((r) => r.id),
+    ).toContain(record.id);
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id),
+    ).not.toContain(record.id);
     // Self-approval is refused; another orchestrator releases it.
-    expect((await refusal(memory.approve(record.id, { baseVersion: 1, actor: LEAD }))).code).toBe("SELF_APPROVAL");
-    expect((await memory.approve(record.id, { baseVersion: 1, actor: ARCH })).status).toBe("active");
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).toContain(record.id);
+    expect((await refusal(memory.approve(record.id, { baseVersion: 1, actor: LEAD }))).code).toBe(
+      "SELF_APPROVAL",
+    );
+    expect((await memory.approve(record.id, { baseVersion: 1, actor: ARCH })).status).toBe(
+      "active",
+    );
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id),
+    ).toContain(record.id);
   });
 
   // Acceptance: a worker's team convention is pending and invisible to
   // active search / pre-run inject until approved.
   it("holds a worker's team convention pending and invisible until approved", async () => {
     const { memory } = await makeWorld();
-    const pending = await note(memory, convention("harbor light code review", homes.team, { confirmNew: true }), ALICE);
+    const pending = await note(
+      memory,
+      convention("harbor light code review", homes.team, { confirmNew: true }),
+      ALICE,
+    );
     const record = pending.record!;
     expect(record.status).toBe("pending");
     expect(pending.notice).toMatch(/pending/);
-    expect((await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"] }))
-      .results.map((r) => r.id)).not.toContain(record.id);
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).not.toContain(record.id);
-    expect((await memory.approve(record.id, { baseVersion: 1, actor: LEAD })).status).toBe("active");
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).toContain(record.id);
+    expect(
+      (
+        await memory.search({ scope: scope(ALICE, { all: true }), types: ["convention"] })
+      ).results.map((r) => r.id),
+    ).not.toContain(record.id);
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id),
+    ).not.toContain(record.id);
+    expect((await memory.approve(record.id, { baseVersion: 1, actor: LEAD })).status).toBe(
+      "active",
+    );
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id),
+    ).toContain(record.id);
   });
 
   it("does not retire a superseded record until the pending replacement is approved", async () => {
     const { memory } = await makeWorld();
     const old = await write(memory, convention("review with two eyes", homes.channel), HUMAN);
-    const next = await write(memory, convention("review with two eyes, always", homes.channel, {
-      supersedes: old.id, supersedesVersion: 1, confirmNew: true,
-    }), LEAD);
+    const next = await write(
+      memory,
+      convention("review with two eyes, always", homes.channel, {
+        supersedes: old.id,
+        supersedesVersion: 1,
+        confirmNew: true,
+      }),
+      LEAD,
+    );
     expect(next.status).toBe("pending");
     expect(await memory.get(old.id)).toMatchObject({ status: "active" });
     await memory.approve(next.id, { baseVersion: 1, actor: ARCH });
@@ -508,53 +714,98 @@ describe("team memory — approval", () => {
   it("lets an orchestrator or the human approve, never a worker", async () => {
     const { memory } = await makeWorld();
     const r = await write(memory, rule("alice channel rule"), ALICE);
-    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: ALICE }))).code).toBe("APPROVER_ONLY");
-    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: BOB }))).code).toBe("APPROVER_ONLY");
-    expect(await memory.approve(r.id, { baseVersion: 1, actor: LEAD })).toMatchObject({ status: "active", version: 2 });
-    expect((await refusal(memory.approve(r.id, { baseVersion: 2, actor: ARCH }))).code).toBe("NOT_PENDING");
+    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: ALICE }))).code).toBe(
+      "APPROVER_ONLY",
+    );
+    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: BOB }))).code).toBe(
+      "APPROVER_ONLY",
+    );
+    expect(await memory.approve(r.id, { baseVersion: 1, actor: LEAD })).toMatchObject({
+      status: "active",
+      version: 2,
+    });
+    expect((await refusal(memory.approve(r.id, { baseVersion: 2, actor: ARCH }))).code).toBe(
+      "NOT_PENDING",
+    );
   });
 
   it("never lets an author approve its own record (self-approval guard)", async () => {
     const { memory } = await makeWorld();
     const r = await write(memory, rule("lead team rule", homes.team), LEAD);
     expect(r.status).toBe("pending");
-    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: LEAD }))).code).toBe("SELF_APPROVAL");
+    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: LEAD }))).code).toBe(
+      "SELF_APPROVAL",
+    );
     expect((await memory.get(r.id))?.status).toBe("pending");
   });
 
   it("refuses an approver who edited the record's text (edit-then-approve)", async () => {
     const { memory } = await makeWorld();
     const r = await write(memory, rule("worker drafted rule"), ALICE);
-    const edited = await memory.patch(r.id, { baseVersion: 1, actor: LEAD, body: "lead rewrote this" });
+    const edited = await memory.patch(r.id, {
+      baseVersion: 1,
+      actor: LEAD,
+      body: "lead rewrote this",
+    });
     expect(edited.status).toBe("pending");
-    expect((await refusal(memory.approve(r.id, { baseVersion: 2, actor: LEAD }))).code).toBe("SELF_APPROVAL");
-    expect(await memory.approve(r.id, { baseVersion: 2, actor: ARCH })).toMatchObject({ status: "active", version: 3 });
+    expect((await refusal(memory.approve(r.id, { baseVersion: 2, actor: LEAD }))).code).toBe(
+      "SELF_APPROVAL",
+    );
+    expect(await memory.approve(r.id, { baseVersion: 2, actor: ARCH })).toMatchObject({
+      status: "active",
+      version: 3,
+    });
   });
 
   it("sends every team-scoped rule from a non-human to the human (team-rule gate)", async () => {
     const { memory } = await makeWorld();
     const r = await write(memory, rule("lead team rule", homes.team), LEAD);
-    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: ARCH }))).code).toBe("HUMAN_ONLY");
+    expect((await refusal(memory.approve(r.id, { baseVersion: 1, actor: ARCH }))).code).toBe(
+      "HUMAN_ONLY",
+    );
     expect((await memory.approve(r.id, { baseVersion: 1, actor: HUMAN })).status).toBe("active");
     // Widened into the team home by an orchestrator: back to pending for the human.
     const c = await write(memory, rule("architect review gate"), ARCH);
     const widened = await memory.widen(c.id, { to: homes.team, baseVersion: 1, actor: LEAD });
     expect(widened).toMatchObject({ status: "pending", home: homes.team });
-    expect((await refusal(memory.approve(c.id, { baseVersion: 2, actor: LEAD }))).code).toBe("HUMAN_ONLY");
+    expect((await refusal(memory.approve(c.id, { baseVersion: 2, actor: LEAD }))).code).toBe(
+      "HUMAN_ONLY",
+    );
     // The human writes team rules directly.
-    expect((await write(memory, rule("owner policy statement", homes.team), HUMAN)).status).toBe("active");
+    expect((await write(memory, rule("owner policy statement", homes.team), HUMAN)).status).toBe(
+      "active",
+    );
   });
 
   it("goes live when approval is off, and a worker edit re-gates an approved rule", async () => {
     const { memory } = await makeWorld();
     const r = await write(memory, rule("alice rule", homes.channel, { confirmNew: true }), ALICE);
     const live = await memory.approve(r.id, { baseVersion: 1, actor: LEAD });
-    expect((await memory.patch(r.id, { baseVersion: live.version, actor: ALICE, body: "changed" })).status).toBe("pending");
+    expect(
+      (await memory.patch(r.id, { baseVersion: live.version, actor: ALICE, body: "changed" }))
+        .status,
+    ).toBe("pending");
     await memory.updateSettings({ expertApproval: "off", actor: HUMAN });
     // M-929: team/channel rules and conventions always load, so they stay gated
     // even when expert approval is off; a task-homed decision still respects it.
-    expect((await write(memory, rule("another worker policy", homes.channel, { confirmNew: true }), ALICE)).status).toBe("pending");
-    expect((await write(memory, decision("another worker choice", homes.task, { confirmNew: true }), ALICE)).status).toBe("active");
+    expect(
+      (
+        await write(
+          memory,
+          rule("another worker policy", homes.channel, { confirmNew: true }),
+          ALICE,
+        )
+      ).status,
+    ).toBe("pending");
+    expect(
+      (
+        await write(
+          memory,
+          decision("another worker choice", homes.task, { confirmNew: true }),
+          ALICE,
+        )
+      ).status,
+    ).toBe("active");
   });
 });
 
@@ -563,25 +814,53 @@ describe("team memory — always-load budget", () => {
     const { memory } = await makeWorld();
     const a = await write(memory, rule("rule alpha", homes.channel, { body: big(1) }), HUMAN);
     const b = await write(memory, rule("rule beta", homes.channel, { body: big(2) }), HUMAN);
-    const exc = await refusal(note(memory, rule("rule gamma", homes.channel, { body: big(3) }), HUMAN));
+    const exc = await refusal(
+      note(memory, rule("rule gamma", homes.channel, { body: big(3) }), HUMAN),
+    );
     expect(exc.code).toBe("BUDGET_FULL");
-    expect(exc.details).toMatchObject({ home: homes.channel, capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS, neededTokens: a.tokens });
-    expect((exc.details!["usedTokens"] as number) + (exc.details!["neededTokens"] as number)).toBeGreaterThan(MEMORY_INJECT_LAYER_CAP_TOKENS);
-    expect((exc.details!["largest"] as { id: string }[]).map((c) => c.id).sort()).toEqual([a.id, b.id].sort());
+    expect(exc.details).toMatchObject({
+      home: homes.channel,
+      capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS,
+      neededTokens: a.tokens,
+    });
+    expect(
+      (exc.details!["usedTokens"] as number) + (exc.details!["neededTokens"] as number),
+    ).toBeGreaterThan(MEMORY_INJECT_LAYER_CAP_TOKENS);
+    expect((exc.details!["largest"] as { id: string }[]).map((c) => c.id).sort()).toEqual(
+      [a.id, b.id].sort(),
+    );
     // A pin counts against the same cap.
-    const conv = await write(memory, convention("big convention", homes.channel, { body: big(4) }), HUMAN);
-    expect((await refusal(memory.patch(conv.id, { baseVersion: 1, actor: LEAD, pinned: true }))).code).toBe("BUDGET_FULL");
+    const conv = await write(
+      memory,
+      convention("big convention", homes.channel, { body: big(4) }),
+      HUMAN,
+    );
+    expect(
+      (await refusal(memory.patch(conv.id, { baseVersion: 1, actor: LEAD, pinned: true }))).code,
+    ).toBe("BUDGET_FULL");
     // Another home has its own cap.
-    expect((await write(memory, rule("rule gamma", homes.team, { body: big(3) }), HUMAN)).status).toBe("active");
+    expect(
+      (await write(memory, rule("rule gamma", homes.team, { body: big(3) }), HUMAN)).status,
+    ).toBe("active");
   });
 
   it("keeps an approved-but-full rule pending and flags it blocked_budget", async () => {
     const { memory } = await makeWorld();
-    const pending = await write(memory, rule("worker big rule", homes.channel, { body: big(9) }), ALICE);
+    const pending = await write(
+      memory,
+      rule("worker big rule", homes.channel, { body: big(9) }),
+      ALICE,
+    );
     await write(memory, rule("rule alpha", homes.channel, { body: big(1) }), HUMAN);
     await write(memory, rule("rule beta", homes.channel, { body: big(2) }), HUMAN);
-    expect((await refusal(memory.approve(pending.id, { baseVersion: 1, actor: LEAD }))).code).toBe("BUDGET_FULL");
-    expect(await memory.get(pending.id)).toMatchObject({ status: "pending", flag: "blocked_budget", version: 1 });
+    expect((await refusal(memory.approve(pending.id, { baseVersion: 1, actor: LEAD }))).code).toBe(
+      "BUDGET_FULL",
+    );
+    expect(await memory.get(pending.id)).toMatchObject({
+      status: "pending",
+      flag: "blocked_budget",
+      version: 1,
+    });
     // It never auto-activates.
     await memory.sweep();
     expect((await memory.get(pending.id))?.status).toBe("pending");
@@ -599,8 +878,15 @@ describe("team memory — task and branch records", () => {
     expect(again.record?.id).toBe(first.record?.id);
     const done = await note(memory, task("done"), ARCH);
     expect(done.upsert).toBe("updated");
-    expect(done.record).toMatchObject({ id: first.record!.id, version: 2, attrs: { state: "done" } });
-    expect((await memory.search({ scope: scope(LEAD, { all: true }), types: ["task"], status: "all" })).total).toBe(1);
+    expect(done.record).toMatchObject({
+      id: first.record!.id,
+      version: 2,
+      attrs: { state: "done" },
+    });
+    expect(
+      (await memory.search({ scope: scope(LEAD, { all: true }), types: ["task"], status: "all" }))
+        .total,
+    ).toBe(1);
   });
 
   it("refuses the same key in another home instead of duplicating it", async () => {
@@ -615,7 +901,9 @@ describe("team memory — task and branch records", () => {
     const t = await write(memory, task(), LEAD);
     const b = await write(memory, branch(), LEAD);
     const got = await memory.getMany([t.id], scope(LEAD, { all: true }));
-    expect(got.records[0]!.links.map((l) => `${l.kind}:${l.id}`).sort()).toEqual([`decided_in:${d.id}`, `on_branch:${b.id}`].sort());
+    expect(got.records[0]!.links.map((l) => `${l.kind}:${l.id}`).sort()).toEqual(
+      [`decided_in:${d.id}`, `on_branch:${b.id}`].sort(),
+    );
   });
 });
 
@@ -626,14 +914,22 @@ describe("team memory — near matches, supersede and conflicts", () => {
     const held = await note(memory, convention("deploy uses copy install only", homes.team), LEAD);
     expect(held.record).toBeNull();
     expect(held.nearMatches.map((m) => m.id)).toEqual([first.id]);
-    const confirmed = await note(memory, convention("deploy uses copy install only", homes.team, { confirmNew: true }), LEAD);
+    const confirmed = await note(
+      memory,
+      convention("deploy uses copy install only", homes.team, { confirmNew: true }),
+      LEAD,
+    );
     expect(confirmed.record?.conflictsWith).toEqual([]);
   });
 
   it("scopes near matches to the same home and workspace", async () => {
     const { memory } = await makeWorld();
     const team = await write(memory, convention("deploy uses copy install", homes.team), HUMAN);
-    const otherWs = await write(memory, convention("deploy uses copy install", homes.channel, { workspaceId: "ws-2" }), HUMAN);
+    const otherWs = await write(
+      memory,
+      convention("deploy uses copy install", homes.channel, { workspaceId: "ws-2" }),
+      HUMAN,
+    );
     // Different home in the same workspace: not a near match.
     const channel = await note(memory, convention("deploy uses copy install only"), LEAD);
     expect(channel.record).not.toBeNull();
@@ -641,11 +937,19 @@ describe("team memory — near matches, supersede and conflicts", () => {
     // Same home in another workspace: not a near match for ws-1.
     expect(otherWs.workspaceId).toBe("ws-2");
     // Same home and workspace as a live record: still held back.
-    const sameTeam = await note(memory, convention("deploy uses copy install now", homes.team), LEAD);
+    const sameTeam = await note(
+      memory,
+      convention("deploy uses copy install now", homes.team),
+      LEAD,
+    );
     expect(sameTeam.record).toBeNull();
     expect(sameTeam.nearMatches.map((m) => m.id)).toEqual([team.id]);
     // Same home and workspace in ws-2: held back by the ws-2 record only.
-    const heldOther = await note(memory, convention("deploy uses copy install now", homes.channel, { workspaceId: "ws-2" }), LEAD);
+    const heldOther = await note(
+      memory,
+      convention("deploy uses copy install now", homes.channel, { workspaceId: "ws-2" }),
+      LEAD,
+    );
     expect(heldOther.record).toBeNull();
     expect(heldOther.nearMatches.map((m) => m.id)).toEqual([otherWs.id]);
   });
@@ -654,18 +958,33 @@ describe("team memory — near matches, supersede and conflicts", () => {
     const { memory } = await makeWorld();
     const a = await write(memory, convention("conflict alpha", homes.team), HUMAN);
     const b = await write(memory, convention("conflict beta", homes.team), HUMAN);
-    expect((await refusal(memory.patch(a.id, { baseVersion: 1, actor: ALICE, conflictsWith: [b.id] }))).code).toBe(
-      "ORCHESTRATOR_ONLY",
-    );
-    const linked = await memory.patch(a.id, { baseVersion: 1, actor: LEAD, conflictsWith: [b.id, b.id] });
-    expect(linked).toMatchObject({ conflictsWith: [b.id], version: 2 });
-    expect((await memory.versions(a.id))[0]).toMatchObject({ action: "conflicts", actorId: LEAD.id });
-    expect((await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: "b" }))).code).toBe("INVALID_INPUT");
-    expect((await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [a.id] }))).code).toBe(
-      "INVALID_INPUT",
-    );
     expect(
-      (await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [b.id], priority: 90 }))).code,
+      (await refusal(memory.patch(a.id, { baseVersion: 1, actor: ALICE, conflictsWith: [b.id] })))
+        .code,
+    ).toBe("ORCHESTRATOR_ONLY");
+    const linked = await memory.patch(a.id, {
+      baseVersion: 1,
+      actor: LEAD,
+      conflictsWith: [b.id, b.id],
+    });
+    expect(linked).toMatchObject({ conflictsWith: [b.id], version: 2 });
+    expect((await memory.versions(a.id))[0]).toMatchObject({
+      action: "conflicts",
+      actorId: LEAD.id,
+    });
+    expect(
+      (await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: "b" }))).code,
+    ).toBe("INVALID_INPUT");
+    expect(
+      (await refusal(memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [a.id] })))
+        .code,
+    ).toBe("INVALID_INPUT");
+    expect(
+      (
+        await refusal(
+          memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [b.id], priority: 90 }),
+        )
+      ).code,
     ).toBe("INVALID_PATCH");
     const cleared = await memory.patch(a.id, { baseVersion: 2, actor: LEAD, conflictsWith: [] });
     expect(cleared).toMatchObject({ conflictsWith: [], version: 3 });
@@ -674,10 +993,27 @@ describe("team memory — near matches, supersede and conflicts", () => {
   it("supersedes the named record, retires it, and lets a worker supersede only its own", async () => {
     const { memory } = await makeWorld();
     const old = await write(memory, convention("review before merge"), HUMAN);
-    const next = await write(memory, convention("review before merge, two eyes", homes.channel, { supersedes: old.id, supersedesVersion: 1 }), HUMAN);
+    const next = await write(
+      memory,
+      convention("review before merge, two eyes", homes.channel, {
+        supersedes: old.id,
+        supersedesVersion: 1,
+      }),
+      HUMAN,
+    );
     expect(next).toMatchObject({ supersedes: old.id, conflictsWith: [old.id], status: "active" });
-    expect(await memory.get(old.id)).toMatchObject({ status: "superseded", supersededBy: next.id, version: 2 });
-    expect((await refusal(note(memory, convention("bob takeover", homes.channel, { supersedes: next.id }), BOB))).code).toBe("NOT_OWNER");
+    expect(await memory.get(old.id)).toMatchObject({
+      status: "superseded",
+      supersededBy: next.id,
+      version: 2,
+    });
+    expect(
+      (
+        await refusal(
+          note(memory, convention("bob takeover", homes.channel, { supersedes: next.id }), BOB),
+        )
+      ).code,
+    ).toBe("NOT_OWNER");
   });
 });
 
@@ -688,13 +1024,20 @@ describe("team memory — startup conflicts cleanup", () => {
     const old = await write(memory, convention("legacy convention"), HUMAN);
     const next = await write(
       memory,
-      convention("legacy convention, two eyes", homes.channel, { supersedes: old.id, supersedesVersion: 1 }),
+      convention("legacy convention, two eyes", homes.channel, {
+        supersedes: old.id,
+        supersedesVersion: 1,
+      }),
       HUMAN,
     );
     const a = await write(memory, convention("poisoned alpha"), HUMAN);
     const b = await write(memory, convention("poisoned beta"), HUMAN);
     const db = repo.teamDb();
-    await db.run("UPDATE team_memory_records SET conflicts_with = ? WHERE id = ?", JSON.stringify([b.id]), a.id);
+    await db.run(
+      "UPDATE team_memory_records SET conflicts_with = ? WHERE id = ?",
+      JSON.stringify([b.id]),
+      a.id,
+    );
     // makeWorld opened a fresh database; drop the marker to look like a legacy one.
     await db.run("DELETE FROM meta WHERE key = 'migration:clear_legacy_memory_conflicts'");
     const countVersions = async (r: TursoRepository) =>
@@ -704,7 +1047,8 @@ describe("team memory — startup conflicts cleanup", () => {
 
     const reopened = await TursoRepository.open(root, dbPath);
     repos.push(reopened);
-    const after = new TeamRoomStore(reopened.teamDb(), dbPath, null, () => new Date(clock.t)).memory;
+    const after = new TeamRoomStore(reopened.teamDb(), dbPath, null, () => new Date(clock.t))
+      .memory;
     expect((await after.get(a.id))?.conflictsWith).toEqual([]);
     expect((await after.get(b.id))?.conflictsWith).toEqual([]);
     expect((await after.get(next.id))?.conflictsWith).toEqual([old.id]);
@@ -727,13 +1071,31 @@ describe("team memory — widen", () => {
   it("moves a record to a wider home in place with one version and a tag snapshot", async () => {
     const { memory } = await makeWorld();
     const d = await write(memory, decision("wire format is json"), HUMAN);
-    const widened = await memory.widen(d.id, { to: homes.channel, baseVersion: 1, actor: LEAD, reason: "applies channel-wide" });
+    const widened = await memory.widen(d.id, {
+      to: homes.channel,
+      baseVersion: 1,
+      actor: LEAD,
+      reason: "applies channel-wide",
+    });
     expect(widened).toMatchObject({ id: d.id, home: homes.channel, version: 2, status: "active" });
-    expect(widened.tags).toEqual(expect.arrayContaining([{ kind: "channel", ref: CH }, { kind: "team", ref: WS }]));
+    expect(widened.tags).toEqual(
+      expect.arrayContaining([
+        { kind: "channel", ref: CH },
+        { kind: "team", ref: WS },
+      ]),
+    );
     expect(widened.tags).not.toContainEqual({ kind: "task", ref: TASK });
-    expect((await memory.versions(d.id))[0]).toMatchObject({ action: "widen", reason: "applies channel-wide", home: homes.channel });
-    expect((await refusal(memory.widen(d.id, { to: homes.team, baseVersion: 2, actor: LEAD }))).code).toBe("INVALID_PROMOTION");
-    expect((await refusal(memory.widen(d.id, { to: homes.task, baseVersion: 2, actor: LEAD }))).code).toBe("INVALID_PROMOTION");
+    expect((await memory.versions(d.id))[0]).toMatchObject({
+      action: "widen",
+      reason: "applies channel-wide",
+      home: homes.channel,
+    });
+    expect(
+      (await refusal(memory.widen(d.id, { to: homes.team, baseVersion: 2, actor: LEAD }))).code,
+    ).toBe("INVALID_PROMOTION");
+    expect(
+      (await refusal(memory.widen(d.id, { to: homes.task, baseVersion: 2, actor: LEAD }))).code,
+    ).toBe("INVALID_PROMOTION");
   });
 });
 
@@ -742,14 +1104,31 @@ describe("team memory — purge", () => {
     const { root, memory } = await makeWorld();
     const marker = "PURGE-MARKER-7f3a9c";
     const b = await write(memory, branch("open", { title: `branch ${marker}` }), LEAD);
-    expect((await note(memory, branch("merged", { title: `branch ${marker} merged` }), LEAD)).upsert).toBe("updated");
+    expect(
+      (await note(memory, branch("merged", { title: `branch ${marker} merged` }), LEAD)).upsert,
+    ).toBe("updated");
     const purged = await memory.purge(b.id, { actor: HUMAN, reason: "test" });
-    expect(purged).toMatchObject({ status: "purged", title: null, body: null, attrs: null, pinned: false, uniqueKey: null });
+    expect(purged).toMatchObject({
+      status: "purged",
+      title: null,
+      body: null,
+      attrs: null,
+      pinned: false,
+      uniqueKey: null,
+    });
     expect(purged.tags.some((t) => t.kind === "repo" || t.kind === "branch")).toBe(false);
     const versions = await memory.versions(b.id);
-    expect(versions.every((v) => v.title === null && v.body === null && v.attrs === null)).toBe(true);
+    expect(versions.every((v) => v.title === null && v.body === null && v.attrs === null)).toBe(
+      true,
+    );
     expect(versions[0]?.action).toBe("purge");
-    expect((await refusal(memory.restore(b.id, { version: 1, baseVersion: purged.version, actor: HUMAN }))).code).toBe("PURGED");
+    expect(
+      (
+        await refusal(
+          memory.restore(b.id, { version: 1, baseVersion: purged.version, actor: HUMAN }),
+        )
+      ).code,
+    ).toBe("PURGED");
     // The unique key is free again.
     expect((await note(memory, branch(), LEAD)).upsert).toBe("created");
 
@@ -765,9 +1144,15 @@ describe("team memory — purge", () => {
     const { repo, memory } = await makeWorld();
     const c = await write(memory, convention("immutable history"), HUMAN);
     const db = repo.teamDb();
-    await expect(db.run("UPDATE team_memory_versions SET body = 'rewritten' WHERE memory_id = ?", c.id)).rejects.toThrow();
-    await expect(db.run("UPDATE team_memory_versions SET actor_id = 'x' WHERE memory_id = ?", c.id)).rejects.toThrow();
-    await expect(db.run("DELETE FROM team_memory_versions WHERE memory_id = ?", c.id)).rejects.toThrow();
+    await expect(
+      db.run("UPDATE team_memory_versions SET body = 'rewritten' WHERE memory_id = ?", c.id),
+    ).rejects.toThrow();
+    await expect(
+      db.run("UPDATE team_memory_versions SET actor_id = 'x' WHERE memory_id = ?", c.id),
+    ).rejects.toThrow();
+    await expect(
+      db.run("DELETE FROM team_memory_versions WHERE memory_id = ?", c.id),
+    ).rejects.toThrow();
   });
 });
 
@@ -788,7 +1173,11 @@ describe("team memory — expiry", () => {
     const { memory, clock } = await makeWorld();
     const idle = await write(memory, convention("idle convention"), HUMAN);
     const habit = await write(memory, howTo("idle habit", ALICE), HUMAN);
-    const pinned = await write(memory, convention("pinned convention", homes.channel, { pinned: true }), HUMAN);
+    const pinned = await write(
+      memory,
+      convention("pinned convention", homes.channel, { pinned: true }),
+      HUMAN,
+    );
     const cited = await write(memory, convention("cited convention"), HUMAN);
     const r = await write(memory, rule("old rule"), HUMAN);
     const d = await write(memory, decision("old decision"), HUMAN);
@@ -798,8 +1187,12 @@ describe("team memory — expiry", () => {
     clock.t += 2000;
     expect(await memory.sweep()).toBe(2);
     for (const id of [idle.id, habit.id]) expect((await memory.get(id))?.status).toBe("expired");
-    for (const id of [pinned.id, cited.id, r.id, d.id, t.id]) expect((await memory.get(id))?.status).toBe("active");
-    expect((await memory.versions(idle.id))[0]).toMatchObject({ action: "expire", actorId: "system:expiry-sweep" });
+    for (const id of [pinned.id, cited.id, r.id, d.id, t.id])
+      expect((await memory.get(id))?.status).toBe("active");
+    expect((await memory.versions(idle.id))[0]).toMatchObject({
+      action: "expire",
+      actorId: "system:expiry-sweep",
+    });
   });
 });
 
@@ -809,13 +1202,26 @@ describe("team memory — injection", () => {
     const filler = "y".repeat(1990);
     const teamRule = await write(memory, rule("team rule", homes.team), HUMAN);
     const chConv = await write(memory, convention("channel conv"), HUMAN);
-    const fill1 = await write(memory, convention("filler one", homes.team, { body: filler }), HUMAN);
-    const fill2 = await write(memory, convention("filler two", homes.team, { body: filler }), HUMAN);
+    const fill1 = await write(
+      memory,
+      convention("filler one", homes.team, { body: filler }),
+      HUMAN,
+    );
+    const fill2 = await write(
+      memory,
+      convention("filler two", homes.team, { body: filler }),
+      HUMAN,
+    );
     const d = await write(memory, decision("task decision"), HUMAN);
     const habit = await write(memory, howTo("alice habit", ALICE), HUMAN);
     await write(memory, howTo("bob habit", BOB), HUMAN);
 
-    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH, taskRef: TASK });
+    const inj = await memory.inject({
+      expertId: ALICE.id,
+      workspaceId: WS,
+      channelRef: CH,
+      taskRef: TASK,
+    });
     const order = inj.entries.map((e) => e.id);
     expect(order[0]).toBe(d.id);
     expect(order.indexOf(chConv.id)).toBeLessThan(order.indexOf(teamRule.id));
@@ -824,15 +1230,23 @@ describe("team memory — injection", () => {
     expect(inj.omitted).toBe(1);
     expect(inj.index.find((i) => i.home.kind === "team")?.items).toHaveLength(1);
     // Only the asking expert's how_to_work.
-    expect(inj.entries.filter((e) => e.type === "how_to_work").map((e) => e.id)).toEqual([habit.id]);
+    expect(inj.entries.filter((e) => e.type === "how_to_work").map((e) => e.id)).toEqual([
+      habit.id,
+    ]);
   });
 
   it("loads the current task's linked branch and decisions in the task bucket", async () => {
     const { memory } = await makeWorld();
     await write(memory, task(), LEAD);
     const b = await write(memory, branch(), LEAD);
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS, taskRef: TASK })).entries.map((e) => e.id)).toContain(b.id);
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id)).not.toContain(b.id);
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS, taskRef: TASK })).entries.map(
+        (e) => e.id,
+      ),
+    ).toContain(b.id);
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS })).entries.map((e) => e.id),
+    ).not.toContain(b.id);
   });
 
   it("skips duplicate text, loads only the winner of a conflict, and writes nothing", async () => {
@@ -842,7 +1256,11 @@ describe("team memory — injection", () => {
     await write(memory, convention("same text", homes.team), HUMAN);
     const loser = await write(memory, convention("tabs for indent", homes.team), HUMAN);
     const winner = await write(memory, convention("tabs for indent always", homes.channel), HUMAN);
-    const edged = await memory.patch(winner.id, { baseVersion: 1, actor: HUMAN, conflictsWith: [loser.id] });
+    const edged = await memory.patch(winner.id, {
+      baseVersion: 1,
+      actor: HUMAN,
+      conflictsWith: [loser.id],
+    });
     expect(edged.conflictsWith).toEqual([loser.id]);
     const before = await memory.get(loser.id);
     const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH });
@@ -861,7 +1279,11 @@ describe("team memory — injection", () => {
     const rival = await write(memory, convention("rival convention", homes.team), HUMAN);
     await memory.patch(rival.id, { baseVersion: 1, actor: LEAD, priority: 200 });
     const r = await write(memory, rule("protected rule", homes.team), HUMAN);
-    const pinned = await write(memory, convention("protected pin", homes.team, { pinned: true }), HUMAN);
+    const pinned = await write(
+      memory,
+      convention("protected pin", homes.team, { pinned: true }),
+      HUMAN,
+    );
     await memory.patch(r.id, { baseVersion: 1, actor: LEAD, conflictsWith: [rival.id] });
     await memory.patch(pinned.id, { baseVersion: 1, actor: LEAD, conflictsWith: [rival.id] });
     const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS });
@@ -872,12 +1294,25 @@ describe("team memory — injection", () => {
 
   it("does not suppress a loser when the winner is omitted by the layer budget", async () => {
     const { memory } = await makeWorld();
-    const winner = await write(memory, convention("budget winner", homes.channel, { body: big(1) }), HUMAN);
+    const winner = await write(
+      memory,
+      convention("budget winner", homes.channel, { body: big(1) }),
+      HUMAN,
+    );
     const loser = await write(memory, convention("budget loser", homes.channel), HUMAN);
     await memory.patch(winner.id, { baseVersion: 1, actor: LEAD, priority: 90 });
-    const edged = await memory.patch(winner.id, { baseVersion: 2, actor: LEAD, conflictsWith: [loser.id] });
+    const edged = await memory.patch(winner.id, {
+      baseVersion: 2,
+      actor: LEAD,
+      conflictsWith: [loser.id],
+    });
     expect(edged.conflictsWith).toEqual([loser.id]);
-    const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH, layerTokens: 100 });
+    const inj = await memory.inject({
+      expertId: ALICE.id,
+      workspaceId: WS,
+      channelRef: CH,
+      layerTokens: 100,
+    });
     const ids = inj.entries.map((e) => e.id);
     expect(ids).toContain(loser.id);
     expect(ids).not.toContain(winner.id);
@@ -891,7 +1326,11 @@ describe("team memory — injection", () => {
     const winner = await write(memory, convention("shared text", homes.team), HUMAN);
     const loser = await write(memory, convention("conflict loser", homes.team), HUMAN);
     await memory.patch(winner.id, { baseVersion: 1, actor: LEAD, priority: 90 });
-    const edged = await memory.patch(winner.id, { baseVersion: 2, actor: LEAD, conflictsWith: [loser.id] });
+    const edged = await memory.patch(winner.id, {
+      baseVersion: 2,
+      actor: LEAD,
+      conflictsWith: [loser.id],
+    });
     expect(edged.conflictsWith).toEqual([loser.id]);
     const inj = await memory.inject({ expertId: ALICE.id, workspaceId: WS, channelRef: CH });
     const ids = inj.entries.map((e) => e.id);
@@ -906,9 +1345,10 @@ describe("team memory — injection", () => {
     const { memory } = await makeWorld();
     await memory.updateSettings({ injectLayerTokens: 1200, actor: HUMAN });
     expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS })).layerTokens).toBe(1200);
-    expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS, layerTokens: 99_999 })).layerTokens).toBe(
-      MEMORY_INJECT_LAYER_CAP_TOKENS,
-    );
+    expect(
+      (await memory.inject({ expertId: ALICE.id, workspaceId: WS, layerTokens: 99_999 }))
+        .layerTokens,
+    ).toBe(MEMORY_INJECT_LAYER_CAP_TOKENS);
   });
 });
 
@@ -942,17 +1382,33 @@ describe("team memory — usage", () => {
     // Another Workspace's home is not listed.
     await write(memory, rule("other ws rule", homes.channel, { workspaceId: "ws-2" }), HUMAN);
     // A pending rule blocked by the full channel home is counted there.
-    const blocked = await write(memory, rule("oversized onboarding checklist", homes.channel, { body: big(9) }), ALICE);
-    expect((await refusal(memory.approve(blocked.id, { baseVersion: 1, actor: LEAD }))).code).toBe("BUDGET_FULL");
+    const blocked = await write(
+      memory,
+      rule("oversized onboarding checklist", homes.channel, { body: big(9) }),
+      ALICE,
+    );
+    expect((await refusal(memory.approve(blocked.id, { baseVersion: 1, actor: LEAD }))).code).toBe(
+      "BUDGET_FULL",
+    );
 
     const usage = await memory.usage(WS);
-    expect(usage).toMatchObject({ workspaceId: WS, capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS, injectLayerTokens: { min: 1, max: MEMORY_INJECT_LAYER_CAP_TOKENS } });
+    expect(usage).toMatchObject({
+      workspaceId: WS,
+      capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS,
+      injectLayerTokens: { min: 1, max: MEMORY_INJECT_LAYER_CAP_TOKENS },
+    });
     expect(usage.homes.map((h) => h.home)).toEqual([homes.channel, homes.team]);
     const channel = usage.homes[0]!;
-    expect(channel).toMatchObject({ records: 2, blockedPending: 1, usedTokens: a.tokens + b.tokens });
+    expect(channel).toMatchObject({
+      records: 2,
+      blockedPending: 1,
+      usedTokens: a.tokens + b.tokens,
+    });
     expect(channel.largest.map((c) => c.id).sort()).toEqual([a.id, b.id].sort());
     // The number the page shows is the one BUDGET_FULL reports.
-    const exc = await refusal(note(memory, rule("rule gamma", homes.channel, { body: big(3) }), HUMAN));
+    const exc = await refusal(
+      note(memory, rule("rule gamma", homes.channel, { body: big(3) }), HUMAN),
+    );
     expect(exc.details?.["usedTokens"]).toBe(channel.usedTokens);
     expect(usage.homes[1]).toMatchObject({ records: 1, blockedPending: 0 });
   });
@@ -964,15 +1420,31 @@ describe("team memory — usage", () => {
     const mine = await write(memory, rule("stage only your own files", homes.channel), HUMAN);
     // Workspace B: a rule in a home A does not have, and a full home sharing A's channel ref
     // with a pending rule blocked by it.
-    await write(memory, rule("b channel two rule", { kind: "channel", ref: CH2 }, { workspaceId: B }), HUMAN);
+    await write(
+      memory,
+      rule("b channel two rule", { kind: "channel", ref: CH2 }, { workspaceId: B }),
+      HUMAN,
+    );
     await write(memory, rule("b alpha", homes.channel, { workspaceId: B, body: big(1) }), HUMAN);
     await write(memory, rule("b beta", homes.channel, { workspaceId: B, body: big(2) }), HUMAN);
-    const blockedB = await write(memory, rule("b oversized checklist", homes.channel, { workspaceId: B, body: big(9) }), ALICE);
-    expect((await refusal(memory.approve(blockedB.id, { baseVersion: 1, actor: LEAD }))).code).toBe("BUDGET_FULL");
+    const blockedB = await write(
+      memory,
+      rule("b oversized checklist", homes.channel, { workspaceId: B, body: big(9) }),
+      ALICE,
+    );
+    expect((await refusal(memory.approve(blockedB.id, { baseVersion: 1, actor: LEAD }))).code).toBe(
+      "BUDGET_FULL",
+    );
 
     const usage = await memory.usage(WS);
     expect(usage.homes).toEqual([
-      { home: homes.channel, usedTokens: mine.tokens, records: 1, blockedPending: 0, largest: [expect.objectContaining({ id: mine.id })] },
+      {
+        home: homes.channel,
+        usedTokens: mine.tokens,
+        records: 1,
+        blockedPending: 0,
+        largest: [expect.objectContaining({ id: mine.id })],
+      },
     ]);
     // B sees its own two homes and its own blocked record.
     const b = await memory.usage(B);
@@ -1004,9 +1476,18 @@ describe("team memory — HTTP surface", () => {
   const HUMAN_TOKEN = "human-token-0123456789abcdef0123456789";
   const ALICE_TOKEN = "alice-token-0123456789abcdef0123456789";
   const LEAD_TOKEN = "lead-token-0123456789abcdef01234567890";
-  const HTTP_HUMAN: MemoryActor = { kind: "human", id: "multica:user:11111111-1111-4111-8111-111111111111" };
-  const HTTP_ALICE: MemoryActor = { kind: "member", id: "multica:agent:22222222-2222-4222-8222-222222222222" };
-  const HTTP_LEAD: MemoryActor = { kind: "member", id: "multica:agent:33333333-3333-4333-8333-333333333333" };
+  const HTTP_HUMAN: MemoryActor = {
+    kind: "human",
+    id: "multica:user:11111111-1111-4111-8111-111111111111",
+  };
+  const HTTP_ALICE: MemoryActor = {
+    kind: "member",
+    id: "multica:agent:22222222-2222-4222-8222-222222222222",
+  };
+  const HTTP_LEAD: MemoryActor = {
+    kind: "member",
+    id: "multica:agent:33333333-3333-4333-8333-333333333333",
+  };
   const HTTP_TOKENS = parseTeamTokens(
     JSON.stringify({
       [HUMAN_TOKEN]: { kind: "human", id: HTTP_HUMAN.id, isOwner: true },
@@ -1037,21 +1518,28 @@ describe("team memory — HTTP surface", () => {
     expect(record.authorKind).toBe("member");
     expect(record.authorId).toBe(HTTP_ALICE.id);
     // M-929: a worker's new convention waits as pending until the orchestrator approves it.
-    const pendingSearch = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    const pendingSearch = await h.get(
+      `/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+    );
     expect(((await pendingSearch.json()) as { total: number }).total).toBe(0);
     const approved = await h.request(
       `/team/v1/memory/${record.id}/approve?workspaceId=${WS}`,
       json("POST", { baseVersion: 1, actor: HTTP_LEAD }, LEAD_TOKEN),
     );
     expect(approved.status).toBe(200);
-    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    const search = await h.get(
+      `/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+    );
     expect(((await search.json()) as { total: number }).total).toBe(1);
     const got = await h.request(
       `/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
       json("POST", { ids: [record.id] }),
     );
     expect(got.status).toBe(200);
-    expect(await got.json()).toMatchObject({ records: [expect.objectContaining({ id: record.id })], missing: [] });
+    expect(await got.json()).toMatchObject({
+      records: [expect.objectContaining({ id: record.id })],
+      missing: [],
+    });
     const patched = await h.request(
       `/team/v1/memory/${record.id}?workspaceId=${WS}`,
       json("PATCH", { baseVersion: 2, body: "revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
@@ -1062,7 +1550,9 @@ describe("team memory — HTTP surface", () => {
       json("POST", { to: homes.team, baseVersion: 3, actor: HTTP_HUMAN }, LEAD_TOKEN),
     );
     expect(await widened.json()).toMatchObject({ home: homes.team, version: 4 });
-    const versions = (await (await h.get(`/team/v1/memory/${record.id}/versions?workspaceId=${WS}`)).json()) as { versions: MemoryVersion[] };
+    const versions = (await (
+      await h.get(`/team/v1/memory/${record.id}/versions?workspaceId=${WS}`)
+    ).json()) as { versions: MemoryVersion[] };
     expect(versions.versions).toHaveLength(4);
     expect(versions.versions[0]).toMatchObject({ actorKind: "member", actorId: HTTP_LEAD.id });
     expect(versions.versions[1]).toMatchObject({ actorKind: "member", actorId: HTTP_ALICE.id });
@@ -1071,7 +1561,10 @@ describe("team memory — HTTP surface", () => {
 
   it("patches conflictsWith through HTTP and refuses workers", async () => {
     const h = await startHarness({ teamTokens: HTTP_TOKENS });
-    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
     const createdA = await h.request(
       "/team/v1/memory",
       json("POST", { ...convention("conflict alpha", homes.team), actor: HTTP_HUMAN }, HUMAN_TOKEN),
@@ -1104,22 +1597,33 @@ describe("team memory — HTTP surface", () => {
 
   it("keeps a pending channel convention out of default search until an orchestrator approves it (M-929)", async () => {
     const h = await startHarness({ teamTokens: HTTP_TOKENS });
-    await h.request("/team/v1/memory/settings", json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    await h.request(
+      "/team/v1/memory/settings",
+      json("PUT", { orchestrators: [HTTP_LEAD.id], actor: HTTP_HUMAN }, HUMAN_TOKEN),
+    );
     const created = await h.request(
       "/team/v1/memory",
-      json("POST", convention("http pending convention", homes.channel, { confirmNew: true }), ALICE_TOKEN),
+      json(
+        "POST",
+        convention("http pending convention", homes.channel, { confirmNew: true }),
+        ALICE_TOKEN,
+      ),
     );
     expect(created.status).toBe(201);
     const { record } = (await created.json()) as { record: MemoryRecord };
     expect(record.status).toBe("pending");
-    const searchPending = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    const searchPending = await h.get(
+      `/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+    );
     expect(((await searchPending.json()) as { total: number }).total).toBe(0);
     const approved = await h.request(
       `/team/v1/memory/${record.id}/approve?workspaceId=${WS}`,
       json("POST", { baseVersion: 1, actor: HTTP_LEAD }, LEAD_TOKEN),
     );
     expect(approved.status).toBe(200);
-    const search = await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`);
+    const search = await h.get(
+      `/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+    );
     expect(((await search.json()) as { total: number }).total).toBe(1);
   });
 
@@ -1131,17 +1635,47 @@ describe("team memory — HTTP surface", () => {
     );
     expect(secret.status).toBe(422);
     expect(await secret.json()).toMatchObject({ ok: false, code: "SECRET_DETECTED" });
-    const purge = await h.request(`/team/v1/memory/mem_x/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_ALICE }, ALICE_TOKEN));
+    const purge = await h.request(
+      `/team/v1/memory/mem_x/purge?workspaceId=${WS}`,
+      json("POST", { actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
     expect(purge.status).toBe(403);
     expect(await purge.json()).toMatchObject({ code: "HUMAN_ONLY" });
-    const workerTask = await h.request("/team/v1/memory", json("POST", { ...task(), actor: HTTP_ALICE }, ALICE_TOKEN));
+    const workerTask = await h.request(
+      "/team/v1/memory",
+      json("POST", { ...task(), actor: HTTP_ALICE }, ALICE_TOKEN),
+    );
     expect(workerTask.status).toBe(403);
     expect(await workerTask.json()).toMatchObject({ code: "SCOPE_FORBIDDEN" });
-    await h.request("/team/v1/memory", json("POST", { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
-    await h.request("/team/v1/memory", json("POST", { ...rule("http beta", homes.channel, { body: big(2) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
-    const full = await h.request("/team/v1/memory", json("POST", { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HTTP_HUMAN }, HUMAN_TOKEN));
+    await h.request(
+      "/team/v1/memory",
+      json(
+        "POST",
+        { ...rule("http alpha", homes.channel, { body: big(1) }), actor: HTTP_HUMAN },
+        HUMAN_TOKEN,
+      ),
+    );
+    await h.request(
+      "/team/v1/memory",
+      json(
+        "POST",
+        { ...rule("http beta", homes.channel, { body: big(2) }), actor: HTTP_HUMAN },
+        HUMAN_TOKEN,
+      ),
+    );
+    const full = await h.request(
+      "/team/v1/memory",
+      json(
+        "POST",
+        { ...rule("http gamma", homes.channel, { body: big(3) }), actor: HTTP_HUMAN },
+        HUMAN_TOKEN,
+      ),
+    );
     expect(full.status).toBe(409);
-    expect(await full.json()).toMatchObject({ code: "BUDGET_FULL", details: { capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS } });
+    expect(await full.json()).toMatchObject({
+      code: "BUDGET_FULL",
+      details: { capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS },
+    });
     expect((await h.get("/team/v1/memory?workspaceId=ws-1")).status).toBe(400);
     expect((await h.request("/team/v1/memory/settings", { method: "DELETE" })).status).toBe(405);
   });
@@ -1152,10 +1686,16 @@ describe("team memory — HTTP surface", () => {
       "/team/v1/memory/settings",
       json("PUT", { injectLayerTokens: 1200, actor: HTTP_ALICE }, HUMAN_TOKEN),
     );
-    expect(await put.json()).toMatchObject({ injectLayerTokens: 1200, expertApproval: "required", orchestrators: [] });
+    expect(await put.json()).toMatchObject({
+      injectLayerTokens: 1200,
+      expertApproval: "required",
+      orchestrators: [],
+    });
     const inj = await h.get(`/team/v1/memory/inject?expertId=${HTTP_ALICE.id}&workspaceId=${WS}`);
     expect(await inj.json()).toMatchObject({ layerTokens: 1200, entries: [] });
-    expect(await (await h.get(`/team/v1/memory/rule-feed?workspaceId=${WS}`)).json()).toEqual({ versions: [] });
+    expect(await (await h.get(`/team/v1/memory/rule-feed?workspaceId=${WS}`)).json()).toEqual({
+      versions: [],
+    });
     expect(await (await h.get(`/team/v1/memory/usage?workspaceId=${WS}`)).json()).toEqual({
       workspaceId: WS,
       capTokens: MEMORY_INJECT_LAYER_CAP_TOKENS,
@@ -1163,7 +1703,9 @@ describe("team memory — HTTP surface", () => {
       homes: [],
     });
     expect((await h.get("/team/v1/memory/usage")).status).toBe(400);
-    expect((await h.request(`/team/v1/memory/usage?workspaceId=${WS}`, { method: "POST" })).status).toBe(405);
+    expect(
+      (await h.request(`/team/v1/memory/usage?workspaceId=${WS}`, { method: "POST" })).status,
+    ).toBe(405);
   });
 
   it("rejects unauthenticated human-claim mutations with 401 and leaves state unchanged", async () => {
@@ -1176,15 +1718,42 @@ describe("team memory — HTTP surface", () => {
     const { record } = (await created.json()) as { record: MemoryRecord };
 
     const unauth = [
-      await h.request("/team/v1/memory", json("POST", { ...convention("spoof"), actor: HTTP_HUMAN })),
-      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}?workspaceId=${WS}`, json("PATCH", { baseVersion: 1, body: "hacked", actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}/widen?workspaceId=${WS}`, json("POST", { to: homes.team, baseVersion: 1, actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}/retract?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN })),
-      await h.request(`/team/v1/memory/${record.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN })),
-      await h.request("/team/v1/memory", json("POST", { ...convention("wrong token"), actor: HTTP_HUMAN }, "x".repeat(40))),
+      await h.request(
+        "/team/v1/memory",
+        json("POST", { ...convention("spoof"), actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        "/team/v1/memory/settings",
+        json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}?workspaceId=${WS}`,
+        json("PATCH", { baseVersion: 1, body: "hacked", actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}/widen?workspaceId=${WS}`,
+        json("POST", { to: homes.team, baseVersion: 1, actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}/approve?workspaceId=${WS}`,
+        json("POST", { baseVersion: 1, actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}/retract?workspaceId=${WS}`,
+        json("POST", { baseVersion: 1, actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}/restore?workspaceId=${WS}`,
+        json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        `/team/v1/memory/${record.id}/purge?workspaceId=${WS}`,
+        json("POST", { actor: HTTP_HUMAN }),
+      ),
+      await h.request(
+        "/team/v1/memory",
+        json("POST", { ...convention("wrong token"), actor: HTTP_HUMAN }, "x".repeat(40)),
+      ),
       await h.request("/team/v1/memory", {
         ...json("POST", { ...convention("basic auth"), actor: HTTP_HUMAN }),
         headers: { "content-type": "application/json", authorization: `Basic ${ALICE_TOKEN}` },
@@ -1195,18 +1764,33 @@ describe("team memory — HTTP surface", () => {
       expect(await res.json()).toMatchObject({ ok: false, code: "UNAUTHORIZED" });
     }
     const after = (await (
-      await h.get(`/team/v1/memory/${record.id}?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)
+      await h.get(
+        `/team/v1/memory/${record.id}?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+      )
     ).json()) as MemoryRecord;
-    expect(after).toMatchObject({ title: "keep me", body: "keep me — body", version: 1, status: "pending" });
+    expect(after).toMatchObject({
+      title: "keep me",
+      body: "keep me — body",
+      version: 1,
+      status: "pending",
+    });
     expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({
       expertApproval: "required",
       orchestrators: [],
       injectLayerTokens: 1000,
     });
     // Reads stay open: search and the POST read route both answer 200 without a token.
-    expect((await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`)).status).toBe(200);
     expect(
-      (await h.request(`/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`, json("POST", { ids: [record.id] }))).status,
+      (await h.get(`/team/v1/memory?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await h.request(
+          `/team/v1/memory/get?workspaceId=${WS}&expertId=${HTTP_ALICE.id}&channels=${CH}`,
+          json("POST", { ids: [record.id] }),
+        )
+      ).status,
     ).toBe(200);
   });
 
@@ -1235,20 +1819,36 @@ describe("team memory — HTTP surface", () => {
 
     // Member credential + body actor.kind=human: human-only verbs answer 403 HUMAN_ONLY.
     const memberWrites = [
-      await h.request("/team/v1/memory/settings", json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN }, LEAD_TOKEN)),
-      await h.request(`/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`, json("POST", { baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
-      await h.request(`/team/v1/memory/${ruleRecord.id}/restore?workspaceId=${WS}`, json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN)),
-      await h.request(`/team/v1/memory/${ruleRecord.id}/purge?workspaceId=${WS}`, json("POST", { actor: HTTP_HUMAN }, LEAD_TOKEN)),
+      await h.request(
+        "/team/v1/memory/settings",
+        json("PUT", { injectLayerTokens: 1200, actor: HTTP_HUMAN }, LEAD_TOKEN),
+      ),
+      await h.request(
+        `/team/v1/memory/${ruleRecord.id}/approve?workspaceId=${WS}`,
+        json("POST", { baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN),
+      ),
+      await h.request(
+        `/team/v1/memory/${ruleRecord.id}/restore?workspaceId=${WS}`,
+        json("POST", { version: 1, baseVersion: 1, actor: HTTP_HUMAN }, LEAD_TOKEN),
+      ),
+      await h.request(
+        `/team/v1/memory/${ruleRecord.id}/purge?workspaceId=${WS}`,
+        json("POST", { actor: HTTP_HUMAN }, LEAD_TOKEN),
+      ),
     ];
     for (const res of memberWrites) {
       expect(res.status).toBe(403);
       expect(await res.json()).toMatchObject({ code: "HUMAN_ONLY" });
     }
-    expect(await (await h.get(`/team/v1/memory/${ruleRecord.id}?workspaceId=${WS}`)).json()).toMatchObject({
+    expect(
+      await (await h.get(`/team/v1/memory/${ruleRecord.id}?workspaceId=${WS}`)).json(),
+    ).toMatchObject({
       status: "pending",
       version: 1,
     });
-    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({ injectLayerTokens: 1000 });
+    expect(await (await h.get("/team/v1/memory/settings")).json()).toMatchObject({
+      injectLayerTokens: 1000,
+    });
 
     // A member editing its own record is recorded under the credential's member id.
     const patched = await h.request(
@@ -1256,10 +1856,16 @@ describe("team memory — HTTP surface", () => {
       json("PATCH", { baseVersion: 1, body: "member revised", actor: HTTP_HUMAN }, ALICE_TOKEN),
     );
     expect(patched.status).toBe(200);
-    const versions = (await (await h.get(`/team/v1/memory/${memberRecord.id}/versions?workspaceId=${WS}`)).json()) as {
+    const versions = (await (
+      await h.get(`/team/v1/memory/${memberRecord.id}/versions?workspaceId=${WS}`)
+    ).json()) as {
       versions: MemoryVersion[];
     };
-    expect(versions.versions[0]).toMatchObject({ action: "edit", actorKind: "member", actorId: HTTP_ALICE.id });
+    expect(versions.versions[0]).toMatchObject({
+      action: "edit",
+      actorKind: "member",
+      actorId: HTTP_ALICE.id,
+    });
 
     // The human credential with a spoofed member body actor records the human and passes requireHuman.
     const humanNote = await h.request(

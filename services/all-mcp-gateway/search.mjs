@@ -8,12 +8,17 @@ export function normalizeTool(t) {
 }
 
 export function searchTools(tools, { query = "", namespace } = {}) {
-  const q = String(query || "").trim().toLowerCase();
+  const q = String(query || "")
+    .trim()
+    .toLowerCase();
   const ns = namespace ? String(namespace).toLowerCase() : null;
   const out = [];
   for (const t of tools) {
     if (ns && String(t.namespace).toLowerCase() !== ns) continue;
-    if (!q) { out.push(normalizeTool(t)); continue; }
+    if (!q) {
+      out.push(normalizeTool(t));
+      continue;
+    }
     const haystack = `${t.name} ${t.namespace} ${t.description || ""}`.toLowerCase();
     // simple scoring: exact name match > prefix > substring > token
     let score = 0;

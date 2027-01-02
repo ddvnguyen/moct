@@ -6,7 +6,15 @@ import http from "node:http";
 const fake = http.createServer((req, res) => {
   if (req.url === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", model: "qwen4-35b-a3b", loaded: true, loading: false, max_context: 122880 }));
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        model: "qwen4-35b-a3b",
+        loaded: true,
+        loading: false,
+        max_context: 122880,
+      }),
+    );
     return;
   }
   if (req.url === "/v1/models") {
@@ -25,7 +33,12 @@ const tool = (n) => c.BASALT_TOOLS.find((t) => t.def.name === n);
 
 test("basalt tool is registered and no-arg", () => {
   assert.ok(tool("basalt_health"));
-  assert.deepEqual(tool("basalt_health").def.inputSchema, { type: "object", properties: {}, required: [], additionalProperties: false });
+  assert.deepEqual(tool("basalt_health").def.inputSchema, {
+    type: "object",
+    properties: {},
+    required: [],
+    additionalProperties: false,
+  });
   assert.equal(tool("basalt_health").def.annotations.readOnlyHint, true);
 });
 

@@ -39,7 +39,10 @@ export interface PluginListenerDeps {
 
 function send(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+  });
   res.end(body);
 }
 
@@ -97,7 +100,8 @@ export function createPluginListener(deps: PluginListenerDeps): Server {
     route: "task-insights" | "digest",
   ): Promise<void> => {
     const installationId = header(req, "x-multica-plugin-installation")?.toLowerCase();
-    const binding = installationId === undefined ? undefined : deps.env.installations.get(installationId);
+    const binding =
+      installationId === undefined ? undefined : deps.env.installations.get(installationId);
     if (binding === undefined) return send(res, 401, { detail: "Unknown installation" });
 
     const raw = await readBody(req);
@@ -114,20 +118,32 @@ export function createPluginListener(deps: PluginListenerDeps): Server {
     let body: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(raw.toString("utf8"));
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+        throw new Error("not an object");
       body = parsed as Record<string, unknown>;
     } catch {
       return send(res, 400, { detail: "Invalid JSON" });
     }
-    if (typeof body["installation_id"] !== "string" || body["installation_id"].toLowerCase() !== binding.installationId) {
+    if (
+      typeof body["installation_id"] !== "string" ||
+      body["installation_id"].toLowerCase() !== binding.installationId
+    ) {
       return send(res, 403, { detail: "installation_id does not match the bound installation" });
     }
-    if (typeof body["workspace_id"] !== "string" || body["workspace_id"].toLowerCase() !== binding.workspaceId.toLowerCase()) {
+    if (
+      typeof body["workspace_id"] !== "string" ||
+      body["workspace_id"].toLowerCase() !== binding.workspaceId.toLowerCase()
+    ) {
       return send(res, 403, { detail: "workspace_id does not match the bound workspace" });
     }
 
     if (route === "task-insights") {
-      const payload = await taskInsights(deps.db, deps.memory, body as unknown as TaskInsightsBody, binding.workspaceId);
+      const payload = await taskInsights(
+        deps.db,
+        deps.memory,
+        body as unknown as TaskInsightsBody,
+        binding.workspaceId,
+      );
       if ("error" in payload) return send(res, 400, { detail: payload.error });
       return send(res, 200, payload);
     }
@@ -135,8 +151,14 @@ export function createPluginListener(deps: PluginListenerDeps): Server {
     if (typeof body["invocation_id"] !== "string" || body["invocation_id"] === "") {
       return send(res, 400, { detail: "invocation_id is required" });
     }
-    const outcome = await recordDigest(deps.db, body as unknown as DigestBody, binding.workspaceId, now().toISOString());
-    if (outcome.status === "invalid") return send(res, 400, { detail: outcome.message, code: outcome.code });
+    const outcome = await recordDigest(
+      deps.db,
+      body as unknown as DigestBody,
+      binding.workspaceId,
+      now().toISOString(),
+    );
+    if (outcome.status === "invalid")
+      return send(res, 400, { detail: outcome.message, code: outcome.code });
     if (outcome.status === "invocation_reused") return send(res, 409, { detail: outcome.message });
     return send(res, 200, { status: outcome.status });
   };
@@ -144,15 +166,24 @@ export function createPluginListener(deps: PluginListenerDeps): Server {
   return createServer((req, res) => {
     const path = (req.url ?? "/").split("?")[0];
     const isMcp = path === "/plugin/mcp";
-    const hook = path === "/plugin/hooks/task-insights" ? "task-insights" : path === "/plugin/hooks/digest" ? "digest" : undefined;
+    const hook =
+      path === "/plugin/hooks/task-insights"
+        ? "task-insights"
+        : path === "/plugin/hooks/digest"
+          ? "digest"
+          : undefined;
     if (!isMcp && hook === undefined) return send(res, 404, { detail: "Not Found" });
     if (req.method !== "POST") {
       res.setHeader("allow", "POST");
       return send(res, 405, { detail: "Method Not Allowed" });
     }
-    const handled = isMcp ? handleMcp(req, res) : handleHook(req, res, hook as "task-insights" | "digest");
+    const handled = isMcp
+      ? handleMcp(req, res)
+      : handleHook(req, res, hook as "task-insights" | "digest");
     handled.catch((exc: unknown) => {
-      console.error(`moct-plugin: ${path} failed: ${exc instanceof Error ? exc.message : String(exc)}`);
+      console.error(
+        `moct-plugin: ${path} failed: ${exc instanceof Error ? exc.message : String(exc)}`,
+      );
       if (!res.headersSent) send(res, 500, { detail: "Internal Error" });
     });
   });

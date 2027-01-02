@@ -59,7 +59,8 @@ chmodSync(fakeBin, 0o755);
 // Only the workspace list is read here; the gateway URL is left dead on purpose
 // so tool discovery skips the Multica upstream instead of needing its protocol.
 const fakeMultica = http.createServer((req, res) => {
-  if (req.url === "/api/workspaces") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(WS));
+  if (req.url === "/api/workspaces")
+    return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(WS));
   res.writeHead(404).end();
 });
 await new Promise((r) => fakeMultica.listen(0, "127.0.0.1", r));

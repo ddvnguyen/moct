@@ -12,7 +12,10 @@ test("sandbox runs simple code", async () => {
 
 test("sandbox has no fs/fetch/process/require", async () => {
   const sb = createSandbox([], async () => ({}));
-  const r = await runCodemode(sb, "return { fs: typeof fs, fetch: typeof fetch, process: typeof process, require: typeof require };");
+  const r = await runCodemode(
+    sb,
+    "return { fs: typeof fs, fetch: typeof fetch, process: typeof process, require: typeof require };",
+  );
   await sb.close();
   assert.equal(r.ok, true);
   assert.equal(r.value.fs, "undefined");
@@ -22,7 +25,15 @@ test("sandbox has no fs/fetch/process/require", async () => {
 });
 
 test("sandbox tool injection works", async () => {
-  const tools = [{ name: "greet", namespace: "ns", description: "greet", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+  const tools = [
+    {
+      name: "greet",
+      namespace: "ns",
+      description: "greet",
+      inputSchema: { type: "object" },
+      annotations: { readOnlyHint: true },
+    },
+  ];
   const callFn = async (ns, tool, args) => ({ hello: args?.name || "world" });
   const sb = createSandbox(tools, callFn);
   const r = await runCodemode(sb, "const x = await tools.ns_greet({ name: 'Buffy' }); return x;");
@@ -32,10 +43,23 @@ test("sandbox tool injection works", async () => {
 });
 
 test("sandbox allows allowlisted namespaces without readOnlyHint", async () => {
-  const tools = [{ name: "memory_search", namespace: "mmx", description: "search", inputSchema: { type: "object" } }];
+  const tools = [
+    {
+      name: "memory_search",
+      namespace: "mmx",
+      description: "search",
+      inputSchema: { type: "object" },
+    },
+  ];
   let called = false;
-  const sb = createSandbox(tools, async () => { called = true; return { ok: true }; });
-  const r = await runCodemode(sb, "try { return await tools.mmx_memory_search({}); } catch (e) { return 'denied: ' + e.message; }");
+  const sb = createSandbox(tools, async () => {
+    called = true;
+    return { ok: true };
+  });
+  const r = await runCodemode(
+    sb,
+    "try { return await tools.mmx_memory_search({}); } catch (e) { return 'denied: ' + e.message; }",
+  );
   await sb.close();
   assert.equal(r.ok, true);
   assert.deepEqual(r.value, { ok: true });
@@ -43,10 +67,23 @@ test("sandbox allows allowlisted namespaces without readOnlyHint", async () => {
 });
 
 test("sandbox denies tools in non-allowlisted namespaces without readOnlyHint", async () => {
-  const tools = [{ name: "memory_search", namespace: "unknown", description: "search", inputSchema: { type: "object" } }];
+  const tools = [
+    {
+      name: "memory_search",
+      namespace: "unknown",
+      description: "search",
+      inputSchema: { type: "object" },
+    },
+  ];
   let called = false;
-  const sb = createSandbox(tools, async () => { called = true; return { ok: true }; });
-  const r = await runCodemode(sb, "try { await tools.unknown_memory_search({}); return 'allowed'; } catch (e) { return 'denied: ' + e.message; }");
+  const sb = createSandbox(tools, async () => {
+    called = true;
+    return { ok: true };
+  });
+  const r = await runCodemode(
+    sb,
+    "try { await tools.unknown_memory_search({}); return 'allowed'; } catch (e) { return 'denied: ' + e.message; }",
+  );
   await sb.close();
   assert.equal(r.ok, true);
   assert.match(r.value, /denied/);
@@ -54,7 +91,15 @@ test("sandbox denies tools in non-allowlisted namespaces without readOnlyHint", 
 });
 
 test("sandbox allows tools marked readOnlyHint", async () => {
-  const tools = [{ name: "memory_search", namespace: "mmx", description: "search", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+  const tools = [
+    {
+      name: "memory_search",
+      namespace: "mmx",
+      description: "search",
+      inputSchema: { type: "object" },
+      annotations: { readOnlyHint: true },
+    },
+  ];
   const sb = createSandbox(tools, async () => ({ hits: 1 }));
   const r = await runCodemode(sb, "return await tools.mmx_memory_search({});");
   await sb.close();
@@ -63,10 +108,20 @@ test("sandbox allows tools marked readOnlyHint", async () => {
 });
 
 test("sandbox allows termix writes through the gateway", async () => {
-  const tools = [{ name: "run_command", namespace: "termix", description: "run", inputSchema: { type: "object" } }];
+  const tools = [
+    {
+      name: "run_command",
+      namespace: "termix",
+      description: "run",
+      inputSchema: { type: "object" },
+    },
+  ];
   const callFn = async () => ({ ok: true });
   const sb = createSandbox(tools, callFn);
-  const r = await runCodemode(sb, "try { return await tools.termix_run_command({}); } catch (e) { return 'denied: ' + e.message; }");
+  const r = await runCodemode(
+    sb,
+    "try { return await tools.termix_run_command({}); } catch (e) { return 'denied: ' + e.message; }",
+  );
   await sb.close();
   assert.equal(r.ok, true);
   assert.deepEqual(r.value, { ok: true });
@@ -83,7 +138,15 @@ test("output cap truncates text()", async () => {
 });
 
 test("output cap covers returned value", async () => {
-  const tools = [{ name: "huge", namespace: "ns", description: "huge", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+  const tools = [
+    {
+      name: "huge",
+      namespace: "ns",
+      description: "huge",
+      inputSchema: { type: "object" },
+      annotations: { readOnlyHint: true },
+    },
+  ];
   const sb = createSandbox(tools, async () => ({ data: "v".repeat(OUTPUT_CAP_CHARS * 3) }));
   const r = await runCodemode(sb, "return await tools.ns_huge({});");
   await sb.close();
@@ -95,7 +158,9 @@ test("output cap covers returned value", async () => {
 test("store/load passes through store and reports storeWrites", async () => {
   const sb = createSandbox([], async () => ({}));
   const saved = { runs: 2 };
-  const r = await runCodemode(sb, "store('runs', (load('runs') ?? 0) + 1); return load('runs');", { store: saved });
+  const r = await runCodemode(sb, "store('runs', (load('runs') ?? 0) + 1); return load('runs');", {
+    store: saved,
+  });
   await sb.close();
   assert.equal(r.ok, true);
   assert.equal(r.value, 3);

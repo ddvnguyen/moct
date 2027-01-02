@@ -25,7 +25,12 @@ const bool = (description) => ({ type: "boolean", description });
 const strArr = (description) => ({ type: "array", items: { type: "string" }, description });
 const obj = (description) => ({ type: "object", description });
 const anyOf = (description) => ({ description });
-const schema = (properties, required = ["action"]) => ({ type: "object", properties, required, additionalProperties: false });
+const schema = (properties, required = ["action"]) => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
 const WS_ID = () => currentWorkspaceId();
 const wsBase = () => `/api/workspaces/${enc(WS_ID())}`;
 
@@ -34,7 +39,12 @@ export class AdminError extends Error {}
 // Conservative annotations for grouped tools: they contain both read-only and
 // mutating actions, so the tool is never advertised as read-only and clients
 // treat destructive actions in it carefully. Read results carry read_only:true.
-const ADMIN_ANN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+const ADMIN_ANN = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+};
 
 const audit = () => ({
   workspace: { id: currentWorkspaceId(), slug: currentWorkspace().slug || undefined },
@@ -91,7 +101,8 @@ const requireBool = (args, key) => {
 };
 const requireInt = (args, key, min, max) => {
   const v = args[key];
-  if (!Number.isInteger(v) || v < min || v > max) throw new AdminError(`${key} must be an integer between ${min} and ${max}`);
+  if (!Number.isInteger(v) || v < min || v > max)
+    throw new AdminError(`${key} must be an integer between ${min} and ${max}`);
   return v;
 };
 const requireArray = (args, key) => {
@@ -129,11 +140,23 @@ async function prior(path) {
   }
 }
 
-const fromList = (list, id) => (Array.isArray(list) ? list.find((x) => x && (x.id === id || x.tier_id === id || x.server_id === id)) || null : null);
+const fromList = (list, id) =>
+  Array.isArray(list)
+    ? list.find((x) => x && (x.id === id || x.tier_id === id || x.server_id === id)) || null
+    : null;
 
 // ---- workspace_admin ----------------------------------------------------------
 
-const WORKSPACE_ACTIONS = ["get", "update", "get_interactions", "update_interactions", "get_moct", "update_moct", "get_turn_end_router", "update_turn_end_router"];
+const WORKSPACE_ACTIONS = [
+  "get",
+  "update",
+  "get_interactions",
+  "update_interactions",
+  "get_moct",
+  "update_moct",
+  "get_turn_end_router",
+  "update_turn_end_router",
+];
 
 const workspaceTool = {
   def: {
@@ -148,10 +171,22 @@ const workspaceTool = {
       description: str("Workspace description (update)."),
       context: str("Workspace context Markdown (update)."),
       issue_prefix: str("Issue prefix, e.g. M (update; cannot be empty)."),
-      timeout_seconds: { type: ["integer", "null"], description: "ask/plan online timeout in seconds, or null for default (update_interactions)." },
-      ask_plan_offline_timeout_seconds: { type: ["integer", "null"], description: "ask/plan offline timeout in seconds, or null for default (update_interactions)." },
+      timeout_seconds: {
+        type: ["integer", "null"],
+        description:
+          "ask/plan online timeout in seconds, or null for default (update_interactions).",
+      },
+      ask_plan_offline_timeout_seconds: {
+        type: ["integer", "null"],
+        description:
+          "ask/plan offline timeout in seconds, or null for default (update_interactions).",
+      },
       memory_inject: bool("Whether a run gets the pre-run memory block (update_moct)."),
-      mode: { type: "string", enum: ["off", "shadow", "on"], description: "Turn-end router mode (update_turn_end_router)." },
+      mode: {
+        type: "string",
+        enum: ["off", "shadow", "on"],
+        description: "Turn-end router mode (update_turn_end_router).",
+      },
     }),
   },
   async run(a) {
@@ -167,18 +202,24 @@ const workspaceTool = {
       case "get_turn_end_router":
         return read("workspace_admin", await call("GET", `${base}/turn-end-router`));
       case "update": {
-        if (typeof a.issue_prefix === "string" && !a.issue_prefix.trim()) throw new AdminError("issue_prefix cannot be empty");
-        const body = requireSome(pick(a, ["name", "description", "context", "issue_prefix"]), "at least one workspace field");
+        if (typeof a.issue_prefix === "string" && !a.issue_prefix.trim())
+          throw new AdminError("issue_prefix cannot be empty");
+        const body = requireSome(
+          pick(a, ["name", "description", "context", "issue_prefix"]),
+          "at least one workspace field",
+        );
         const before = await prior(base);
         const after = await call("PATCH", base, body);
         return changed("workspace_admin", action, before, after);
       }
       case "update_interactions": {
         const body = {};
-        for (const k of ["timeout_seconds", "ask_plan_offline_timeout_seconds"]) if (k in a) {
-          if (a[k] !== null && !Number.isInteger(a[k])) throw new AdminError(`${k} must be an integer or null`);
-          body[k] = a[k];
-        }
+        for (const k of ["timeout_seconds", "ask_plan_offline_timeout_seconds"])
+          if (k in a) {
+            if (a[k] !== null && !Number.isInteger(a[k]))
+              throw new AdminError(`${k} must be an integer or null`);
+            body[k] = a[k];
+          }
         requireSome(body, "timeout_seconds or ask_plan_offline_timeout_seconds");
         const before = await prior(`${base}/interactions`);
         const after = await call("PUT", `${base}/interactions`, body);
@@ -191,7 +232,8 @@ const workspaceTool = {
         return changed("workspace_admin", action, before, after);
       }
       case "update_turn_end_router": {
-        if (!["off", "shadow", "on"].includes(a.mode)) throw new AdminError('mode must be "off", "shadow" or "on"');
+        if (!["off", "shadow", "on"].includes(a.mode))
+          throw new AdminError('mode must be "off", "shadow" or "on"');
         const before = await prior(`${base}/turn-end-router`);
         const after = await call("PUT", `${base}/turn-end-router`, { mode: a.mode });
         return changed("workspace_admin", action, before, after);
@@ -257,11 +299,17 @@ const agentsTool = {
     annotations: ADMIN_ANN,
     inputSchema: schema({
       action: { type: "string", enum: AGENT_ACTIONS, description: "Action to perform." },
-      agent_id: str("Target agent UUID (required for get/update/archive/restore/skills_*/labels_*)."),
+      agent_id: str(
+        "Target agent UUID (required for get/update/archive/restore/skills_*/labels_*).",
+      ),
       name: str("Agent name (create/update)."),
       description: str("Agent description."),
       instructions: str("Agent instructions / system prompt."),
-      conversation_starters: { type: "array", items: { type: "object" }, description: "Conversation starters." },
+      conversation_starters: {
+        type: "array",
+        items: { type: "object" },
+        description: "Conversation starters.",
+      },
       avatar_url: str("Avatar URL."),
       runtime_id: str("Bound runtime UUID."),
       runtime_config: obj("Runtime config object."),
@@ -279,11 +327,21 @@ const agentsTool = {
       implements_role_id: str("Role UUID this agent implements (empty clears)."),
       visibility: str("Visibility / permission target (update)."),
       permission_mode: str("Invocation permission mode."),
-      invocation_targets: { type: "array", items: { type: "object" }, description: "Invocation targets." },
-      composio_toolkit_allowlist: strArr("Composio toolkit allowlist ([] clears to empty, null clears to unset)."),
+      invocation_targets: {
+        type: "array",
+        items: { type: "object" },
+        description: "Invocation targets.",
+      },
+      composio_toolkit_allowlist: strArr(
+        "Composio toolkit allowlist ([] clears to empty, null clears to unset).",
+      ),
       custom_args: strArr("Custom CLI arguments."),
       mcp_config: anyOf("MCP config object (secret-bearing; needs admin scope)."),
-      tool_details_visibility: { type: "string", enum: ["everyone", "restricted"], description: "Who sees this agent's tool details." },
+      tool_details_visibility: {
+        type: "string",
+        enum: ["everyone", "restricted"],
+        description: "Who sees this agent's tool details.",
+      },
       skill_ids: strArr("Skill UUIDs for skills_set / skills_add / create."),
       skill_id: str("Skill UUID for skill_enabled / skill_remove."),
       enabled: bool("Enable or disable the agent skill (skill_enabled)."),
@@ -296,7 +354,10 @@ const agentsTool = {
       case "list":
         return read("agents_admin", await call("GET", `/api/agents?workspace_id=${enc(WS_ID())}`));
       case "get":
-        return read("agents_admin", await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}`));
+        return read(
+          "agents_admin",
+          await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}`),
+        );
       case "create": {
         const body = pick(a, AGENT_WRITE_FIELDS);
         need(a, "name");
@@ -306,7 +367,13 @@ const agentsTool = {
       }
       case "update": {
         const id = uuidArg(a, "agent_id");
-        const body = requireSome(pick(a, AGENT_WRITE_FIELDS.filter((k) => k !== "skill_ids")), "at least one agent field");
+        const body = requireSome(
+          pick(
+            a,
+            AGENT_WRITE_FIELDS.filter((k) => k !== "skill_ids"),
+          ),
+          "at least one agent field",
+        );
         const before = await prior(`/api/agents/${enc(id)}`);
         const after = await call("PUT", `/api/agents/${enc(id)}`, body);
         return changed("agents_admin", action, before, after);
@@ -319,7 +386,10 @@ const agentsTool = {
         return changed("agents_admin", action, before, after);
       }
       case "skills_list":
-        return read("agents_admin", await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}/skills`));
+        return read(
+          "agents_admin",
+          await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}/skills`),
+        );
       case "skills_set":
       case "skills_add": {
         const id = uuidArg(a, "agent_id");
@@ -338,19 +408,27 @@ const agentsTool = {
         const before = await prior(`/api/agents/${enc(id)}/skills`);
         const after =
           action === "skill_enabled"
-            ? await call("PUT", `/api/agents/${enc(id)}/skills/${enc(skillId)}/enabled`, { enabled: requireBool(a, "enabled") })
+            ? await call("PUT", `/api/agents/${enc(id)}/skills/${enc(skillId)}/enabled`, {
+                enabled: requireBool(a, "enabled"),
+              })
             : await call("DELETE", `/api/agents/${enc(id)}/skills/${enc(skillId)}`);
         return changed("agents_admin", action, before, after);
       }
       case "labels_list":
-        return read("agents_admin", await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}/labels`));
+        return read(
+          "agents_admin",
+          await call("GET", `/api/agents/${enc(uuidArg(a, "agent_id"))}/labels`),
+        );
       case "labels_attach":
       case "labels_detach": {
         const id = uuidArg(a, "agent_id");
         const labelId = uuidArg(a, "label_id");
         const path = `/api/agents/${enc(id)}/labels`;
         const before = await prior(path);
-        const after = action === "labels_attach" ? await call("POST", path, { label_id: labelId }) : await call("DELETE", `${path}/${enc(labelId)}`);
+        const after =
+          action === "labels_attach"
+            ? await call("POST", path, { label_id: labelId })
+            : await call("DELETE", `${path}/${enc(labelId)}`);
         return changed("agents_admin", action, before, after);
       }
     }
@@ -359,7 +437,18 @@ const agentsTool = {
 
 // ---- squads_admin -------------------------------------------------------------
 
-const SQUAD_ACTIONS = ["list", "get", "create", "update", "delete", "members_list", "member_add", "member_role", "member_remove", "briefs_list"];
+const SQUAD_ACTIONS = [
+  "list",
+  "get",
+  "create",
+  "update",
+  "delete",
+  "members_list",
+  "member_add",
+  "member_role",
+  "member_remove",
+  "briefs_list",
+];
 
 const squadsTool = {
   def: {
@@ -399,7 +488,17 @@ const squadsTool = {
       }
       case "update": {
         const id = squadId();
-        const body = requireSome(pick(a, ["name", "description", "instructions", "handoff_mode", "leader_id", "avatar_url"]), "at least one squad field");
+        const body = requireSome(
+          pick(a, [
+            "name",
+            "description",
+            "instructions",
+            "handoff_mode",
+            "leader_id",
+            "avatar_url",
+          ]),
+          "at least one squad field",
+        );
         const before = await prior(`/api/squads/${enc(id)}`);
         const after = await call("PUT", `/api/squads/${enc(id)}`, body);
         return changed("squads_admin", action, before, after);
@@ -419,7 +518,8 @@ const squadsTool = {
       case "member_remove": {
         const id = squadId();
         const memberType = need(a, "member_type");
-        if (!["agent", "member"].includes(memberType)) throw new AdminError('member_type must be "agent" or "member"');
+        if (!["agent", "member"].includes(memberType))
+          throw new AdminError('member_type must be "agent" or "member"');
         const memberId = uuidArg(a, "member_id");
         const before = await prior(`/api/squads/${enc(id)}/members`);
         let after;
@@ -428,9 +528,16 @@ const squadsTool = {
           if (typeof a.role === "string" && a.role.trim()) body.role = a.role.trim();
           after = await call("POST", `/api/squads/${enc(id)}/members`, body);
         } else if (action === "member_role") {
-          after = await call("PATCH", `/api/squads/${enc(id)}/members/role`, { member_type: memberType, member_id: memberId, role: need(a, "role") });
+          after = await call("PATCH", `/api/squads/${enc(id)}/members/role`, {
+            member_type: memberType,
+            member_id: memberId,
+            role: need(a, "role"),
+          });
         } else {
-          after = await call("DELETE", `/api/squads/${enc(id)}/members`, { member_type: memberType, member_id: memberId });
+          after = await call("DELETE", `/api/squads/${enc(id)}/members`, {
+            member_type: memberType,
+            member_id: memberId,
+          });
         }
         return changed("squads_admin", action, before, after);
       }
@@ -440,10 +547,45 @@ const squadsTool = {
 
 // ---- runtimes_admin -----------------------------------------------------------
 
-const RUNTIME_ACTIONS = ["list", "get", "update", "usage", "rate_limits", "activity", "profiles_list", "profile_get", "profile_create", "profile_update", "profile_delete"];
-const RUNTIME_PATCH_FIELDS = ["visibility", "shared_with", "custom_name", "apply_to_machine", "max_concurrent_tasks", "session_policy"];
-const PROFILE_CREATE_FIELDS = ["daemon_id", "display_name", "protocol_family", "runtime_type", "command_name", "description", "fixed_args", "enabled"];
-const PROFILE_UPDATE_FIELDS = ["daemon_id", "display_name", "command_name", "description", "fixed_args", "enabled"];
+const RUNTIME_ACTIONS = [
+  "list",
+  "get",
+  "update",
+  "usage",
+  "rate_limits",
+  "activity",
+  "profiles_list",
+  "profile_get",
+  "profile_create",
+  "profile_update",
+  "profile_delete",
+];
+const RUNTIME_PATCH_FIELDS = [
+  "visibility",
+  "shared_with",
+  "custom_name",
+  "apply_to_machine",
+  "max_concurrent_tasks",
+  "session_policy",
+];
+const PROFILE_CREATE_FIELDS = [
+  "daemon_id",
+  "display_name",
+  "protocol_family",
+  "runtime_type",
+  "command_name",
+  "description",
+  "fixed_args",
+  "enabled",
+];
+const PROFILE_UPDATE_FIELDS = [
+  "daemon_id",
+  "display_name",
+  "command_name",
+  "description",
+  "fixed_args",
+  "enabled",
+];
 
 const runtimesTool = {
   def: {
@@ -456,7 +598,11 @@ const runtimesTool = {
       action: { type: "string", enum: RUNTIME_ACTIONS, description: "Action to perform." },
       runtime_id: str("Runtime UUID (get/update/usage/rate_limits/activity)."),
       days: int("Usage window in days (usage; default 7, 1-365)."),
-      visibility: { type: "string", enum: ["private", "public"], description: "Runtime visibility." },
+      visibility: {
+        type: "string",
+        enum: ["private", "public"],
+        description: "Runtime visibility.",
+      },
       shared_with: strArr("User UUIDs allowed when visibility is private."),
       custom_name: str("Display name override (empty clears)."),
       apply_to_machine: bool("Apply custom_name to every runtime on the machine."),
@@ -496,16 +642,28 @@ const runtimesTool = {
       case "usage": {
         const id = runtimeId();
         const days = a.days === undefined ? 7 : requireInt(a, "days", 1, 365);
-        return read("runtimes_admin", await call("GET", `/api/runtimes/${enc(id)}/usage?days=${days}`));
+        return read(
+          "runtimes_admin",
+          await call("GET", `/api/runtimes/${enc(id)}/usage?days=${days}`),
+        );
       }
       case "rate_limits":
-        return read("runtimes_admin", await call("GET", `/api/runtimes/${enc(runtimeId())}/rate-limits`));
+        return read(
+          "runtimes_admin",
+          await call("GET", `/api/runtimes/${enc(runtimeId())}/rate-limits`),
+        );
       case "activity":
-        return read("runtimes_admin", await call("GET", `/api/runtimes/${enc(runtimeId())}/activity`));
+        return read(
+          "runtimes_admin",
+          await call("GET", `/api/runtimes/${enc(runtimeId())}/activity`),
+        );
       case "profiles_list":
         return read("runtimes_admin", await call("GET", profileBase));
       case "profile_get":
-        return read("runtimes_admin", await call("GET", `${profileBase}/${enc(uuidArg(a, "profile_id"))}`));
+        return read(
+          "runtimes_admin",
+          await call("GET", `${profileBase}/${enc(uuidArg(a, "profile_id"))}`),
+        );
       case "profile_create": {
         const body = pick(a, PROFILE_CREATE_FIELDS);
         for (const k of ["display_name", "command_name", "runtime_type"]) body[k] = need(a, k);
@@ -513,7 +671,10 @@ const runtimesTool = {
         return changed("runtimes_admin", action, null, after);
       }
       case "profile_update": {
-        if ("runtime_type" in a || "protocol_family" in a) throw new AdminError("runtime_type and protocol_family are immutable; create a new profile instead");
+        if ("runtime_type" in a || "protocol_family" in a)
+          throw new AdminError(
+            "runtime_type and protocol_family are immutable; create a new profile instead",
+          );
         const id = uuidArg(a, "profile_id");
         const body = requireSome(pick(a, PROFILE_UPDATE_FIELDS), "at least one profile field");
         const before = await prior(`${profileBase}/${enc(id)}`);
@@ -532,9 +693,61 @@ const runtimesTool = {
 
 // ---- tiers_admin --------------------------------------------------------------
 
-const TIER_ACTIONS = ["list", "get", "create", "update", "delete", "reorder", "roles_list", "role_create", "role_rename", "role_delete", "members_list", "member_create", "member_update", "member_delete", "members_reorder", "clear_cooldown"];
-const TIER_FIELDS = ["name", "idx", "runtime_id", "provider", "model", "thinking_level", "service_tier", "cost", "quality", "provider_slots", "enabled", "roles", "role_settings", "manual_only", "auto_pick", "allow_fallback", "quota_kind", "quota_kinds", "ctx_max_tokens", "compact_at_pct", "context_ceiling_tokens", "first_output_timeout_sec", "cost_model", "cost_config", "custom_args"];
-const TIER_MEMBER_FIELDS = ["position", "provider", "model", "thinking_level", "runtime_id", "provider_slots", "resume_concurrency", "enabled"];
+const TIER_ACTIONS = [
+  "list",
+  "get",
+  "create",
+  "update",
+  "delete",
+  "reorder",
+  "roles_list",
+  "role_create",
+  "role_rename",
+  "role_delete",
+  "members_list",
+  "member_create",
+  "member_update",
+  "member_delete",
+  "members_reorder",
+  "clear_cooldown",
+];
+const TIER_FIELDS = [
+  "name",
+  "idx",
+  "runtime_id",
+  "provider",
+  "model",
+  "thinking_level",
+  "service_tier",
+  "cost",
+  "quality",
+  "provider_slots",
+  "enabled",
+  "roles",
+  "role_settings",
+  "manual_only",
+  "auto_pick",
+  "allow_fallback",
+  "quota_kind",
+  "quota_kinds",
+  "ctx_max_tokens",
+  "compact_at_pct",
+  "context_ceiling_tokens",
+  "first_output_timeout_sec",
+  "cost_model",
+  "cost_config",
+  "custom_args",
+];
+const TIER_MEMBER_FIELDS = [
+  "position",
+  "provider",
+  "model",
+  "thinking_level",
+  "runtime_id",
+  "provider_slots",
+  "resume_concurrency",
+  "enabled",
+];
 
 const tiersTool = {
   def: {
@@ -558,7 +771,11 @@ const tiersTool = {
       provider_slots: int("Provider slot count."),
       enabled: bool("Enable or disable."),
       roles: strArr("Tier roles."),
-      role_settings: { type: "array", items: { type: "object" }, description: "Per-role tier settings." },
+      role_settings: {
+        type: "array",
+        items: { type: "object" },
+        description: "Per-role tier settings.",
+      },
       manual_only: bool("Manual-only tier."),
       auto_pick: bool("Auto-pick tier."),
       allow_fallback: bool("Allow fallback."),
@@ -625,7 +842,12 @@ const tiersTool = {
       case "roles_list":
         return read("tiers_admin", await call("GET", `${base}/roles`));
       case "role_create":
-        return changed("tiers_admin", action, null, await call("POST", `${base}/roles`, { key: need(a, "key") }));
+        return changed(
+          "tiers_admin",
+          action,
+          null,
+          await call("POST", `${base}/roles`, { key: need(a, "key") }),
+        );
       case "role_rename": {
         const roleKey = need(a, "role_key");
         const before = await prior(`${base}/roles`);
@@ -656,7 +878,11 @@ const tiersTool = {
         const before = await prior(`${base}/${enc(id)}/members`);
         const after =
           action === "member_update"
-            ? await call("PUT", `${base}/${enc(id)}/members/${enc(memberId)}`, requireSome(pick(a, TIER_MEMBER_FIELDS), "at least one member field"))
+            ? await call(
+                "PUT",
+                `${base}/${enc(id)}/members/${enc(memberId)}`,
+                requireSome(pick(a, TIER_MEMBER_FIELDS), "at least one member field"),
+              )
             : await call("DELETE", `${base}/${enc(id)}/members/${enc(memberId)}`);
         return changed("tiers_admin", action, before, after);
       }
@@ -680,10 +906,47 @@ const tiersTool = {
 
 // ---- autopilots_admin ---------------------------------------------------------
 
-const AUTOPILOT_ACTIONS = ["list", "get", "create", "update", "delete", "trigger", "runs", "deliveries", "replay_delivery", "trigger_create", "trigger_update", "trigger_delete", "trigger_rotate"];
-const AUTOPILOT_CREATE_FIELDS = ["description", "project_id", "assignee_type", "issue_title_template", "subscribers"];
-const AUTOPILOT_UPDATE_FIELDS = ["title", "description", "project_id", "assignee_type", "assignee_id", "status", "execution_mode", "issue_title_template", "subscribers"];
-const TRIGGER_FIELDS = ["kind", "cron_expression", "timezone", "label", "provider", "event_filters"];
+const AUTOPILOT_ACTIONS = [
+  "list",
+  "get",
+  "create",
+  "update",
+  "delete",
+  "trigger",
+  "runs",
+  "deliveries",
+  "replay_delivery",
+  "trigger_create",
+  "trigger_update",
+  "trigger_delete",
+  "trigger_rotate",
+];
+const AUTOPILOT_CREATE_FIELDS = [
+  "description",
+  "project_id",
+  "assignee_type",
+  "issue_title_template",
+  "subscribers",
+];
+const AUTOPILOT_UPDATE_FIELDS = [
+  "title",
+  "description",
+  "project_id",
+  "assignee_type",
+  "assignee_id",
+  "status",
+  "execution_mode",
+  "issue_title_template",
+  "subscribers",
+];
+const TRIGGER_FIELDS = [
+  "kind",
+  "cron_expression",
+  "timezone",
+  "label",
+  "provider",
+  "event_filters",
+];
 const TRIGGER_UPDATE_FIELDS = ["enabled", "cron_expression", "timezone", "label", "event_filters"];
 
 const autopilotsTool = {
@@ -703,7 +966,11 @@ const autopilotsTool = {
       assignee_id: str("Assignee UUID."),
       execution_mode: str("Execution mode: create_issue or run_only."),
       issue_title_template: str("Title template for created issues."),
-      subscribers: { type: "array", items: { type: "object" }, description: "Subscriber list ({user_type, user_id})." },
+      subscribers: {
+        type: "array",
+        items: { type: "object" },
+        description: "Subscriber list ({user_type, user_id}).",
+      },
       status: str("Autopilot status (e.g. active, paused)."),
       trigger_id: str("Trigger UUID (trigger_update/delete/rotate)."),
       kind: str("Trigger kind (schedule or webhook; trigger_create)."),
@@ -711,7 +978,11 @@ const autopilotsTool = {
       timezone: str("Timezone for a schedule trigger."),
       label: str("Trigger label."),
       provider: str("Webhook provider (generic or github)."),
-      event_filters: { type: "array", items: { type: "object" }, description: "Webhook event filters." },
+      event_filters: {
+        type: "array",
+        items: { type: "object" },
+        description: "Webhook event filters.",
+      },
       enabled: bool("Enable or disable a trigger."),
       delivery_id: str("Autopilot delivery UUID (replay_delivery)."),
       limit: int("Maximum rows for runs/deliveries (optional)."),
@@ -724,7 +995,8 @@ const autopilotsTool = {
     const apBase = () => `/api/autopilots/${enc(apId())}`;
     switch (action) {
       case "list": {
-        const q = typeof a.status === "string" && a.status.trim() ? `?status=${enc(a.status.trim())}` : "";
+        const q =
+          typeof a.status === "string" && a.status.trim() ? `?status=${enc(a.status.trim())}` : "";
         return read("autopilots_admin", await call("GET", `/api/autopilots${q}`));
       }
       case "get":
@@ -781,7 +1053,11 @@ const autopilotsTool = {
         const before = await prior(apBase());
         let after;
         if (action === "trigger_update") {
-          after = await call("PATCH", `${apBase()}/triggers/${enc(triggerId)}`, requireSome(pick(a, TRIGGER_UPDATE_FIELDS), "at least one trigger field"));
+          after = await call(
+            "PATCH",
+            `${apBase()}/triggers/${enc(triggerId)}`,
+            requireSome(pick(a, TRIGGER_UPDATE_FIELDS), "at least one trigger field"),
+          );
         } else if (action === "trigger_delete") {
           after = await call("DELETE", `${apBase()}/triggers/${enc(triggerId)}`);
         } else {
@@ -795,7 +1071,16 @@ const autopilotsTool = {
 
 // ---- mcp_servers_admin --------------------------------------------------------
 
-const MCP_ACTIONS = ["list", "create", "update", "delete", "agent_bindings", "agent_add", "agent_enabled", "agent_remove"];
+const MCP_ACTIONS = [
+  "list",
+  "create",
+  "update",
+  "delete",
+  "agent_bindings",
+  "agent_add",
+  "agent_enabled",
+  "agent_remove",
+];
 
 const mcpServersTool = {
   def: {
@@ -806,7 +1091,9 @@ const mcpServersTool = {
     annotations: ADMIN_ANN,
     inputSchema: schema({
       action: { type: "string", enum: MCP_ACTIONS, description: "Action to perform." },
-      server_id: str("Workspace MCP library server UUID (update/delete; agent_enabled/agent_remove)."),
+      server_id: str(
+        "Workspace MCP library server UUID (update/delete; agent_enabled/agent_remove).",
+      ),
       name: str("Server name (create/update)."),
       config: obj("MCP server entry object, write-only (create/update)."),
       agent_id: str("Agent UUID (agent_bindings/agent_add/agent_enabled/agent_remove)."),
@@ -822,7 +1109,8 @@ const mcpServersTool = {
         return read("mcp_servers_admin", await call("GET", base));
       case "create": {
         const body = { name: need(a, "name"), config: a.config };
-        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config)) throw new AdminError("config must be an object");
+        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config))
+          throw new AdminError("config must be an object");
         const after = await call("POST", base, body);
         return changed("mcp_servers_admin", action, null, after);
       }
@@ -840,12 +1128,17 @@ const mcpServersTool = {
         return changed("mcp_servers_admin", action, before, after);
       }
       case "agent_bindings":
-        return read("mcp_servers_admin", await call("GET", `/api/agents/${enc(agentIdArg())}/mcp-servers`));
+        return read(
+          "mcp_servers_admin",
+          await call("GET", `/api/agents/${enc(agentIdArg())}/mcp-servers`),
+        );
       case "agent_add": {
         const agent = agentIdArg();
         const serverId = uuidArg(a, "server_id");
         const before = await prior(`/api/agents/${enc(agent)}/mcp-servers`);
-        const after = await call("POST", `/api/agents/${enc(agent)}/mcp-servers`, { server_id: serverId });
+        const after = await call("POST", `/api/agents/${enc(agent)}/mcp-servers`, {
+          server_id: serverId,
+        });
         return changed("mcp_servers_admin", action, before, after);
       }
       case "agent_enabled":
@@ -866,9 +1159,49 @@ const mcpServersTool = {
 
 // ---- projects_admin -----------------------------------------------------------
 
-const PROJECT_ACTIONS = ["list", "get", "create", "update", "delete", "archive", "restore", "set_workflow", "resources_list", "resource_create", "resource_update", "resource_delete", "members_list", "members_add", "member_remove"];
-const PROJECT_CREATE_FIELDS = ["description", "icon", "status", "priority", "lead_type", "lead_id", "start_date", "due_date", "visibility", "member_ids", "workflow_id"];
-const PROJECT_UPDATE_FIELDS = ["title", "description", "icon", "status", "priority", "lead_type", "lead_id", "start_date", "due_date", "visibility", "member_ids"];
+const PROJECT_ACTIONS = [
+  "list",
+  "get",
+  "create",
+  "update",
+  "delete",
+  "archive",
+  "restore",
+  "set_workflow",
+  "resources_list",
+  "resource_create",
+  "resource_update",
+  "resource_delete",
+  "members_list",
+  "members_add",
+  "member_remove",
+];
+const PROJECT_CREATE_FIELDS = [
+  "description",
+  "icon",
+  "status",
+  "priority",
+  "lead_type",
+  "lead_id",
+  "start_date",
+  "due_date",
+  "visibility",
+  "member_ids",
+  "workflow_id",
+];
+const PROJECT_UPDATE_FIELDS = [
+  "title",
+  "description",
+  "icon",
+  "status",
+  "priority",
+  "lead_type",
+  "lead_id",
+  "start_date",
+  "due_date",
+  "visibility",
+  "member_ids",
+];
 const PROJECT_RESOURCE_FIELDS = ["resource_type", "resource_ref", "label", "position"];
 
 const projectsTool = {
@@ -890,10 +1223,20 @@ const projectsTool = {
       lead_id: str("Project lead UUID."),
       start_date: str("Start date (YYYY-MM-DD)."),
       due_date: str("Due date (YYYY-MM-DD)."),
-      visibility: { type: "string", enum: ["workspace", "private"], description: "Project visibility." },
+      visibility: {
+        type: "string",
+        enum: ["workspace", "private"],
+        description: "Project visibility.",
+      },
       member_ids: strArr("Project member user UUIDs."),
-      workflow_id: str("Workflow UUID for set_workflow or create (empty/null clears to the workspace default in set_workflow)."),
-      status_mapping: { type: "object", additionalProperties: { type: "string" }, description: "Status key mapping for set_workflow." },
+      workflow_id: str(
+        "Workflow UUID for set_workflow or create (empty/null clears to the workspace default in set_workflow).",
+      ),
+      status_mapping: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Status key mapping for set_workflow.",
+      },
       dry_run: bool("Validate set_workflow without writing."),
       resource_id: str("Project resource UUID (resource_update/resource_delete)."),
       resource_type: str("Resource type (resource_create/update)."),
@@ -937,9 +1280,13 @@ const projectsTool = {
         return changed("projects_admin", action, before, after);
       }
       case "set_workflow": {
-        if (!("workflow_id" in a)) throw new AdminError("workflow_id is required (send null or an empty string to use the workspace default workflow)");
+        if (!("workflow_id" in a))
+          throw new AdminError(
+            "workflow_id is required (send null or an empty string to use the workspace default workflow)",
+          );
         const body = { workflow_id: a.workflow_id === "" ? null : a.workflow_id };
-        if (a.status_mapping && typeof a.status_mapping === "object") body.status_mapping = a.status_mapping;
+        if (a.status_mapping && typeof a.status_mapping === "object")
+          body.status_mapping = a.status_mapping;
         if (a.dry_run === true) body.dry_run = true;
         const before = await prior(projBase());
         const after = await call("POST", `${projBase()}/workflow`, body);
@@ -950,7 +1297,8 @@ const projectsTool = {
       case "resource_create": {
         const body = pick(a, PROJECT_RESOURCE_FIELDS);
         body.resource_type = need(a, "resource_type");
-        if (!("resource_ref" in a) || a.resource_ref === undefined) throw new AdminError("resource_ref is required");
+        if (!("resource_ref" in a) || a.resource_ref === undefined)
+          throw new AdminError("resource_ref is required");
         body.resource_ref = a.resource_ref;
         const before = await prior(`${projBase()}/resources`);
         const after = await call("POST", `${projBase()}/resources`, body);
@@ -962,7 +1310,11 @@ const projectsTool = {
         const before = await prior(`${projBase()}/resources`);
         const after =
           action === "resource_update"
-            ? await call("PUT", `${projBase()}/resources/${enc(rid)}`, requireSome(pick(a, PROJECT_RESOURCE_FIELDS), "at least one resource field"))
+            ? await call(
+                "PUT",
+                `${projBase()}/resources/${enc(rid)}`,
+                requireSome(pick(a, PROJECT_RESOURCE_FIELDS), "at least one resource field"),
+              )
             : await call("DELETE", `${projBase()}/resources/${enc(rid)}`);
         return changed("projects_admin", action, before, after);
       }
@@ -987,8 +1339,32 @@ const projectsTool = {
 
 // ---- issue_catalog_admin ------------------------------------------------------
 
-const CATALOG_ACTIONS = ["labels_list", "label_get", "label_create", "label_update", "label_delete", "statuses_list", "status_create", "status_update", "status_archive", "statuses_reorder", "workflows_list", "workflow_get", "workflow_create", "workflow_update", "workflow_delete", "workflow_handoff"];
-const WORKFLOW_HANDOFF_FIELDS = ["handler", "instructions", "next_status_key", "back_status_key", "route_by_instructions", "copy_for_project_id"];
+const CATALOG_ACTIONS = [
+  "labels_list",
+  "label_get",
+  "label_create",
+  "label_update",
+  "label_delete",
+  "statuses_list",
+  "status_create",
+  "status_update",
+  "status_archive",
+  "statuses_reorder",
+  "workflows_list",
+  "workflow_get",
+  "workflow_create",
+  "workflow_update",
+  "workflow_delete",
+  "workflow_handoff",
+];
+const WORKFLOW_HANDOFF_FIELDS = [
+  "handler",
+  "instructions",
+  "next_status_key",
+  "back_status_key",
+  "route_by_instructions",
+  "copy_for_project_id",
+];
 
 const issueCatalogTool = {
   def: {
@@ -1000,7 +1376,11 @@ const issueCatalogTool = {
     inputSchema: schema({
       action: { type: "string", enum: CATALOG_ACTIONS, description: "Action to perform." },
       label_id: str("Label UUID (label_get/update/delete)."),
-      resource_type: { type: "string", enum: ["issue", "agent", "skill"], description: "Label resource type." },
+      resource_type: {
+        type: "string",
+        enum: ["issue", "agent", "skill"],
+        description: "Label resource type.",
+      },
       name: str("Label/status/workflow name."),
       description: str("Description."),
       color: str("Hex color (e.g. #3b82f6)."),
@@ -1014,7 +1394,11 @@ const issueCatalogTool = {
       include_system: bool("Include system statuses in reorder."),
       workflow_id: str("Workflow UUID (workflow_get/update/delete/handoff)."),
       steps: { type: "array", items: { type: "object" }, description: "Workflow steps array." },
-      status_mapping: { type: "object", additionalProperties: { type: "string" }, description: "Status mapping for workflow updates." },
+      status_mapping: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Status mapping for workflow updates.",
+      },
       dry_run: bool("Validate workflow update without writing."),
       status_key: str("Status key for workflow_handoff (also status_create usage)."),
       handler: obj("Workflow handler payload ({type, id?})."),
@@ -1032,7 +1416,10 @@ const issueCatalogTool = {
     const workflowId = () => uuidArg(a, "workflow_id");
     switch (action) {
       case "labels_list": {
-        const q = typeof a.resource_type === "string" && a.resource_type ? `?resource_type=${enc(a.resource_type)}` : "";
+        const q =
+          typeof a.resource_type === "string" && a.resource_type
+            ? `?resource_type=${enc(a.resource_type)}`
+            : "";
         return read("issue_catalog_admin", await call("GET", `/api/labels${q}`));
       }
       case "label_get":
@@ -1045,7 +1432,10 @@ const issueCatalogTool = {
       }
       case "label_update": {
         const id = labelId();
-        const body = requireSome(pick(a, ["name", "description", "color"]), "at least one label field");
+        const body = requireSome(
+          pick(a, ["name", "description", "color"]),
+          "at least one label field",
+        );
         const before = await prior(`/api/labels/${enc(id)}`);
         const after = await call("PUT", `/api/labels/${enc(id)}`, body);
         return changed("issue_catalog_admin", action, before, after);
@@ -1070,7 +1460,10 @@ const issueCatalogTool = {
       }
       case "status_update": {
         const id = statusId();
-        const body = requireSome(pick(a, ["name", "description", "color", "icon", "position"]), "at least one status field");
+        const body = requireSome(
+          pick(a, ["name", "description", "color", "icon", "position"]),
+          "at least one status field",
+        );
         const before = await prior("/api/issue-statuses");
         const after = await call("PATCH", `/api/issue-statuses/${enc(id)}`, body);
         return changed("issue_catalog_admin", action, fromList(before, id), after);
@@ -1094,7 +1487,10 @@ const issueCatalogTool = {
       case "workflows_list":
         return read("issue_catalog_admin", await call("GET", "/api/issue-workflows"));
       case "workflow_get":
-        return read("issue_catalog_admin", await call("GET", `/api/issue-workflows/${enc(workflowId())}`));
+        return read(
+          "issue_catalog_admin",
+          await call("GET", `/api/issue-workflows/${enc(workflowId())}`),
+        );
       case "workflow_create": {
         const body = pick(a, ["name", "description", "steps"]);
         body.name = need(a, "name");
@@ -1103,7 +1499,10 @@ const issueCatalogTool = {
       }
       case "workflow_update": {
         const id = workflowId();
-        const body = requireSome(pick(a, ["name", "description", "steps", "status_mapping", "dry_run"]), "at least one workflow field");
+        const body = requireSome(
+          pick(a, ["name", "description", "steps", "status_mapping", "dry_run"]),
+          "at least one workflow field",
+        );
         const before = await prior(`/api/issue-workflows/${enc(id)}`);
         const after = await call("PATCH", `/api/issue-workflows/${enc(id)}`, body);
         return changed("issue_catalog_admin", action, before, after);
@@ -1119,11 +1518,25 @@ const issueCatalogTool = {
         const statusKey = need(a, "status_key");
         const body = requireSome(pick(a, WORKFLOW_HANDOFF_FIELDS), "at least one handoff field");
         const before = await prior(`/api/issue-workflows/${enc(id)}`);
-        const after = await call("PUT", `/api/issue-workflows/${enc(id)}/handoffs/${enc(statusKey)}`, body);
+        const after = await call(
+          "PUT",
+          `/api/issue-workflows/${enc(id)}/handoffs/${enc(statusKey)}`,
+          body,
+        );
         return changed("issue_catalog_admin", action, before, after);
       }
     }
   },
 };
 
-export const ADMIN_TOOLS = [workspaceTool, agentsTool, squadsTool, runtimesTool, tiersTool, autopilotsTool, mcpServersTool, projectsTool, issueCatalogTool];
+export const ADMIN_TOOLS = [
+  workspaceTool,
+  agentsTool,
+  squadsTool,
+  runtimesTool,
+  tiersTool,
+  autopilotsTool,
+  mcpServersTool,
+  projectsTool,
+  issueCatalogTool,
+];

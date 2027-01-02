@@ -5,11 +5,20 @@ import assert from "node:assert/strict";
 import http from "node:http";
 
 const calls = [];
-let reply = (req) => ({ status: 200, body: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }] });
+let reply = (req) => ({
+  status: 200,
+  body: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }],
+});
 const fake = http.createServer(async (req, res) => {
   let raw = "";
   for await (const c of req) raw += c;
-  calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, ws: req.headers["x-workspace-id"], body: raw ? JSON.parse(raw) : undefined });
+  calls.push({
+    method: req.method,
+    url: req.url,
+    auth: req.headers.authorization,
+    ws: req.headers["x-workspace-id"],
+    body: raw ? JSON.parse(raw) : undefined,
+  });
   const r = reply(req);
   if (r.status === 204) {
     res.writeHead(204).end();
@@ -29,7 +38,12 @@ const tool = (n) => c.CONTEXT_TOOLS.find((t) => t.def.name === n);
 test("context writes use only the mag_ agent token", async () => {
   calls.length = 0;
   reply = () => ({ status: 200, body: { id: "s1", scope_type: "issue", scope_id: "i1" } });
-  await tool("context_summary_put").run({ scope_id: "i1", summary_md: "md", watermark_at: "2026-01-01T00:00:00Z", model: "m" });
+  await tool("context_summary_put").run({
+    scope_id: "i1",
+    summary_md: "md",
+    watermark_at: "2026-01-01T00:00:00Z",
+    model: "m",
+  });
   reply = () => ({ status: 204 });
   const del = await tool("context_summary_delete").run({ scope_id: "i1" });
   assert.deepEqual(del, { ok: true });
@@ -48,7 +62,10 @@ test("context reads use the owner PAT", async () => {
   assert.equal(calls[0].auth, "Bearer mul_owner_pat");
   assert.deepEqual(empty, { candidates: [], total: 0 });
 
-  reply = () => ({ status: 200, body: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }] });
+  reply = () => ({
+    status: 200,
+    body: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }],
+  });
   const nonEmpty = await tool("context_summary_candidates").run({});
   assert.deepEqual(nonEmpty, {
     candidates: [{ issue_id: "i1", total_comments: 8, new_comments: 2, new_chars: 12000 }],

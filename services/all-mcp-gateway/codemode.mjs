@@ -17,7 +17,10 @@ function acquireSlot() {
   return new Promise((resolve) => {
     if (activeWorkers < MAX_WORKERS) {
       activeWorkers++;
-      resolve(() => { activeWorkers--; drainWaiters(); });
+      resolve(() => {
+        activeWorkers--;
+        drainWaiters();
+      });
       return;
     }
     waiters.push(resolve);
@@ -27,7 +30,10 @@ function drainWaiters() {
   while (waiters.length > 0 && activeWorkers < MAX_WORKERS) {
     activeWorkers++;
     const resolve = waiters.shift();
-    resolve(() => { activeWorkers--; drainWaiters(); });
+    resolve(() => {
+      activeWorkers--;
+      drainWaiters();
+    });
   }
 }
 
@@ -38,7 +44,9 @@ export function makeAcquireWorker() {
       throw new Error("worker cap reached (max 8)");
     }
     activeWorkers++;
-    return () => { activeWorkers--; };
+    return () => {
+      activeWorkers--;
+    };
   };
 }
 
@@ -74,7 +82,10 @@ export function truncateOutput(items, capChars = OUTPUT_CAP_CHARS) {
     if (truncated) break;
     if (!item || typeof item !== "object") continue;
     const remaining = capChars - total;
-    if (remaining <= 0) { pushNote(); break; }
+    if (remaining <= 0) {
+      pushNote();
+      break;
+    }
     if (item.type === "text") {
       const text = String(item.text ?? "");
       if (text.length > remaining) {
@@ -117,7 +128,8 @@ export function truncateValue(value, capChars = OUTPUT_CAP_CHARS) {
   if (typeof json !== "string") return value;
   if (json.length <= capChars) return value;
   if (capChars <= 0) return "";
-  let text = json.slice(0, Math.max(0, capChars - VALUE_TRUNCATION_NOTE.length)) + VALUE_TRUNCATION_NOTE;
+  let text =
+    json.slice(0, Math.max(0, capChars - VALUE_TRUNCATION_NOTE.length)) + VALUE_TRUNCATION_NOTE;
   // Account for JSON escaping of the returned string so its encoding fits.
   while (text.length > 0 && JSON.stringify(text).length > capChars) {
     const over = JSON.stringify(text).length - capChars;
@@ -149,12 +161,18 @@ export function capResult(result, capChars = OUTPUT_CAP_CHARS) {
   const capped = { ...result };
 
   if (Array.isArray(capped.calls)) {
-    capped.calls = capCalls(capped.calls, MAX_CALLS, Math.max(256, Math.min(MAX_CALL_LOG_CHARS, Math.floor(capChars / 4))));
+    capped.calls = capCalls(
+      capped.calls,
+      MAX_CALLS,
+      Math.max(256, Math.min(MAX_CALL_LOG_CHARS, Math.floor(capChars / 4))),
+    );
   }
   if (capped.error && typeof capped.error === "object") {
     capped.error = { ...capped.error };
-    if (typeof capped.error.message === "string") capped.error.message = hardCapString(capped.error.message, 2048);
-    if (typeof capped.error.stack === "string") capped.error.stack = hardCapString(capped.error.stack, 4096);
+    if (typeof capped.error.message === "string")
+      capped.error.message = hardCapString(capped.error.message, 2048);
+    if (typeof capped.error.stack === "string")
+      capped.error.stack = hardCapString(capped.error.stack, 4096);
   }
 
   // storeWrites must round-trip intact, so an oversized set is dropped, not cut.
@@ -164,7 +182,8 @@ export function capResult(result, capChars = OUTPUT_CAP_CHARS) {
     capped.storeWritesDropped = `store writes exceeded ${storeCap} chars and were not returned; store only small state`;
   }
 
-  const hasValue = Object.prototype.hasOwnProperty.call(result, "value") && result.value !== undefined;
+  const hasValue =
+    Object.prototype.hasOwnProperty.call(result, "value") && result.value !== undefined;
   if (hasValue) {
     capped.value = truncateValue(result.value, Math.max(0, Math.floor(capChars * 0.35)));
   }
@@ -185,7 +204,11 @@ export function capResult(result, capChars = OUTPUT_CAP_CHARS) {
         trimmed = true;
         break;
       }
-      if (item && item.type === "image") { capped.output.splice(i, 1); trimmed = true; break; }
+      if (item && item.type === "image") {
+        capped.output.splice(i, 1);
+        trimmed = true;
+        break;
+      }
     }
     if (trimmed) continue;
     if (typeof capped.value === "string" && capped.value.length > 0) {

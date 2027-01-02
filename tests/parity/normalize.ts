@@ -82,7 +82,9 @@ export function diffNormalized(a: unknown, b: unknown, path = "$", out: Diff[] =
       out.push({ path, a: `[len ${a.length}]`, b: `[len ${b.length}]` });
       return out;
     }
-    a.forEach((x, i) => diffNormalized(x, (b as unknown[])[i], `${path}[${i}]`, out));
+    a.forEach((x, i) => {
+      diffNormalized(x, (b as unknown[])[i], `${path}[${i}]`, out);
+    });
     return out;
   }
   if (typeof a === "object" && typeof b === "object") {

@@ -142,7 +142,7 @@ if command -v podman >/dev/null 2>&1; then
     [ "${#TAGS[@]}" -gt 2 ] || { log "$repo: ${#TAGS[@]} tags, keep all"; continue; }
     KEEP=("${TAGS[0]}" "${TAGS[1]}")
     for t in "${TAGS[@]:2}"; do
-      if printf '%s\n' "$IN_USE" | grep -qxF "$repo:$t"; then log "$repo:$t in use by a running container, keep"; continue; fi
+      if grep -qxF "$repo:$t" <<< "$IN_USE"; then log "$repo:$t in use by a running container, keep"; continue; fi
       if [ "$MODE" = "apply" ]; then
         podman rmi "$repo:$t" >/dev/null 2>&1 && log "removed old staged tag $repo:$t" || log "keep $repo:$t (rmi failed, likely shared layers in use)"
       else

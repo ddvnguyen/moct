@@ -10,7 +10,12 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sendJson } from "./responses.js";
-import { TeamRoomStore, type OperationRecord, type SessionRunRow, type SummaryRow } from "../../team-room/store.js";
+import {
+  TeamRoomStore,
+  type OperationRecord,
+  type SessionRunRow,
+  type SummaryRow,
+} from "../../team-room/store.js";
 import { SCHEMA_VERSION } from "../../store/schema.js";
 import { routeMemory } from "./team-memory.js";
 import { sendTeamUnauthorized, type TeamTokenRegistry } from "./team-auth.js";
@@ -102,7 +107,9 @@ function parseSessionRun(body: unknown): SessionRunRow {
   return {
     sessionId: requireString(body["sessionId"], "sessionId"),
     memberId: requireString(body["memberId"], "memberId"),
-    ...(typeof body["parentSessionId"] === "string" ? { parentSessionId: body["parentSessionId"] } : {}),
+    ...(typeof body["parentSessionId"] === "string"
+      ? { parentSessionId: body["parentSessionId"] }
+      : {}),
     threadRefs: threadRefs as string[],
     startedAt: requireString(body["startedAt"], "startedAt"),
     ...(typeof body["endedAt"] === "string" ? { endedAt: body["endedAt"] } : {}),
@@ -116,7 +123,9 @@ function parseSessionRun(body: unknown): SessionRunRow {
       provider: requireString(model["provider"], "model.provider"),
       model: requireString(model["model"], "model.model"),
     },
-    ...(typeof body["lastAssistantAt"] === "string" ? { lastAssistantAt: body["lastAssistantAt"] } : {}),
+    ...(typeof body["lastAssistantAt"] === "string"
+      ? { lastAssistantAt: body["lastAssistantAt"] }
+      : {}),
     state,
   };
 }
@@ -191,7 +200,10 @@ async function dispatch(
 
   if (path === "/backup") {
     if (method !== "POST") return methodNotAllowed(res);
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\.\d+Z$/, "Z");
     const file = await team.backup(stamp);
     return sendJson(res, 201, { ok: true, path: file });
   }
@@ -246,7 +258,10 @@ async function dispatch(
     return sendJson(res, 200, { ok: true, ...result });
   }
 
-  if (await routeMemory(req, res, team.memory, teamTokens, url, path, method, () => readJsonBody(req))) return;
+  if (
+    await routeMemory(req, res, team.memory, teamTokens, url, path, method, () => readJsonBody(req))
+  )
+    return;
 
   if (path.startsWith("/thread-summaries/")) {
     const threadRef = decodeURIComponent(path.slice("/thread-summaries/".length));
@@ -269,7 +284,11 @@ function methodNotAllowed(res: ServerResponse): void {
   sendJson(res, 405, { ok: false, error: "method not allowed" });
 }
 
-async function postOperation(req: IncomingMessage, res: ServerResponse, team: TeamRoomStore): Promise<void> {
+async function postOperation(
+  req: IncomingMessage,
+  res: ServerResponse,
+  team: TeamRoomStore,
+): Promise<void> {
   const { workspaceId, record } = parseOperationBody(await readJsonBody(req));
   const outcome = await team.append(workspaceId, record);
   switch (outcome.status) {
@@ -278,7 +297,11 @@ async function postOperation(req: IncomingMessage, res: ServerResponse, team: Te
     case "replayed":
       return sendJson(res, 200, { workspaceId, record });
     case "sequence-conflict":
-      return sendJson(res, 409, { ok: false, code: "SEQUENCE_CONFLICT", error: "sequence already stored" });
+      return sendJson(res, 409, {
+        ok: false,
+        code: "SEQUENCE_CONFLICT",
+        error: "sequence already stored",
+      });
     case "operation-id-conflict":
       return sendJson(res, 409, {
         ok: false,
@@ -288,7 +311,11 @@ async function postOperation(req: IncomingMessage, res: ServerResponse, team: Te
   }
 }
 
-async function getOperations(res: ServerResponse, team: TeamRoomStore, query: URLSearchParams): Promise<void> {
+async function getOperations(
+  res: ServerResponse,
+  team: TeamRoomStore,
+  query: URLSearchParams,
+): Promise<void> {
   const workspaceId = requireString(query.get("workspaceId"), "workspaceId");
   const afterSequence = queryInt(query, "afterSequence", 0);
   const limit = Math.min(queryInt(query, "limit", DEFAULT_PAGE) || DEFAULT_PAGE, MAX_PAGE);
@@ -332,10 +359,14 @@ async function streamOperations(
       let page = await team.page(workspaceId, cursor, MAX_PAGE);
       while (page.operations.length > 0 && !closed) {
         for (const record of page.operations) {
-          res.write(`id: ${record.sequence}\nevent: operation\ndata: ${JSON.stringify(record)}\n\n`);
+          res.write(
+            `id: ${record.sequence}\nevent: operation\ndata: ${JSON.stringify(record)}\n\n`,
+          );
           cursor = record.sequence;
         }
-        page = page.hasMore ? await team.page(workspaceId, cursor, MAX_PAGE) : { operations: [], hasMore: false };
+        page = page.hasMore
+          ? await team.page(workspaceId, cursor, MAX_PAGE)
+          : { operations: [], hasMore: false };
       }
     } catch {
       res.write("event: error\ndata: {}\n\n");
@@ -345,14 +376,20 @@ async function streamOperations(
   await tick();
 }
 
-async function getSessionRuns(res: ServerResponse, team: TeamRoomStore, query: URLSearchParams): Promise<void> {
+async function getSessionRuns(
+  res: ServerResponse,
+  team: TeamRoomStore,
+  query: URLSearchParams,
+): Promise<void> {
   const memberId = query.get("memberId");
   const threadRef = query.get("threadRef");
   if ((memberId === null) === (threadRef === null)) {
     throw new BadRequest("pass exactly one of memberId or threadRef");
   }
   const runs =
-    memberId !== null ? await team.sessionRunsForMember(memberId) : await team.sessionRunsForThread(threadRef as string);
+    memberId !== null
+      ? await team.sessionRunsForMember(memberId)
+      : await team.sessionRunsForThread(threadRef as string);
   return sendJson(res, 200, { runs });
 }
 
@@ -367,7 +404,11 @@ function isoInstant(value: string | null, field: string): string | undefined {
   return value;
 }
 
-async function getUsage(res: ServerResponse, team: TeamRoomStore, query: URLSearchParams): Promise<void> {
+async function getUsage(
+  res: ServerResponse,
+  team: TeamRoomStore,
+  query: URLSearchParams,
+): Promise<void> {
   const workspaceId = requireString(query.get("workspaceId"), "workspaceId");
   const groupBy = query.get("groupBy") ?? "member";
   if (!(USAGE_GROUPS as readonly string[]).includes(groupBy)) {
@@ -386,18 +427,30 @@ async function getUsage(res: ServerResponse, team: TeamRoomStore, query: URLSear
   return sendJson(res, 200, { workspaceId, groupBy, rows });
 }
 
-async function getBindings(res: ServerResponse, team: TeamRoomStore, query: URLSearchParams): Promise<void> {
+async function getBindings(
+  res: ServerResponse,
+  team: TeamRoomStore,
+  query: URLSearchParams,
+): Promise<void> {
   const workspaceId = requireString(query.get("workspaceId"), "workspaceId");
   const memberId = query.get("memberId");
   const threadRef = query.get("threadRef");
   if ((memberId === null) === (threadRef === null)) {
     throw new BadRequest("pass exactly one of memberId or threadRef");
   }
-  const bindings = await team.bindings(workspaceId, threadRef !== null ? { threadRef } : { memberId: memberId as string });
+  const bindings = await team.bindings(
+    workspaceId,
+    threadRef !== null ? { threadRef } : { memberId: memberId as string },
+  );
   return sendJson(res, 200, { workspaceId, bindings });
 }
 
-async function putSummary(req: IncomingMessage, res: ServerResponse, team: TeamRoomStore, threadRef: string): Promise<void> {
+async function putSummary(
+  req: IncomingMessage,
+  res: ServerResponse,
+  team: TeamRoomStore,
+  threadRef: string,
+): Promise<void> {
   const summary = parseSummary(threadRef, await readJsonBody(req));
   const outcome = await team.putSummary(summary);
   switch (outcome.status) {
@@ -406,8 +459,17 @@ async function putSummary(req: IncomingMessage, res: ServerResponse, team: TeamR
     case "replayed":
       return sendJson(res, 200, summary);
     case "generation-stale":
-      return sendJson(res, 409, { ok: false, code: "GENERATION_STALE", latest: outcome.latest, error: "generation is older than the latest" });
+      return sendJson(res, 409, {
+        ok: false,
+        code: "GENERATION_STALE",
+        latest: outcome.latest,
+        error: "generation is older than the latest",
+      });
     case "generation-conflict":
-      return sendJson(res, 409, { ok: false, code: "GENERATION_CONFLICT", error: "generation already stored with different content" });
+      return sendJson(res, 409, {
+        ok: false,
+        code: "GENERATION_CONFLICT",
+        error: "generation already stored with different content",
+      });
   }
 }

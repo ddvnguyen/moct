@@ -16,7 +16,10 @@ export interface SecretRule {
 
 export const SECRET_RULES: readonly SecretRule[] = [
   { name: "openai-style-key", pattern: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}/ },
-  { name: "github-token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/ },
+  {
+    name: "github-token",
+    pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/,
+  },
   { name: "aws-access-key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { name: "slack-token", pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/ },
   { name: "google-api-key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
@@ -24,7 +27,8 @@ export const SECRET_RULES: readonly SecretRule[] = [
   { name: "bearer-token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i },
   {
     name: "assigned-credential",
-    pattern: /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[^\s"']{8,}/i,
+    pattern:
+      /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[^\s"']{8,}/i,
   },
 ];
 
@@ -37,7 +41,8 @@ function highEntropyRun(text: string): boolean {
   if (/\b[0-9a-f]{64,}\b/i.test(text)) return true;
   for (const match of text.matchAll(/[A-Za-z0-9+/_-]{32,}={0,2}/g)) {
     const run = match[0];
-    if (/[a-z]/.test(run) && /[A-Z]/.test(run) && /[0-9]/.test(run) && !/^[0-9a-f-]+$/i.test(run)) return true;
+    if (/[a-z]/.test(run) && /[A-Z]/.test(run) && /[0-9]/.test(run) && !/^[0-9a-f-]+$/i.test(run))
+      return true;
   }
   return false;
 }

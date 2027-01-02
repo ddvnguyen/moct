@@ -12,7 +12,12 @@ import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import type { TeamDb } from "../store/team-db.js";
 import { utcnowIso } from "../domain/models.js";
-import { PROJECTION_META_KEY, backfillSummaryProjection, projectOperation, type PageReader } from "./projection.js";
+import {
+  PROJECTION_META_KEY,
+  backfillSummaryProjection,
+  projectOperation,
+  type PageReader,
+} from "./projection.js";
 import { TeamMemoryStore } from "./memory.js";
 import { PresenceService } from "./presence.js";
 
@@ -107,7 +112,9 @@ export function canonicalJson(value: unknown): string {
   if (value !== null && typeof value === "object") {
     const entries = Object.keys(value as Record<string, unknown>)
       .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`);
+      .map(
+        (key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`,
+      );
     return `{${entries.join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
@@ -135,10 +142,14 @@ export class TeamRoomStore {
     this.memory = new TeamMemoryStore(db, now);
     this.presence = new PresenceService(db, now);
   }
-  async recordHeartbeat(input: Parameters<PresenceService["recordHeartbeat"]>[0]): ReturnType<PresenceService["recordHeartbeat"]> {
+  async recordHeartbeat(
+    input: Parameters<PresenceService["recordHeartbeat"]>[0],
+  ): ReturnType<PresenceService["recordHeartbeat"]> {
     return this.presence.recordHeartbeat(input);
   }
-  async getOwnerPresence(input: Parameters<PresenceService["getOwnerPresence"]>[0]): ReturnType<PresenceService["getOwnerPresence"]> {
+  async getOwnerPresence(
+    input: Parameters<PresenceService["getOwnerPresence"]>[0],
+  ): ReturnType<PresenceService["getOwnerPresence"]> {
     return this.presence.getOwnerPresence(input);
   }
 
@@ -195,7 +206,9 @@ export class TeamRoomStore {
     return this.db.transaction(async () => {
       const done = await this.db.get("SELECT value FROM meta WHERE key = ?", PROJECTION_META_KEY);
       if (done !== undefined) return { projected: 0, skipped: true };
-      const workspaces = await this.db.all("SELECT DISTINCT workspace_id FROM team_operations ORDER BY workspace_id");
+      const workspaces = await this.db.all(
+        "SELECT DISTINCT workspace_id FROM team_operations ORDER BY workspace_id",
+      );
       let projected = 0;
       for (const row of workspaces) {
         const workspaceId = String(row["workspace_id"]);
@@ -211,19 +224,24 @@ export class TeamRoomStore {
           after = last.sequence;
         }
       }
-      await this.db.run("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", PROJECTION_META_KEY, utcnowIso());
+      await this.db.run(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+        PROJECTION_META_KEY,
+        utcnowIso(),
+      );
       return { projected, skipped: false };
     });
   }
 
   /**
    * One-time fold of thread summaries stored before the projection existed. This is a
- * second pass with its own marker, because the v7 marker is already set in every live
- * database: reusing it would silently skip this fold and leave committed summaries
- * unread.
+   * second pass with its own marker, because the v7 marker is already set in every live
+   * database: reusing it would silently skip this fold and leave committed summaries
+   * unread.
    */
   async backfillThreadSummaries(): Promise<{ projected: number; skipped: boolean }> {
-    const page: PageReader = (workspaceId, afterSequence) => this.page(workspaceId, afterSequence, MAX_BACKFILL_PAGE);
+    const page: PageReader = (workspaceId, afterSequence) =>
+      this.page(workspaceId, afterSequence, MAX_BACKFILL_PAGE);
     return backfillSummaryProjection(this.db, page);
   }
   /**
@@ -295,7 +313,10 @@ export class TeamRoomStore {
   }
 
   /** Current Thread -> Session and Thread -> slot bindings, for one Thread or one Member. */
-  async bindings(workspaceId: string, by: { threadRef: string } | { memberId: string }): Promise<BindingRecord[]> {
+  async bindings(
+    workspaceId: string,
+    by: { threadRef: string } | { memberId: string },
+  ): Promise<BindingRecord[]> {
     const rows =
       "threadRef" in by
         ? await this.db.all(
@@ -455,7 +476,9 @@ function toSessionRun(row: Record<string, unknown>): SessionRunRow {
   return {
     sessionId: String(row["session_id"]),
     memberId: String(row["member_id"]),
-    ...(row["parent_session_id"] != null ? { parentSessionId: String(row["parent_session_id"]) } : {}),
+    ...(row["parent_session_id"] != null
+      ? { parentSessionId: String(row["parent_session_id"]) }
+      : {}),
     threadRefs: JSON.parse(String(row["thread_refs_json"])) as string[],
     startedAt: String(row["started_at"]),
     ...(row["ended_at"] != null ? { endedAt: String(row["ended_at"]) } : {}),

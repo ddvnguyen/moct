@@ -21,7 +21,10 @@ function expandEnv(value, absent) {
   if (typeof value === "string") {
     return value.replace(/\$\{([^}]+)\}/g, (_, name) => {
       const resolved = process.env[name];
-      if (!resolved) { absent.add(name); return ""; }
+      if (!resolved) {
+        absent.add(name);
+        return "";
+      }
       return resolved;
     });
   }
@@ -60,7 +63,8 @@ export function loadConfig(filePath = DEFAULT_CONFIG_PATH) {
     throw new Error(`invalid JSON in ${filePath}: ${err.message}`);
   }
   if (!parsed || typeof parsed !== "object") throw new Error(`invalid config in ${filePath}`);
-  const servers = (parsed.mcpServers && typeof parsed.mcpServers === "object") ? parsed.mcpServers : {};
+  const servers =
+    parsed.mcpServers && typeof parsed.mcpServers === "object" ? parsed.mcpServers : {};
   const expanded = {};
   const absentByNs = {};
   for (const [ns, entry] of Object.entries(servers)) {
@@ -79,12 +83,18 @@ export function getConfig() {
 
 export function onConfigChange(cb) {
   listeners.push(cb);
-  return () => { listeners = listeners.filter((l) => l !== cb); };
+  return () => {
+    listeners = listeners.filter((l) => l !== cb);
+  };
 }
 
 function notify() {
   for (const cb of listeners) {
-    try { cb(current); } catch (err) { console.error("config listener error:", err?.message || err); }
+    try {
+      cb(current);
+    } catch (err) {
+      console.error("config listener error:", err?.message || err);
+    }
   }
 }
 
@@ -95,7 +105,12 @@ export function watchConfig(filePath = DEFAULT_CONFIG_PATH) {
       if (filename && path.basename(filePath) !== filename) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        try { loadConfig(filePath); notify(); } catch (err) { console.error("config reload failed:", err?.message || err); }
+        try {
+          loadConfig(filePath);
+          notify();
+        } catch (err) {
+          console.error("config reload failed:", err?.message || err);
+        }
       }, RELOAD_DEBOUNCE_MS);
     });
   } catch {
@@ -104,6 +119,12 @@ export function watchConfig(filePath = DEFAULT_CONFIG_PATH) {
 }
 
 export function stopWatch() {
-  if (watcher) { watcher.close(); watcher = null; }
-  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+  if (watcher) {
+    watcher.close();
+    watcher = null;
+  }
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
 }

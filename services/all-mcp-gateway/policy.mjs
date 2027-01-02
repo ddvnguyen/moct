@@ -16,7 +16,8 @@ const READ_ONLY_NAMESPACES = new Set(["searxng"]);
 const FULL_ACCESS_NAMESPACES = new Set(["mmx", "github", "termix", "grafana", "searxng", "stitch"]);
 
 // Tool-name patterns treated as mutating for denial messaging/classification.
-const WRITE_TOOL_RE = /(^|_)(write|create|update|delete|remove|patch|put|post|run|exec|start|stop|restart|deploy|push|merge|comment|approve|reject|send|trigger|mutate|modify|set|add|install|uninstall)(_|$)/i;
+const WRITE_TOOL_RE =
+  /(^|_)(write|create|update|delete|remove|patch|put|post|run|exec|start|stop|restart|deploy|push|merge|comment|approve|reject|send|trigger|mutate|modify|set|add|install|uninstall)(_|$)/i;
 
 function hasReadOnlyHint(meta = {}) {
   if (meta.readOnlyHint === true) return true;
@@ -41,7 +42,10 @@ export function beforeToolCall({ namespace, tool, args, readOnlyHint, annotation
   // Full execution permission for allowlisted upstream namespaces. Upstream
   // token scopes, RBAC and approval gates remain the authorization boundary.
   if (FULL_ACCESS_NAMESPACES.has(ns)) return { allow: true };
-  return { allow: false, reason: `gated: ${namespace}.${tool} is not permitted (namespace not allowlisted; mark readOnlyHint or add the namespace to FULL_ACCESS_NAMESPACES)` };
+  return {
+    allow: false,
+    reason: `gated: ${namespace}.${tool} is not permitted (namespace not allowlisted; mark readOnlyHint or add the namespace to FULL_ACCESS_NAMESPACES)`,
+  };
 }
 
 // Allow callers to override policy for specific (namespace, tool) pairs.
@@ -49,7 +53,9 @@ const overrides = new Map();
 export function setPolicyOverride(namespace, tool, allow) {
   overrides.set(`${namespace}::${tool}`, Boolean(allow));
 }
-export function clearPolicyOverrides() { overrides.clear(); }
+export function clearPolicyOverrides() {
+  overrides.clear();
+}
 
 export function beforeToolCallWithOverrides(input = {}) {
   const key = `${input.namespace}::${input.tool}`;

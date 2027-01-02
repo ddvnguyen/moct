@@ -251,7 +251,8 @@ async function main(): Promise<void> {
   const sweepMemory = (): void => {
     team.memory.sweep().then(
       (expired) => {
-        if (expired > 0) console.error(`fleet-backend: memory sweep expired ${expired} idle entries`);
+        if (expired > 0)
+          console.error(`fleet-backend: memory sweep expired ${expired} idle entries`);
       },
       (exc: unknown) => console.error(`fleet-backend: memory sweep failed: ${String(exc)}`),
     );
