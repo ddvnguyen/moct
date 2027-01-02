@@ -36,6 +36,42 @@ export interface OwnerPresenceInput {
 
 const OWNER_EXPIRY_MS = 150_000;
 
+interface OwnerBeatRow {
+  surface: string;
+  last_beat_at: string;
+}
+
+interface OwnerPresenceSummary {
+  online: boolean;
+  lastBeat: string | null;
+  surfaces: string[];
+}
+
+function summarizeOwnerBeats(rows: readonly OwnerBeatRow[], now: Date): OwnerPresenceSummary {
+  const cutoffMs = now.getTime() - OWNER_EXPIRY_MS;
+  let lastBeat: string | null = null;
+  const surfaceSet = new Set<string>();
+  let online = false;
+
+  for (const row of rows) {
+    const beat = row.last_beat_at;
+    if (lastBeat === null || beat > lastBeat) {
+      lastBeat = beat;
+    }
+    const t = new Date(beat).getTime();
+    if (!Number.isNaN(t) && t >= cutoffMs) {
+      online = true;
+      surfaceSet.add(row.surface);
+    }
+  }
+
+  return {
+    online,
+    lastBeat,
+    surfaces: online ? [...surfaceSet].sort() : [],
+  };
+}
+
 function toDate(value: unknown, fallback: () => Date): Date {
   if (value instanceof Date) return new Date(value.getTime());
   if (typeof value === "string") {
@@ -71,20 +107,14 @@ export class PresenceService {
     const isOwner = Boolean(input.isOwner);
     const now = this.clock(input.now);
     const nowIso = iso(now);
-    const cutoffMs = now.getTime() - OWNER_EXPIRY_MS;
 
     return this.db.transaction(async () => {
-      let beforeOnline = false;
-      if (isOwner) {
-        const rows = await this.db.all(
-          "SELECT last_beat_at FROM member_presence WHERE workspace_id = ? AND is_owner = 1",
-          workspaceId,
-        );
-        beforeOnline = rows.some((row) => {
-          const t = new Date(String(row["last_beat_at"])).getTime();
-          return !Number.isNaN(t) && t >= cutoffMs;
-        });
-      }
+      const existingRows = isOwner
+        ? await this.db.all(
+            "SELECT actor_ref, client_id, surface, last_beat_at FROM member_presence WHERE workspace_id = ? AND is_owner = 1",
+            workspaceId,
+          )
+        : [];
 
       await this.db.run(
         `INSERT INTO member_presence (workspace_id, actor_ref, client_id, is_owner, surface, last_beat_at)
@@ -101,65 +131,112 @@ export class PresenceService {
         nowIso,
       );
 
-      if (isOwner) {
-        const afterOnline = await this.isOwnerOnline(workspaceId, now);
-        if (!beforeOnline && afterOnline) {
-          const surfaces = await this.onlineSurfaces(workspaceId, now);
+      if (!isOwner) {
+        return this.derivePresenceInTx(workspaceId, now);
+      }
+
+      const beforeBeats: OwnerBeatRow[] = existingRows.map((row) => ({
+        surface: String(row["surface"]),
+        last_beat_at: String(row["last_beat_at"]),
+      }));
+      const before = summarizeOwnerBeats(beforeBeats, now);
+
+      const afterBeats: OwnerBeatRow[] = [];
+      let replaced = false;
+      for (const row of existingRows) {
+        if (String(row["actor_ref"]) === actorRef && String(row["client_id"]) === clientId) {
+          afterBeats.push({ surface, last_beat_at: nowIso });
+          replaced = true;
+        } else {
+          afterBeats.push({
+            surface: String(row["surface"]),
+            last_beat_at: String(row["last_beat_at"]),
+          });
+        }
+      }
+      if (!replaced) {
+        afterBeats.push({ surface, last_beat_at: nowIso });
+      }
+      const after = summarizeOwnerBeats(afterBeats, now);
+
+      let since: string | null = null;
+      if (!before.online && after.online) {
+        await this.db.run(
+          "INSERT INTO member_presence_event (workspace_id, state, occurred_at, surfaces_json) VALUES (?, ?, ?, ?)",
+          workspaceId,
+          "online",
+          nowIso,
+          JSON.stringify(after.surfaces),
+        );
+        since = nowIso;
+      } else if (after.online) {
+        const ev = await this.latestEvent(workspaceId, "online");
+        since = ev ? ev.occurred_at : after.lastBeat;
+      } else {
+        const lastEv = await this.latestEvent(workspaceId);
+        if (lastEv && lastEv.state === "online") {
           await this.db.run(
             "INSERT INTO member_presence_event (workspace_id, state, occurred_at, surfaces_json) VALUES (?, ?, ?, ?)",
             workspaceId,
-            "online",
+            "offline",
             nowIso,
-            JSON.stringify(surfaces),
+            JSON.stringify([]),
           );
+          since = nowIso;
+        } else {
+          since = lastEv ? lastEv.occurred_at : null;
         }
       }
 
-      return this.derivePresence(workspaceId, now);
+      return {
+        state: after.online ? "online" : "offline",
+        since,
+        last_beat_at: after.lastBeat,
+        surfaces: after.surfaces,
+      };
     });
   }
 
   async getOwnerPresence(input: OwnerPresenceInput): Promise<PresenceResult> {
     const workspaceId = String(input.workspaceId);
     const now = this.clock(input.now);
-    return this.db.transaction(async () => this.derivePresence(workspaceId, now));
+
+    const summary = summarizeOwnerBeats(await this.readOwnerBeats(workspaceId), now);
+    if (summary.online) {
+      const ev = await this.latestEvent(workspaceId, "online");
+      return {
+        state: "online",
+        since: ev ? ev.occurred_at : summary.lastBeat,
+        last_beat_at: summary.lastBeat,
+        surfaces: summary.surfaces,
+      };
+    }
+
+    const lastEv = await this.latestEvent(workspaceId);
+    if (lastEv && lastEv.state === "online") {
+      // Escalate only for a suspected online -> offline transition and double-check
+      // inside the write lock so concurrent readers never duplicate offline events
+      // and concurrent heartbeats win cleanly.
+      return this.db.transaction(async () => this.derivePresenceInTx(workspaceId, now));
+    }
+
+    return {
+      state: "offline",
+      since: lastEv ? lastEv.occurred_at : null,
+      last_beat_at: summary.lastBeat,
+      surfaces: [],
+    };
   }
 
-  private async isOwnerOnline(workspaceId: string, now: Date): Promise<boolean> {
-    const rows = await this.db.all(
-      "SELECT last_beat_at FROM member_presence WHERE workspace_id = ? AND is_owner = 1",
-      workspaceId,
-    );
-    const cutoffMs = now.getTime() - OWNER_EXPIRY_MS;
-    return rows.some((row) => {
-      const t = new Date(String(row["last_beat_at"])).getTime();
-      return !Number.isNaN(t) && t >= cutoffMs;
-    });
-  }
-
-  private async onlineSurfaces(workspaceId: string, now: Date): Promise<string[]> {
+  private async readOwnerBeats(workspaceId: string): Promise<OwnerBeatRow[]> {
     const rows = await this.db.all(
       "SELECT surface, last_beat_at FROM member_presence WHERE workspace_id = ? AND is_owner = 1",
       workspaceId,
     );
-    const cutoffMs = now.getTime() - OWNER_EXPIRY_MS;
-    const surfaces = new Set<string>();
-    for (const row of rows) {
-      const t = new Date(String(row["last_beat_at"])).getTime();
-      if (!Number.isNaN(t) && t >= cutoffMs) {
-        surfaces.add(String(row["surface"]));
-      }
-    }
-    return [...surfaces].sort();
-  }
-
-  private async latestOwnerBeat(workspaceId: string): Promise<string | null> {
-    const row = await this.db.get(
-      "SELECT MAX(last_beat_at) AS last_beat_at FROM member_presence WHERE workspace_id = ? AND is_owner = 1",
-      workspaceId,
-    );
-    const value = row?.["last_beat_at"];
-    return value == null ? null : String(value);
+    return rows.map((row) => ({
+      surface: String(row["surface"]),
+      last_beat_at: String(row["last_beat_at"]),
+    }));
   }
 
   private async latestEvent(
@@ -179,15 +256,13 @@ export class PresenceService {
     };
   }
 
-  private async derivePresence(workspaceId: string, now: Date): Promise<PresenceResult> {
-    const online = await this.isOwnerOnline(workspaceId, now);
-    const lastBeat = await this.latestOwnerBeat(workspaceId);
-    const surfaces = online ? await this.onlineSurfaces(workspaceId, now) : [];
+  private async derivePresenceInTx(workspaceId: string, now: Date): Promise<PresenceResult> {
+    const summary = summarizeOwnerBeats(await this.readOwnerBeats(workspaceId), now);
 
     let since: string | null = null;
-    if (online) {
+    if (summary.online) {
       const ev = await this.latestEvent(workspaceId, "online");
-      since = ev ? ev.occurred_at : lastBeat;
+      since = ev ? ev.occurred_at : summary.lastBeat;
     } else {
       const lastEv = await this.latestEvent(workspaceId);
       if (lastEv && lastEv.state === "online") {
@@ -202,16 +277,15 @@ export class PresenceService {
         );
         since = nowIso;
       } else {
-        const ev = await this.latestEvent(workspaceId, "offline");
-        since = ev ? ev.occurred_at : null;
+        since = lastEv ? lastEv.occurred_at : null;
       }
     }
 
     return {
-      state: online ? "online" : "offline",
+      state: summary.online ? "online" : "offline",
       since,
-      last_beat_at: lastBeat,
-      surfaces,
+      last_beat_at: summary.lastBeat,
+      surfaces: summary.surfaces,
     };
   }
 }
