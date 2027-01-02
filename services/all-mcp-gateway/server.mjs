@@ -42,10 +42,28 @@ export function resolveIdentity({
   bearerLabel,
   defaultIdentity,
 } = {}) {
-  const a = normalizeIdentitySlug(argIdentity);
-  if (a) return { slug: a, source: "arg" };
-  const s = normalizeIdentitySlug(storeIdentity);
-  if (s) return { slug: s, source: "store" };
+  if (argIdentity !== undefined && argIdentity !== null && String(argIdentity).trim() !== "") {
+    const a = normalizeIdentitySlug(argIdentity);
+    if (!a) {
+      throw new Error(
+        `invalid identity "${String(argIdentity).trim()}" (must match ${IDENTITY_SLUG_RE})`,
+      );
+    }
+    return { slug: a, source: "arg" };
+  }
+  if (
+    storeIdentity !== undefined &&
+    storeIdentity !== null &&
+    String(storeIdentity).trim() !== ""
+  ) {
+    const s = normalizeIdentitySlug(storeIdentity);
+    if (!s) {
+      throw new Error(
+        `invalid store identity "${String(storeIdentity).trim()}" (must match ${IDENTITY_SLUG_RE})`,
+      );
+    }
+    return { slug: s, source: "store" };
+  }
   const p = normalizeIdentitySlug(pathIdentity);
   if (p) return { slug: p, source: "path" };
   const b = bearerLabel && bearerLabel !== "anon" ? normalizeIdentitySlug(bearerLabel) : null;
@@ -451,11 +469,31 @@ function createMcpServer({
       const timeoutMs = clampTimeoutMs(args?.timeout_ms, { gate });
       const rt = getRuntime();
       const mappedBearer = via === "bearer" ? rt.clientIdentities?.[actor] || actor : null;
+      const codemodeIdentity = typeof args?.identity === "string" ? args.identity : null;
+      if (codemodeIdentity !== null && codemodeIdentity.trim() !== "") {
+        if (!normalizeIdentitySlug(codemodeIdentity)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  error: {
+                    kind: "invalid_identity",
+                    message: `invalid identity "${codemodeIdentity.trim()}" (must match ${IDENTITY_SLUG_RE})`,
+                  },
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
       let selectedIdentity = null;
       const sb = buildSandbox({
         actor,
         ownerEmail,
-        codemodeIdentity: typeof args?.identity === "string" ? args.identity : null,
+        codemodeIdentity,
         storeIdentity: typeof store?.__identity === "string" ? store.__identity : null,
         pathIdentity,
         bearerLabel: mappedBearer,

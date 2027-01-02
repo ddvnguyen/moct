@@ -365,14 +365,21 @@ const MOCT_TEAM_TOKENS = (() => {
   );
   return map;
 })();
-function moctTeamToken(ws, identityInfo) {
+function moctTeamToken(ws, identityInfo, isLegacyOverride) {
   const slug = identityInfo?.slug ? String(identityInfo.slug).toLowerCase() : "";
-  const isLegacy = !slug || slug === identities.LEGACY_SLUG;
+  const isLegacy =
+    isLegacyOverride !== undefined
+      ? Boolean(isLegacyOverride)
+      : identityInfo?.source === "legacy" ||
+        (slug === identities.LEGACY_SLUG &&
+          !identityInfo?.unknown &&
+          Boolean(identityInfo?.identity));
   const wsId = String(ws?.id || "").toLowerCase();
   const wsSlug = String(ws?.slug || "").toLowerCase();
   const agentId = String(identityInfo?.wsEntry?.agent_id || "").toLowerCase();
-  // Cloud identities must use their own team token — never silently borrow Claude Arc's.
+  // Unbound gateway calls and unknown identities must never borrow Claude Arc's team token.
   if (!isLegacy) {
+    if (!slug || identityInfo?.unknown) return "";
     return (
       (wsId && MOCT_TEAM_TOKENS.get(`${slug}:${wsId}`)) ||
       (wsSlug && MOCT_TEAM_TOKENS.get(`${slug}:${wsSlug}`)) ||
@@ -415,7 +422,9 @@ function moctTransport(workspaceId, expertId, teamToken) {
 let moctHome = null;
 const moctByWs = new Map();
 if (MOCT_ENABLED) {
-  moctHome = new Upstream("moct", () => moctTransport(undefined, undefined, moctTeamToken()));
+  moctHome = new Upstream("moct", () =>
+    moctTransport(undefined, undefined, process.env.MOCT_TEAM_TOKEN || ""),
+  );
   upstreams.push(moctHome);
   if (!process.env.MOCT_TEAM_TOKEN)
     console.error(
@@ -426,11 +435,44 @@ if (MOCT_ENABLED) {
 // The MOCT upstream keyed by (workspace_id, expert_id): legacy home keeps the
 // shared home process; distinct cloud identities and non-home workspaces each
 // get their own isolated lazy process with their own expert_id and team token.
-function moctFor(ws, overrideIdentitySlug = "") {
+// Unbound gateway calls and unknown identities fail closed on writes and get a
+// token-less process on reads (never moctHome / Claude Arc's team token).
+function moctFor(ws, overrideIdentitySlug = "", { isRead = false } = {}) {
   if (!moctHome) return null;
   const id = ws?.id || HOME_WS;
+  const ctx = identities.currentIdentityContext();
   const resolved = identities.resolveActiveIdentity(ws, overrideIdentitySlug);
-  const isLegacy = !resolved.slug || resolved.slug === identities.LEGACY_SLUG;
+  const isExplicitLegacy =
+    resolved.source === "legacy" ||
+    (resolved.slug === identities.LEGACY_SLUG && !resolved.unknown && Boolean(resolved.identity));
+  // Direct (non-gateway) calls with no registry/identity retain legacy home behavior.
+  const isUnboundDirect = !ctx?.viaGateway && !resolved.slug && !resolved.unknown;
+  const isLegacy = isExplicitLegacy || isUnboundDirect;
+
+  if (!isLegacy && (resolved.unknown || !resolved.slug)) {
+    if (!isRead) {
+      const avail = resolved.registered?.join(", ") || "(none)";
+      if (resolved.unknown) {
+        throw new identities.IdentityError(
+          `MOCT memory writes are disabled: unknown cloud identity "${resolved.slug}". Registered identities: ${avail}. Pass a valid \`identity\` argument or call mmx_identity({ action: "use", identity: "<slug>" }).`,
+        );
+      }
+      throw new identities.IdentityError(
+        `MOCT memory writes are disabled: no cloud identity selected (registered: ${avail}). Pass \`identity\` on this call, call mmx_identity({ action: "use", identity: "<slug>" }), or use an identity-bound connector URL (/i/<slug>/mcp). Claude Arc's team token is not used as a fallback.`,
+      );
+    }
+    // Reads stay working with no team token (never moctHome / Claude Arc's token).
+    const roKey = `${id}::readonly::${resolved.slug || "unbound"}`;
+    let u = moctByWs.get(roKey);
+    if (!u) {
+      u = new Upstream(`moct:${ws?.slug || id}:readonly`, () =>
+        moctTransport(id, process.env.MOCT_EXPERT_ID, ""),
+      );
+      moctByWs.set(roKey, u);
+    }
+    return u;
+  }
+
   const expert = !isLegacy
     ? resolved.wsEntry?.moct_expert_id ||
       (resolved.wsEntry?.agent_id ? `multica:agent:${resolved.wsEntry.agent_id}` : "")
@@ -438,12 +480,18 @@ function moctFor(ws, overrideIdentitySlug = "") {
       MOCT_EXPERTS.get(String(ws?.slug || "").toLowerCase()) ||
       process.env.MOCT_EXPERT_ID;
   if (id === HOME_WS && isLegacy) return moctHome;
-  const key = `${id}::${expert || resolved.slug || "none"}`;
+  const teamToken = moctTeamToken(ws, resolved, isLegacy);
+  if (!isLegacy && !isRead && !teamToken) {
+    throw new identities.IdentityError(
+      `MOCT memory writes are disabled for identity "${resolved.slug}": no MOCT team token configured for it. Claude Arc's team token is not used as a fallback.`,
+    );
+  }
+  const key = `${id}::${isLegacy ? "legacy" : resolved.slug}::${expert || "none"}::${teamToken ? "rw" : "ro"}`;
   let u = moctByWs.get(key);
   if (!u) {
     const label = isLegacy ? ws?.slug || id : `${ws?.slug || id}:${resolved.slug}`;
     u = new Upstream(`moct:${label}`, () =>
-      moctTransport(id, expert || process.env.MOCT_EXPERT_ID, moctTeamToken(ws, resolved)),
+      moctTransport(id, expert || (isRead ? process.env.MOCT_EXPERT_ID : ""), teamToken),
     );
     moctByWs.set(key, u);
   }
@@ -556,7 +604,8 @@ async function toolTable() {
             const { workspace, identity, ...rest } = a || {};
             try {
               const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
-              const target = moctFor(ws, typeof identity === "string" ? identity : "");
+              const isRead = def.annotations?.readOnlyHint === true;
+              const target = moctFor(ws, typeof identity === "string" ? identity : "", { isRead });
               if (!target)
                 return {
                   content: [
@@ -567,7 +616,7 @@ async function toolTable() {
                   ],
                   isError: true,
                 };
-              return target.callTool(def.name, rest, def.annotations?.readOnlyHint === true);
+              return target.callTool(def.name, rest, isRead);
             } catch (err) {
               return { content: [{ type: "text", text: err.message }], isError: true };
             }

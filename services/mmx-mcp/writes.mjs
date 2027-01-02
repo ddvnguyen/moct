@@ -68,16 +68,29 @@ export function writeIdentityProblem(ws = currentWorkspace()) {
   return "";
 }
 
-export async function api(method, path, body, extraHeaders = {}) {
-  const problem = writeIdentityProblem();
-  if (problem) throw new WriteError(problem);
-  const agentToken = agentTokenFor();
+export async function api(method, path, body, extraHeaders = {}, { allowOwnerRead = false } = {}) {
+  const isRead = allowOwnerRead && /^(GET|HEAD)$/i.test(String(method || ""));
+  let token = "";
+  if (isRead) {
+    // Explicit read-only callers (thread_list / thread_read) need no cloud identity:
+    // use the active identity's mag_ token when available, else fall back to the
+    // owner PAT used by all other read tools.
+    token = agentTokenFor() || cfg.token;
+    if (!token) {
+      const problem = writeIdentityProblem();
+      throw new WriteError(problem || "reads are disabled: no token is configured");
+    }
+  } else {
+    const problem = writeIdentityProblem();
+    if (problem) throw new WriteError(problem);
+    token = agentTokenFor();
+  }
   let res;
   try {
     res = await fetch(cfg.url + path, {
       method,
       headers: {
-        Authorization: `Bearer ${agentToken}`,
+        Authorization: `Bearer ${token}`,
         "X-Workspace-ID": currentWorkspaceId(),
         ...(ownerRequestStore.getStore()?.ownerRequest ? { "X-MMX-Owner-Request": "1" } : {}),
         Accept: "application/json",

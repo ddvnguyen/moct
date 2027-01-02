@@ -304,7 +304,7 @@ export function resolveActiveIdentity(ws, overrideSlug = "", options = {}) {
   } else if (defaultIdentity) {
     slug = defaultIdentity;
     source = "default";
-  } else if (!hasRegistered && !ctx?.viaGateway && entries.has(LEGACY_SLUG)) {
+  } else if (!ctx?.viaGateway && entries.has(LEGACY_SLUG)) {
     slug = LEGACY_SLUG;
     source = "legacy";
   }

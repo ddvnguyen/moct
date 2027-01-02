@@ -151,6 +151,45 @@ test("buildSandbox forwards trusted headers to mmx, persists selected identity, 
   assert.equal(JSON.stringify(audits).includes("secret body text"), false);
 });
 
+test("resolveIdentity rejects invalid non-empty identity instead of falling through", () => {
+  assert.throws(
+    () =>
+      resolveIdentity({
+        argIdentity: "Gemini (Cloud)",
+        storeIdentity: "claude",
+        pathIdentity: "stitch-loop",
+        bearerLabel: "dsh",
+        defaultIdentity: "fallback",
+      }),
+    /invalid identity "Gemini \(Cloud\)"/,
+  );
+  assert.throws(
+    () =>
+      resolveIdentity({
+        storeIdentity: "bad!slug",
+        pathIdentity: "stitch-loop",
+      }),
+    /invalid store identity "bad!slug"/,
+  );
+});
+
+test("codemode rejects invalid identity parameter without running code", async () => {
+  const srv = createMcpServer({ actor: "test", pathIdentity: "claude" });
+  const handler = srv._requestHandlers.get("tools/call");
+  const res = await handler({
+    method: "tools/call",
+    params: {
+      name: "codemode",
+      arguments: { code: "return 1;", identity: "Gemini (Cloud)" },
+    },
+  });
+  assert.equal(res.isError, true);
+  const parsed = JSON.parse(res.content[0].text);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.error.kind, "invalid_identity");
+  assert.match(parsed.error.message, /Gemini \(Cloud\)/);
+});
+
 test("tools/list stays exactly 3 tools and codemode exposes optional identity arg", async () => {
   const srv = createMcpServer({ actor: "test" });
   const handler = srv._requestHandlers.get("tools/list");
