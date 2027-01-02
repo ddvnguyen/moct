@@ -128,10 +128,11 @@ function buildSandbox({
   const toolMeta = new Map(tools.map((t) => [`${t.namespace}::${t.name}`, t]));
   return createSandbox(tools, async (ns, tool, args) => {
     const meta = toolMeta.get(`${ns}::${tool}`);
-    const isRead = classifyTool(ns, tool, {
-      annotations: meta?.annotations,
-      readOnlyHint: meta?.annotations?.readOnlyHint === true,
-    }) === "read";
+    const isRead =
+      classifyTool(ns, tool, {
+        annotations: meta?.annotations,
+        readOnlyHint: meta?.annotations?.readOnlyHint === true,
+      }) === "read";
     if (isRead) {
       return callToolFn(ns, tool, args);
     }
