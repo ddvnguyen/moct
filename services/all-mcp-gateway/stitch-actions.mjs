@@ -37,6 +37,18 @@ function redactSecrets(text, apiKey) {
   return out;
 }
 
+function redactValueSecrets(value, apiKey) {
+  if (!apiKey) return value;
+  if (typeof value === "string") return redactSecrets(value, apiKey);
+  if (Array.isArray(value)) return value.map((item) => redactValueSecrets(item, apiKey));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactValueSecrets(v, apiKey);
+    return out;
+  }
+  return value;
+}
+
 export function truncateStrings(value, maxChars = MAX_ACTIVITY_TEXT_CHARS) {
   if (typeof value === "string") {
     if (value.length <= maxChars) return value;
@@ -56,12 +68,16 @@ export function truncateStrings(value, maxChars = MAX_ACTIVITY_TEXT_CHARS) {
 export function formatApiError(httpStatus, bodyText, apiKey) {
   let googleStatus = "";
   let message = "";
+  let details = null;
   try {
     const parsed = JSON.parse(bodyText);
     const err = parsed?.error || parsed;
     if (err && typeof err === "object") {
       if (typeof err.status === "string") googleStatus = err.status;
       if (typeof err.message === "string") message = err.message;
+      if (Array.isArray(err.details) && err.details.length > 0) {
+        details = truncateStrings(redactValueSecrets(err.details, apiKey), 500);
+      }
     }
   } catch {
     // Non-JSON error body (e.g. HTML 404). Do not echo full HTML.
@@ -73,6 +89,7 @@ export function formatApiError(httpStatus, bodyText, apiKey) {
   const err = new Error(parts.join(": "));
   err.httpStatus = httpStatus;
   if (googleStatus) err.googleStatus = redactSecrets(googleStatus, apiKey);
+  if (details) err.details = details;
   return err;
 }
 
@@ -343,9 +360,11 @@ export function createStitchClient({
         throw new Error(`title is required: solution ${sid} has no title`);
       }
 
+      // POST W/tasks expects the bare assessment ID (full resource path returns 400 INVALID_ARGUMENT).
+      // The server automatically populates goals and insights from the linked assessment.
       const body = {
         title: resolvedTitle,
-        assessment: assessmentPath,
+        assessment: sid,
       };
       if (typeof description === "string" && description.trim() !== "") {
         body.description = description;
@@ -485,6 +504,7 @@ export function createStitchActionsServer(options = {}) {
       };
       if (err?.httpStatus !== undefined) payload.httpStatus = err.httpStatus;
       if (err?.googleStatus) payload.status = err.googleStatus;
+      if (err?.details) payload.details = err.details;
       return makeToolResult(payload, true);
     }
   });
