@@ -105,6 +105,31 @@ to `/etc/all-mcp/env` or committed. As deployed on `ctrl-mcp`:
   Do not use an Infisical flag that crashes the whole gateway for one optional missing key.
 - Secret rotation requires restarting `all-mcp-gateway.service` (no live Infisical polling / env hot-reload).
 
+### Stitch Loop action upstream (`stitch_actions`, stdio, Node)
+
+`stitch-actions.mjs` is a second stdio upstream exposing the Loop REST routes missing from `@google/stitch@0.14.2` (`https://stitch.googleapis.com/v2alpha`, `X-Goog-Api-Key`):
+
+```json
+"stitch_actions": {
+  "transport": "stdio",
+  "command": "/usr/local/bin/node",
+  "args": ["/opt/all-mcp-gateway/stitch-actions.mjs"],
+  "env": {
+    "STITCH_API_KEY": "${STITCH_API_KEY}",
+    "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20"
+  }
+}
+```
+
+Tools (codemode names `stitch_actions_<tool>`):
+- `list_tasks` (`readOnlyHint`), `get_task` (`readOnlyHint`, optional capped/truncated activities)
+- `start_task({ solutionId, title?, description?, dryRun?, workspace? })`: refuses if `taskCreated` or any non-archived, non-`FAILED` task references the solution (paginates all tasks, compares last path segment); per-solution in-flight lock
+- `send_message({ taskId, content, dryRun?, workspace? })`: posts to `tasks/{taskId}/activities` with `userMessaged` (does **not** use the broken SDK `tasks.sendMessage` route); 8 KB cap; 1/60s and 10/hr per task
+- `get_investigation_report({ insightId, workspace? })` (`readOnlyHint`)
+- `insight_action({ insightId, action: "undismiss" | "markAsRead", dryRun?, workspace? })`
+
+All write tools support `dryRun: true` (returns `{ dryRun, method, url, body }` with no write request). Every non-read tool call emits a structured `tool_audit` JSON log line in the gateway with `actor`, `namespace`, `tool`, `workspace`, `targetId`, `outcome`, and `status` (never message content).
+
 ## Guardrails
 
 - Output cap: ~10K tokens (40 KB) host-side cap on the whole `codemode` result —
@@ -114,7 +139,7 @@ to `/etc/all-mcp/env` or committed. As deployed on `ctrl-mcp`:
 - Per-call timeout: 60s.
 - `beforeToolCall` policy (full execution for connected upstreams): nested tool
   calls are allowed for the allow-listed namespaces (`mmx`, `github`, `termix`,
-  `grafana`, `searxng`, `stitch`), including writes and admin actions.
+  `grafana`, `searxng`, `stitch`, `stitch_actions`), including writes and admin actions.
   Authorization boundaries are enforced by Cloudflare Access edge auth and each
   upstream's own token scopes, RBAC or approval gate (for example GitHub PAT
   permissions and Termix approvals). Namespaces not on the allow-list fail

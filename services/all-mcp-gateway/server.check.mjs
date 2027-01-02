@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMcpServer, authenticate, validateStartupConfig, isOwnerEmail } from "./server.mjs";
+import {
+  createMcpServer,
+  authenticate,
+  validateStartupConfig,
+  isOwnerEmail,
+  buildSandbox,
+} from "./server.mjs";
+import { runCodemode } from "./codemode.mjs";
 
 test("tools/list returns exactly 3 tools", async () => {
   const server = createMcpServer();
@@ -122,4 +129,49 @@ test("codemode tool runs via in-memory client", async () => {
   assert.equal(parsed.value, 42);
   await client.close();
   await server.close();
+});
+
+test("buildSandbox emits structured audit line for non-read calls without message content", async () => {
+  const audits = [];
+  const tools = [
+    {
+      name: "list_tasks",
+      namespace: "stitch_actions",
+      description: "list",
+      inputSchema: { type: "object" },
+      annotations: { readOnlyHint: true },
+    },
+    {
+      name: "send_message",
+      namespace: "stitch_actions",
+      description: "send",
+      inputSchema: { type: "object" },
+    },
+  ];
+  const secretContent = "TOP_SECRET_MESSAGE_BODY_DO_NOT_LOG";
+  const sb = buildSandbox({
+    actor: "owner@example.com",
+    tools,
+    auditLog: (entry) => audits.push(entry),
+    callToolFn: async () => ({
+      content: [{ type: "text", text: JSON.stringify({ dryRun: true }) }],
+    }),
+  });
+  const r = await runCodemode(
+    sb,
+    `await tools.stitch_actions_list_tasks({});
+     return await tools.stitch_actions_send_message({ taskId: "t-42", workspace: "ws-9", content: ${JSON.stringify(secretContent)} });`,
+  );
+  await sb.close();
+  assert.equal(r.ok, true);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].event, "tool_audit");
+  assert.equal(audits[0].actor, "owner@example.com");
+  assert.equal(audits[0].namespace, "stitch_actions");
+  assert.equal(audits[0].tool, "send_message");
+  assert.equal(audits[0].workspace, "ws-9");
+  assert.equal(audits[0].targetId, "t-42");
+  assert.equal(audits[0].outcome, "ok");
+  assert.equal(audits[0].status, "dry_run");
+  assert.ok(!JSON.stringify(audits[0]).includes(secretContent));
 });

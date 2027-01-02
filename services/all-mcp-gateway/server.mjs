@@ -9,6 +9,7 @@ import { loadConfig, watchConfig, getConfig, onConfigChange } from "./config.mjs
 import { UpstreamManager } from "./upstream.mjs";
 import { searchTools, describeTools } from "./search.mjs";
 import { createSandbox, runCodemode } from "./codemode.mjs";
+import { classifyTool } from "./policy.mjs";
 
 const VERSION = "0.1.0";
 const HOST = process.env.HOST || "127.0.0.1";
@@ -99,8 +100,73 @@ async function refreshUpstream() {
   return cachedTools;
 }
 
-function buildSandbox() {
-  return createSandbox(cachedTools, (ns, tool, args) => upstream.callTool(ns, tool, args));
+function extractAuditStatus(result) {
+  if (result?.isError) return "tool_error";
+  const text = result?.content?.[0]?.text;
+  if (typeof text === "string") {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.dryRun === true) return "dry_run";
+      if (parsed?.state) return String(parsed.state);
+    } catch {}
+  }
+  return "ok";
+}
+
+function resolveTargetId(args) {
+  if (!args || typeof args !== "object") return null;
+  const val = args.taskId ?? args.solutionId ?? args.insightId ?? args.id;
+  return val !== undefined && val !== null && String(val) !== "" ? String(val) : null;
+}
+
+function buildSandbox({
+  actor = "unknown",
+  tools = cachedTools,
+  callToolFn = (ns, tool, args) => upstream.callTool(ns, tool, args),
+  auditLog = (entry) => console.log(JSON.stringify(entry)),
+} = {}) {
+  const toolMeta = new Map(tools.map((t) => [`${t.namespace}::${t.name}`, t]));
+  return createSandbox(tools, async (ns, tool, args) => {
+    const meta = toolMeta.get(`${ns}::${tool}`);
+    const isRead = classifyTool(ns, tool, {
+      annotations: meta?.annotations,
+      readOnlyHint: meta?.annotations?.readOnlyHint === true,
+    }) === "read";
+    if (isRead) {
+      return callToolFn(ns, tool, args);
+    }
+    const workspace = args?.workspace ? String(args.workspace) : null;
+    const targetId = resolveTargetId(args);
+    try {
+      const result = await callToolFn(ns, tool, args);
+      const outcome = result?.isError ? "error" : "ok";
+      auditLog({
+        event: "tool_audit",
+        ts: new Date().toISOString(),
+        actor: actor || "unknown",
+        namespace: ns,
+        tool,
+        workspace,
+        targetId,
+        outcome,
+        status: extractAuditStatus(result),
+      });
+      return result;
+    } catch (err) {
+      auditLog({
+        event: "tool_audit",
+        ts: new Date().toISOString(),
+        actor: actor || "unknown",
+        namespace: ns,
+        tool,
+        workspace,
+        targetId,
+        outcome: "error",
+        status: err?.httpStatus ?? err?.code ?? "error",
+      });
+      throw err;
+    }
+  });
 }
 
 // Auth helpers
@@ -132,14 +198,14 @@ function bearerClient(authHeader) {
 }
 
 async function authenticate(req, { gate = false } = {}) {
-  // returns { ok, status, wwwAuthenticate? }
+  // returns { ok, status, actor?, wwwAuthenticate? }
   const jwtRes = await validateJwt(req);
   if (jwtRes.present) {
-    return jwtRes.ok ? { ok: true } : { ok: false, status: 403 };
+    return jwtRes.ok ? { ok: true, actor: jwtRes.email || "access" } : { ok: false, status: 403 };
   }
   const bc = bearerClient(req.headers.authorization);
   if (req.headers.authorization) {
-    return bc ? { ok: true } : { ok: false, status: 403 };
+    return bc ? { ok: true, actor: bc.label || "bearer" } : { ok: false, status: 403 };
   }
   if (gate) {
     // Direct access to the gate listener without credentials fails closed.
@@ -149,7 +215,7 @@ async function authenticate(req, { gate = false } = {}) {
 }
 
 // MCP server factory
-function createMcpServer() {
+function createMcpServer({ actor = "unknown" } = {}) {
   const server = new Server(
     { name: "all-mcp-gateway", version: VERSION },
     { capabilities: { tools: {} } },
@@ -226,7 +292,7 @@ function createMcpServer() {
         args?.store && typeof args.store === "object" && !Array.isArray(args.store)
           ? args.store
           : undefined;
-      const sb = buildSandbox();
+      const sb = buildSandbox({ actor });
       try {
         const result = await runCodemode(sb, code, { store });
         await sb.close();
@@ -279,7 +345,7 @@ function createRequestHandler({ gate = false } = {}) {
     }
 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    const server = createMcpServer();
+    const server = createMcpServer({ actor: auth.actor });
     await server.connect(transport);
     await transport.handleRequest(req, res);
   };
