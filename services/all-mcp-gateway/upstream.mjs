@@ -74,10 +74,11 @@ export class UpstreamManager {
     return c ? c.client : null;
   }
 
-  async callTool(namespace, toolName, args) {
+  async callTool(namespace, toolName, args, options) {
     const c = this.clients.get(namespace);
     if (!c) throw new Error(`unknown upstream namespace: ${namespace}`);
-    return c.client.callTool(toolName, args || {});
+    const opts = options?.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined;
+    return c.client.callTool(toolName, args || {}, opts);
   }
 
   async close() {

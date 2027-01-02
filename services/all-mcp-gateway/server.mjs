@@ -6,7 +6,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { createSandbox, runCodemode } from "./codemode.mjs";
+import { clampTimeoutMs, createSandbox, DEFAULT_TIMEOUT_MS, runCodemode } from "./codemode.mjs";
 import { getConfig, loadConfig, onConfigChange, watchConfig } from "./config.mjs";
 import { classifyTool } from "./policy.mjs";
 import { describeTools, searchTools } from "./search.mjs";
@@ -119,8 +119,13 @@ function extractAuditStatus(result) {
   return "ok";
 }
 
-function resolveTargetId(args) {
+function resolveTargetId(args, ns) {
   if (!args || typeof args !== "object") return null;
+  if (ns === "gemini") {
+    return args.account !== undefined && args.account !== null && String(args.account) !== ""
+      ? String(args.account)
+      : null;
+  }
   const val = args.taskId ?? args.solutionId ?? args.insightId ?? args.id;
   return val !== undefined && val !== null && String(val) !== "" ? String(val) : null;
 }
@@ -128,52 +133,57 @@ function resolveTargetId(args) {
 function buildSandbox({
   actor = "unknown",
   tools = cachedTools,
-  callToolFn = (ns, tool, args) => upstream.callTool(ns, tool, args),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  callToolFn = (ns, tool, args, opts) => upstream.callTool(ns, tool, args, opts),
   auditLog = (entry) => console.log(JSON.stringify(entry)),
 } = {}) {
   const toolMeta = new Map(tools.map((t) => [`${t.namespace}::${t.name}`, t]));
-  return createSandbox(tools, async (ns, tool, args) => {
-    const meta = toolMeta.get(`${ns}::${tool}`);
-    const isRead =
-      classifyTool(ns, tool, {
-        annotations: meta?.annotations,
-        readOnlyHint: meta?.annotations?.readOnlyHint === true,
-      }) === "read";
-    if (isRead) {
-      return callToolFn(ns, tool, args);
-    }
-    const workspace = args?.workspace ? String(args.workspace) : null;
-    const targetId = resolveTargetId(args);
-    try {
-      const result = await callToolFn(ns, tool, args);
-      const outcome = result?.isError ? "error" : "ok";
-      auditLog({
-        event: "tool_audit",
-        ts: new Date().toISOString(),
-        actor: actor || "unknown",
-        namespace: ns,
-        tool,
-        workspace,
-        targetId,
-        outcome,
-        status: extractAuditStatus(result),
-      });
-      return result;
-    } catch (err) {
-      auditLog({
-        event: "tool_audit",
-        ts: new Date().toISOString(),
-        actor: actor || "unknown",
-        namespace: ns,
-        tool,
-        workspace,
-        targetId,
-        outcome: "error",
-        status: err?.httpStatus ?? err?.code ?? "error",
-      });
-      throw err;
-    }
-  });
+  return createSandbox(
+    tools,
+    async (ns, tool, args) => {
+      const meta = toolMeta.get(`${ns}::${tool}`);
+      const isRead =
+        classifyTool(ns, tool, {
+          annotations: meta?.annotations,
+          readOnlyHint: meta?.annotations?.readOnlyHint === true,
+        }) === "read";
+      if (isRead) {
+        return callToolFn(ns, tool, args, { timeoutMs });
+      }
+      const workspace = args?.workspace ? String(args.workspace) : null;
+      const targetId = resolveTargetId(args, ns);
+      try {
+        const result = await callToolFn(ns, tool, args, { timeoutMs });
+        const outcome = result?.isError ? "error" : "ok";
+        auditLog({
+          event: "tool_audit",
+          ts: new Date().toISOString(),
+          actor: actor || "unknown",
+          namespace: ns,
+          tool,
+          workspace,
+          targetId,
+          outcome,
+          status: extractAuditStatus(result),
+        });
+        return result;
+      } catch (err) {
+        auditLog({
+          event: "tool_audit",
+          ts: new Date().toISOString(),
+          actor: actor || "unknown",
+          namespace: ns,
+          tool,
+          workspace,
+          targetId,
+          outcome: "error",
+          status: err?.httpStatus ?? err?.code ?? "error",
+        });
+        throw err;
+      }
+    },
+    { timeoutMs },
+  );
 }
 
 // Auth helpers
@@ -205,14 +215,18 @@ function bearerClient(authHeader) {
 }
 
 async function authenticate(req, { gate = false } = {}) {
-  // returns { ok, status, actor?, wwwAuthenticate? }
+  // returns { ok, status, actor?, via?, wwwAuthenticate? }
   const jwtRes = await validateJwt(req);
   if (jwtRes.present) {
-    return jwtRes.ok ? { ok: true, actor: jwtRes.email || "access" } : { ok: false, status: 403 };
+    return jwtRes.ok
+      ? { ok: true, actor: jwtRes.email || "access", via: "access" }
+      : { ok: false, status: 403 };
   }
   const bc = bearerClient(req.headers.authorization);
   if (req.headers.authorization) {
-    return bc ? { ok: true, actor: bc.label || "bearer" } : { ok: false, status: 403 };
+    return bc
+      ? { ok: true, actor: bc.label || "bearer", via: "bearer" }
+      : { ok: false, status: 403 };
   }
   if (gate) {
     // Direct access to the gate listener without credentials fails closed.
@@ -222,7 +236,7 @@ async function authenticate(req, { gate = false } = {}) {
 }
 
 // MCP server factory
-function createMcpServer({ actor = "unknown" } = {}) {
+function createMcpServer({ actor = "unknown", gate = false } = {}) {
   const server = new Server(
     { name: "all-mcp-gateway", version: VERSION },
     { capabilities: { tools: {} } },
@@ -274,6 +288,11 @@ function createMcpServer({ actor = "unknown" } = {}) {
                   "Persisted store values available to load(key); updates come back in result.storeWrites",
                 additionalProperties: true,
               },
+              timeout_ms: {
+                type: "number",
+                description:
+                  "Optional execution timeout in ms (default 60000; capped at 95000 on public Access gate and 300000 on loopback/tailnet bearer)",
+              },
             },
             required: ["code"],
             additionalProperties: false,
@@ -299,9 +318,10 @@ function createMcpServer({ actor = "unknown" } = {}) {
         args?.store && typeof args.store === "object" && !Array.isArray(args.store)
           ? args.store
           : undefined;
-      const sb = buildSandbox({ actor });
+      const timeoutMs = clampTimeoutMs(args?.timeout_ms, { gate });
+      const sb = buildSandbox({ actor, timeoutMs });
       try {
-        const result = await runCodemode(sb, code, { store });
+        const result = await runCodemode(sb, code, { store, timeoutMs });
         await sb.close();
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       } catch (err) {
@@ -351,8 +371,9 @@ function createRequestHandler({ gate = false } = {}) {
       return;
     }
 
+    const isAccessGate = auth.via === "access" || (gate && auth.via !== "bearer");
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    const server = createMcpServer({ actor: auth.actor });
+    const server = createMcpServer({ actor: auth.actor, gate: isAccessGate });
     await server.connect(transport);
     await transport.handleRequest(req, res);
   };

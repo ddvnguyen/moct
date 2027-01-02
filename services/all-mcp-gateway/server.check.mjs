@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { runCodemode } from "./codemode.mjs";
+import {
+  clampTimeoutMs,
+  DEFAULT_TIMEOUT_MS,
+  GATE_MAX_TIMEOUT_MS,
+  LOOPBACK_MAX_TIMEOUT_MS,
+  runCodemode,
+} from "./codemode.mjs";
 import {
   authenticate,
   buildSandbox,
@@ -190,4 +196,61 @@ test("audit line keeps the HTTP status of a failed write", async () => {
   await sb.close();
   assert.equal(audits[0].outcome, "error");
   assert.equal(audits[0].status, 403);
+});
+
+test("codemode input schema accepts timeout_ms and clampTimeoutMs enforces caps", async () => {
+  const server = createMcpServer();
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  const client = new Client({ name: "test", version: "1.0.0" });
+  await client.connect(ct);
+  const res = await client.listTools();
+  const codemode = res.tools.find((t) => t.name === "codemode");
+  assert.equal(codemode.inputSchema.properties.timeout_ms.type, "number");
+  await client.close();
+  await server.close();
+
+  assert.equal(clampTimeoutMs(undefined, { gate: true }), DEFAULT_TIMEOUT_MS);
+  assert.equal(clampTimeoutMs(undefined, { gate: false }), DEFAULT_TIMEOUT_MS);
+  assert.equal(clampTimeoutMs(45_000, { gate: true }), 45_000);
+  assert.equal(clampTimeoutMs(180_000, { gate: true }), GATE_MAX_TIMEOUT_MS);
+  assert.equal(clampTimeoutMs(180_000, { gate: false }), 180_000);
+  assert.equal(clampTimeoutMs(900_000, { gate: false }), LOOPBACK_MAX_TIMEOUT_MS);
+  assert.equal(clampTimeoutMs(-5, { gate: true }), DEFAULT_TIMEOUT_MS);
+});
+
+test("gemini non-read calls log account as targetId and never log prompt text", async () => {
+  const audits = [];
+  const secretPrompt = "PRIVATE_GEMINI_PROMPT_DO_NOT_LOG";
+  const sb = buildSandbox({
+    actor: "owner@example.com",
+    tools: [
+      {
+        namespace: "gemini",
+        name: "gemini_list_accounts",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        namespace: "gemini",
+        name: "gemini_chat",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: false },
+      },
+    ],
+    auditLog: (entry) => audits.push(entry),
+    callToolFn: async () => ({ content: [{ type: "text", text: "ok" }] }),
+  });
+  const r = await runCodemode(
+    sb,
+    `await tools.gemini_gemini_list_accounts({});
+     return await tools.gemini_gemini_chat({ account: "hydra-01", prompt: ${JSON.stringify(secretPrompt)} });`,
+  );
+  await sb.close();
+  assert.equal(r.ok, true);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].namespace, "gemini");
+  assert.equal(audits[0].tool, "gemini_chat");
+  assert.equal(audits[0].targetId, "hydra-01");
+  assert.ok(!JSON.stringify(audits[0]).includes(secretPrompt));
 });
