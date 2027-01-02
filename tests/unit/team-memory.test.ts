@@ -11,6 +11,7 @@ import { TursoRepository } from "../../src/store/turso-repository.js";
 import { TeamRoomStore } from "../../src/team-room/store.js";
 import {
   MEMORY_EXPIRY_MS,
+  MEMORY_INJECT_ALWAYS_LOAD_SHARE,
   MEMORY_INJECT_LAYER_CAP_TOKENS,
   MemoryError,
   type MemoryActor,
@@ -713,6 +714,108 @@ describe("team memory — injection", () => {
     expect((await memory.inject({ expertId: ALICE.id, workspaceId: WS, layerTokens: 99_999 })).layerTokens).toBe(
       MEMORY_INJECT_LAYER_CAP_TOKENS,
     );
+  });
+
+  it("enforces a single shared total budget across all four homes", async () => {
+    const { memory } = await makeWorld();
+    // Each body is ~400 tokens (~1170 chars / 3); four homes would be ~1600 tokens if reset per home.
+    const body = (tag: string) => `${tag} ` + "alpha ".repeat(195);
+    const taskDec = await write(memory, decision("deploy pipeline choice", homes.task, { body: body("task") }), HUMAN);
+    const chConv = await write(memory, convention("branch naming guideline", homes.channel, { body: body("chan") }), HUMAN);
+    const teamConv = await write(memory, convention("incident triage checklist", homes.team, { body: body("team") }), HUMAN);
+    const expHabit = await write(memory, { ...howTo("alice local editor setup", ALICE), body: body("expert") }, HUMAN);
+
+    const inj = await memory.inject({
+      expertId: ALICE.id,
+      workspaceId: WS,
+      channelRef: CH,
+      taskRef: TASK,
+      layerTokens: 1000,
+    });
+    expect(inj.tokens).toBeLessThanOrEqual(1000);
+    expect(inj.entries.reduce((sum, e) => sum + e.tokens, 0)).toBe(inj.tokens);
+    // Narrowest homes (task, channel) load first (~800 tokens); team and expert defer.
+    const ids = inj.entries.map((e) => e.id);
+    expect(ids).toEqual([taskDec.id, chConv.id]);
+    expect(inj.omitted).toBe(2);
+    const indexedIds = inj.index.flatMap((layer) => layer.items.map((item) => item.id));
+    expect(indexedIds).toContain(teamConv.id);
+    expect(indexedIds).toContain(expHabit.id);
+  });
+
+  it("caps alwaysLoads (rules and pinned) to a bounded sub-cap and leaves room for normal records", async () => {
+    const { memory } = await makeWorld();
+    // Populate heavy rules/pins across all four homes (~490 tokens each, ~1450 chars / 3).
+    const chunk = (tag: string) => `${tag} ` + "policy ".repeat(205);
+    const taskPin1 = await write(memory, decision("release freeze policy", homes.task, { body: chunk("tp1"), pinned: true }), HUMAN);
+    const taskPin2 = await write(memory, decision("database rollback plan", homes.task, { body: chunk("tp2"), pinned: true }), HUMAN);
+    const chRule1 = await write(memory, rule("schema migration guard", homes.channel, { body: chunk("cr1") }), HUMAN);
+    const chRule2 = await write(memory, rule("canary verification gate", homes.channel, { body: chunk("cr2") }), HUMAN);
+    const teamRule1 = await write(memory, rule("security audit standard", homes.team, { body: chunk("tr1") }), HUMAN);
+    const teamRule2 = await write(memory, rule("incident escalation path", homes.team, { body: chunk("tr2") }), HUMAN);
+    const expPin1 = await write(memory, { ...howTo("alice terminal workflow", ALICE), body: chunk("ep1"), pinned: true }, HUMAN);
+    const expPin2 = await write(memory, { ...howTo("alice debugger profile", ALICE), body: chunk("ep2"), pinned: true }, HUMAN);
+
+    // Add normal records (~100 tokens each) that fit into the remaining 40% (~400 tokens) of the 1000-token budget.
+    const normalTask = await write(memory, decision("feature flag default", homes.task, { body: "note ".repeat(55) }), HUMAN);
+    const normalChan = await write(memory, convention("code review cadence", homes.channel, { body: "guide ".repeat(45) }), HUMAN);
+
+    const budget = 1000;
+    const alwaysCap = Math.floor(budget * MEMORY_INJECT_ALWAYS_LOAD_SHARE);
+    const inj = await memory.inject({
+      expertId: ALICE.id,
+      workspaceId: WS,
+      channelRef: CH,
+      taskRef: TASK,
+      layerTokens: budget,
+    });
+
+    expect(inj.tokens).toBeLessThanOrEqual(budget);
+    const alwaysEntries = inj.entries.filter((e) => e.type === "rule" || e.pinned);
+    const alwaysTokens = alwaysEntries.reduce((sum, e) => sum + e.tokens, 0);
+    expect(alwaysTokens).toBeLessThanOrEqual(alwaysCap);
+    // Only the first ~490-token alwaysLoads record fits within the 600-token sub-cap.
+    expect(alwaysEntries.map((e) => e.id)).toEqual([taskPin1.id]);
+    // Normal records fill the remaining budget instead of being starved.
+    const normalIds = inj.entries.filter((e) => e.type !== "rule" && !e.pinned).map((e) => e.id);
+    expect(normalIds).toEqual([normalTask.id, normalChan.id]);
+    // The other 7 alwaysLoads records were deferred and indexed.
+    expect(inj.omitted).toBe(7);
+    const indexedIds = inj.index.flatMap((layer) => layer.items.map((item) => item.id));
+    for (const deferred of [taskPin2, chRule1, chRule2, teamRule1, teamRule2, expPin1, expPin2]) {
+      expect(indexedIds).toContain(deferred.id);
+    }
+  });
+
+  it("orders alwaysLoads by home rank, priority, and recency under a tight budget", async () => {
+    const { memory, clock } = await makeWorld();
+    const body = (tag: string) => `${tag} ` + "rule ".repeat(110); // ~195 tokens each (~560 chars / 3)
+    // In channel home: an older rule (priority 100), a newer rule (priority 100), and a pinned convention (priority 60).
+    const olderRule = await write(memory, rule("strict linting standard", homes.channel, { body: body("old-r") }), HUMAN);
+    clock.t += 1000;
+    const newerRule = await write(memory, rule("zero downtime deploys", homes.channel, { body: body("new-r") }), HUMAN);
+    clock.t += 1000;
+    const pinnedConv = await write(
+      memory,
+      convention("commit message template", homes.channel, { body: body("pin-c"), pinned: true }),
+      HUMAN,
+    );
+    clock.t += 1000;
+    const teamRule = await write(memory, rule("workspace privacy charter", homes.team, { body: body("team-r") }), HUMAN);
+
+    // Budget 700 -> alwaysCap 420 -> fits 2 of the ~195-token alwaysLoads records.
+    const inj = await memory.inject({
+      expertId: ALICE.id,
+      workspaceId: WS,
+      channelRef: CH,
+      layerTokens: 700,
+    });
+    expect(inj.tokens).toBeLessThanOrEqual(700);
+    // Channel outranks team; within channel, rules (100) outrank pinned convention (60), newest first.
+    expect(inj.entries.map((e) => e.id)).toEqual([newerRule.id, olderRule.id]);
+    expect(inj.omitted).toBe(2);
+    const indexedIds = inj.index.flatMap((layer) => layer.items.map((item) => item.id));
+    expect(indexedIds).toEqual(expect.arrayContaining([pinnedConv.id, teamRule.id]));
   });
 });
 
