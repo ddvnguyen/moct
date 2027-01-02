@@ -17,6 +17,69 @@ const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8799);
 const GATE_PORT = Number(process.env.GATE_PORT || 8798);
 const GATE_HOST = process.env.GATE_HOST || "0.0.0.0";
+const IDENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const IDENTITY_PATH_RE = /^\/i\/([a-z0-9][a-z0-9_-]{0,31})\/mcp\/?$/i;
+
+export function normalizeIdentitySlug(raw) {
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase();
+  return IDENTITY_SLUG_RE.test(s) ? s : null;
+}
+
+/**
+ * 3-layer identity resolution (most specific wins):
+ *   1. explicit arg (per-call mmx_* `identity` or codemode `identity`)
+ *   2. store.__identity (persisted via codemode storeWrites from mmx_identity use)
+ *   3. connector path (/i/<slug>/mcp or /mcp?identity=<slug>)
+ *   4. tailnet bearer token label (mapped via ALL_MCP_CLIENT_IDENTITIES or label slug)
+ *   5. configured default_identity (ALL_MCP_DEFAULT_IDENTITY, default null -> fail-closed)
+ */
+export function resolveIdentity({
+  argIdentity,
+  storeIdentity,
+  pathIdentity,
+  bearerLabel,
+  defaultIdentity,
+} = {}) {
+  const a = normalizeIdentitySlug(argIdentity);
+  if (a) return { slug: a, source: "arg" };
+  const s = normalizeIdentitySlug(storeIdentity);
+  if (s) return { slug: s, source: "store" };
+  const p = normalizeIdentitySlug(pathIdentity);
+  if (p) return { slug: p, source: "path" };
+  const b = bearerLabel && bearerLabel !== "anon" ? normalizeIdentitySlug(bearerLabel) : null;
+  if (b) return { slug: b, source: "bearer" };
+  const d = normalizeIdentitySlug(defaultIdentity);
+  if (d) return { slug: d, source: "default" };
+  return { slug: null, source: "none" };
+}
+
+export function extractPathIdentity(url) {
+  const m = IDENTITY_PATH_RE.exec(url.pathname || "");
+  if (m) return { matched: true, slug: normalizeIdentitySlug(m[1]) };
+  if (url.pathname === "/mcp") {
+    const q = url.searchParams?.get("identity");
+    return { matched: true, slug: q ? normalizeIdentitySlug(q) : null };
+  }
+  return { matched: false, slug: null };
+}
+
+export function stripToolboxHeaders(headers) {
+  if (!headers || typeof headers !== "object") return;
+  delete headers["x-toolbox-identity"];
+  delete headers["x-toolbox-owner-email"];
+}
+
+function parseClientIdentities(raw) {
+  if (!raw || !String(raw).trim()) return {};
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+  } catch {
+    return {};
+  }
+}
 
 function splitList(raw) {
   return String(raw || "")
@@ -81,6 +144,11 @@ function getRuntime() {
     clientTokens: parseClientTokens(
       process.env.MMX_CLIENT_TOKENS || process.env.ALL_MCP_CLIENT_TOKENS,
     ),
+    clientIdentities: parseClientIdentities(process.env.ALL_MCP_CLIENT_IDENTITIES),
+    defaultIdentity: normalizeIdentitySlug(
+      process.env.ALL_MCP_DEFAULT_IDENTITY || process.env.MMX_DEFAULT_IDENTITY || "",
+    ),
+    mmxGatewayToken: (process.env.MMX_GATEWAY_SERVICE_TOKEN || "").trim(),
   };
   return runtime;
 }
@@ -130,14 +198,40 @@ function resolveTargetId(args, ns) {
   return val !== undefined && val !== null && String(val) !== "" ? String(val) : null;
 }
 
+function extractSelectedIdentity(result) {
+  if (!result || result.isError) return null;
+  if (typeof result.structuredContent?.active_identity === "string") {
+    return normalizeIdentitySlug(result.structuredContent.active_identity);
+  }
+  const text = result?.content?.[0]?.text;
+  if (typeof text === "string") {
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.active_identity === "string") {
+        return normalizeIdentitySlug(parsed.active_identity);
+      }
+    } catch {}
+  }
+  return null;
+}
+
 function buildSandbox({
   actor = "unknown",
+  ownerEmail = null,
+  codemodeIdentity = null,
+  storeIdentity = null,
+  pathIdentity = null,
+  bearerLabel = null,
+  defaultIdentity = null,
+  mmxGatewayToken = "",
   tools = cachedTools,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   callToolFn = (ns, tool, args, opts) => upstream.callTool(ns, tool, args, opts),
   auditLog = (entry) => console.log(JSON.stringify(entry)),
+  onIdentitySelected = null,
 } = {}) {
   const toolMeta = new Map(tools.map((t) => [`${t.namespace}::${t.name}`, t]));
+  let sessionSelectedIdentity = null;
   return createSandbox(
     tools,
     async (ns, tool, args) => {
@@ -147,18 +241,42 @@ function buildSandbox({
           annotations: meta?.annotations,
           readOnlyHint: meta?.annotations?.readOnlyHint === true,
         }) === "read";
+      const resolvedId = resolveIdentity({
+        argIdentity: args?.identity || codemodeIdentity,
+        storeIdentity: sessionSelectedIdentity || storeIdentity,
+        pathIdentity,
+        bearerLabel,
+        defaultIdentity,
+      });
+      const forwardHeaders = {};
+      if (ns === "mmx" || ns === "mmx_admin") {
+        if (mmxGatewayToken) forwardHeaders.Authorization = `Bearer ${mmxGatewayToken}`;
+        if (resolvedId.slug) forwardHeaders["X-Toolbox-Identity"] = resolvedId.slug;
+        if (ownerEmail) forwardHeaders["X-Toolbox-Owner-Email"] = ownerEmail;
+      }
+      const callOpts = Object.keys(forwardHeaders).length
+        ? { timeoutMs, headers: forwardHeaders }
+        : { timeoutMs };
       if (isRead) {
-        return callToolFn(ns, tool, args, { timeoutMs });
+        return callToolFn(ns, tool, args, callOpts);
       }
       const workspace = args?.workspace ? String(args.workspace) : null;
       const targetId = resolveTargetId(args, ns);
       try {
-        const result = await callToolFn(ns, tool, args, { timeoutMs });
+        const result = await callToolFn(ns, tool, args, callOpts);
+        if (ns === "mmx" && tool === "identity" && args?.action === "use" && !result?.isError) {
+          const active = extractSelectedIdentity(result);
+          if (active) {
+            sessionSelectedIdentity = active;
+            if (typeof onIdentitySelected === "function") onIdentitySelected(active);
+          }
+        }
         const outcome = result?.isError ? "error" : "ok";
         auditLog({
           event: "tool_audit",
           ts: new Date().toISOString(),
           actor: actor || "unknown",
+          identity: resolvedId.slug,
           namespace: ns,
           tool,
           workspace,
@@ -172,6 +290,7 @@ function buildSandbox({
           event: "tool_audit",
           ts: new Date().toISOString(),
           actor: actor || "unknown",
+          identity: resolvedId.slug,
           namespace: ns,
           tool,
           workspace,
@@ -236,7 +355,13 @@ async function authenticate(req, { gate = false } = {}) {
 }
 
 // MCP server factory
-function createMcpServer({ actor = "unknown", gate = false } = {}) {
+function createMcpServer({
+  actor = "unknown",
+  via = "none",
+  ownerEmail = null,
+  pathIdentity = null,
+  gate = false,
+} = {}) {
   const server = new Server(
     { name: "all-mcp-gateway", version: VERSION },
     { capabilities: { tools: {} } },
@@ -277,7 +402,7 @@ function createMcpServer({ actor = "unknown", gate = false } = {}) {
         {
           name: "codemode",
           description:
-            "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist.",
+            "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist. For MMX writes, pass `identity` or call `tools.mmx_identity({ action: \"use\", identity })` to attribute comments/posts to your cloud identity (claude, gemini, stitch-loop, ...).",
           inputSchema: {
             type: "object",
             properties: {
@@ -287,6 +412,11 @@ function createMcpServer({ actor = "unknown", gate = false } = {}) {
                 description:
                   "Persisted store values available to load(key); updates come back in result.storeWrites",
                 additionalProperties: true,
+              },
+              identity: {
+                type: "string",
+                description:
+                  'Optional MMX cloud identity slug (e.g. "claude", "gemini", "stitch-loop") overriding store/path/bearer identity for this codemode call.',
               },
               timeout_ms: {
                 type: "number",
@@ -319,9 +449,33 @@ function createMcpServer({ actor = "unknown", gate = false } = {}) {
           ? args.store
           : undefined;
       const timeoutMs = clampTimeoutMs(args?.timeout_ms, { gate });
-      const sb = buildSandbox({ actor, timeoutMs });
+      const rt = getRuntime();
+      const mappedBearer =
+        via === "bearer" ? rt.clientIdentities?.[actor] || actor : null;
+      let selectedIdentity = null;
+      const sb = buildSandbox({
+        actor,
+        ownerEmail,
+        codemodeIdentity: typeof args?.identity === "string" ? args.identity : null,
+        storeIdentity: typeof store?.__identity === "string" ? store.__identity : null,
+        pathIdentity,
+        bearerLabel: mappedBearer,
+        defaultIdentity: rt.defaultIdentity,
+        mmxGatewayToken: rt.mmxGatewayToken,
+        timeoutMs,
+        onIdentitySelected: (slug) => {
+          selectedIdentity = slug;
+        },
+      });
       try {
         const result = await runCodemode(sb, code, { store, timeoutMs });
+        if (selectedIdentity) {
+          result.storeWrites = result.storeWrites || {};
+          result.storeWrites.set = { ...(result.storeWrites.set || {}), __identity: selectedIdentity };
+          if (Array.isArray(result.storeWrites.delete)) {
+            result.storeWrites.delete = result.storeWrites.delete.filter((k) => k !== "__identity");
+          }
+        }
         await sb.close();
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       } catch (err) {
@@ -350,13 +504,16 @@ function createMcpServer({ actor = "unknown", gate = false } = {}) {
 
 function createRequestHandler({ gate = false } = {}) {
   return async (req, res) => {
+    // Strip any client-supplied internal identity/owner headers at the gate.
+    stripToolboxHeaders(req.headers);
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     if (url.pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end("ok");
       return;
     }
-    if (url.pathname !== "/mcp") {
+    const route = extractPathIdentity(url);
+    if (!route.matched) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found\n");
       return;
@@ -372,8 +529,15 @@ function createRequestHandler({ gate = false } = {}) {
     }
 
     const isAccessGate = auth.via === "access" || (gate && auth.via !== "bearer");
+    const ownerEmail = auth.via === "access" && isOwnerEmail(auth.actor) ? auth.actor : null;
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    const server = createMcpServer({ actor: auth.actor, gate: isAccessGate });
+    const server = createMcpServer({
+      actor: auth.actor,
+      via: auth.via,
+      ownerEmail,
+      pathIdentity: route.slug,
+      gate: isAccessGate,
+    });
     await server.connect(transport);
     await transport.handleRequest(req, res);
   };
