@@ -105,49 +105,50 @@ describe("presence — owner beats", () => {
     expect(r2.state).toBe("offline");
   });
 
-function instrumentTeamDb(base: TeamDb) {
-  const counts = {
-    transactions: 0,
-    presenceReads: 0,
-    presenceUpserts: 0,
-    eventReads: 0,
-    eventInserts: 0,
-  };
-  const reset = () => {
-    counts.transactions = 0;
-    counts.presenceReads = 0;
-    counts.presenceUpserts = 0;
-    counts.eventReads = 0;
-    counts.eventInserts = 0;
-  };
-  const recordSql = (sql: string) => {
-    if (/^\s*SELECT\b.*\bFROM\s+member_presence\b/i.test(sql)) counts.presenceReads += 1;
-    if (/^\s*INSERT\s+INTO\s+member_presence\b/i.test(sql) && !/member_presence_event/i.test(sql)) counts.presenceUpserts += 1;
-    if (/^\s*SELECT\b.*\bFROM\s+member_presence_event\b/i.test(sql)) counts.eventReads += 1;
-    if (/^\s*INSERT\s+INTO\s+member_presence_event\b/i.test(sql)) counts.eventInserts += 1;
-  };
-  const db: TeamDb = {
-    get: (sql, ...params) => {
-      recordSql(sql);
-      return base.get(sql, ...params);
-    },
-    all: (sql, ...params) => {
-      recordSql(sql);
-      return base.all(sql, ...params);
-    },
-    run: (sql, ...params) => {
-      recordSql(sql);
-      return base.run(sql, ...params);
-    },
-    transaction: (fn) => {
-      counts.transactions += 1;
-      return base.transaction(fn);
-    },
-    vacuumInto: (file) => base.vacuumInto(file),
-    checkpoint: () => base.checkpoint(),
-  };
-  return { db, counts, reset };
-}
+  function instrumentTeamDb(base: TeamDb) {
+    const counts = {
+      transactions: 0,
+      presenceReads: 0,
+      presenceUpserts: 0,
+      eventReads: 0,
+      eventInserts: 0,
+    };
+    const reset = () => {
+      counts.transactions = 0;
+      counts.presenceReads = 0;
+      counts.presenceUpserts = 0;
+      counts.eventReads = 0;
+      counts.eventInserts = 0;
+    };
+    const recordSql = (sql: string) => {
+      if (/^\s*SELECT\b.*\bFROM\s+member_presence\b/i.test(sql)) counts.presenceReads += 1;
+      if (/^\s*INSERT\s+INTO\s+member_presence\b/i.test(sql) && !/member_presence_event/i.test(sql))
+        counts.presenceUpserts += 1;
+      if (/^\s*SELECT\b.*\bFROM\s+member_presence_event\b/i.test(sql)) counts.eventReads += 1;
+      if (/^\s*INSERT\s+INTO\s+member_presence_event\b/i.test(sql)) counts.eventInserts += 1;
+    };
+    const db: TeamDb = {
+      get: (sql, ...params) => {
+        recordSql(sql);
+        return base.get(sql, ...params);
+      },
+      all: (sql, ...params) => {
+        recordSql(sql);
+        return base.all(sql, ...params);
+      },
+      run: (sql, ...params) => {
+        recordSql(sql);
+        return base.run(sql, ...params);
+      },
+      transaction: (fn) => {
+        counts.transactions += 1;
+        return base.transaction(fn);
+      },
+      vacuumInto: (file) => base.vacuumInto(file),
+      checkpoint: () => base.checkpoint(),
+    };
+    return { db, counts, reset };
+  }
 
   it("expiry past 150s flips online -> offline", async () => {
     const clock = { t: Date.parse("2026-12-11T00:00:00.000Z") };
@@ -178,16 +179,40 @@ function instrumentTeamDb(base: TeamDb) {
     spy.reset();
     const empty = await svc.getOwnerPresence({ workspaceId: "ws" });
     expect(empty).toEqual({ state: "offline", since: null, last_beat_at: null, surfaces: [] });
-    expect(spy.counts).toEqual({ transactions: 0, presenceReads: 1, presenceUpserts: 0, eventReads: 1, eventInserts: 0 });
+    expect(spy.counts).toEqual({
+      transactions: 0,
+      presenceReads: 1,
+      presenceUpserts: 0,
+      eventReads: 1,
+      eventInserts: 0,
+    });
 
     // Online steady-state with multiple surfaces
-    await svc.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "web" });
-    await svc.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c2", surface: "desktop" });
+    await svc.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c1",
+      surface: "web",
+    });
+    await svc.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c2",
+      surface: "desktop",
+    });
     spy.reset();
     const online = await svc.getOwnerPresence({ workspaceId: "ws" });
     expect(online.state).toBe("online");
     expect(online.surfaces).toEqual(["desktop", "web"]);
-    expect(spy.counts).toEqual({ transactions: 0, presenceReads: 1, presenceUpserts: 0, eventReads: 1, eventInserts: 0 });
+    expect(spy.counts).toEqual({
+      transactions: 0,
+      presenceReads: 1,
+      presenceUpserts: 0,
+      eventReads: 1,
+      eventInserts: 0,
+    });
 
     // Trigger expiry transition (escalates once)
     clock.t += 160_000;
@@ -204,7 +229,13 @@ function instrumentTeamDb(base: TeamDb) {
     expect(stillOffline.state).toBe("offline");
     expect(stillOffline.since).toBe(expired.since);
     expect(stillOffline.last_beat_at).toBe(online.last_beat_at);
-    expect(spy.counts).toEqual({ transactions: 0, presenceReads: 1, presenceUpserts: 0, eventReads: 1, eventInserts: 0 });
+    expect(spy.counts).toEqual({
+      transactions: 0,
+      presenceReads: 1,
+      presenceUpserts: 0,
+      eventReads: 1,
+      eventInserts: 0,
+    });
   });
 
   it("steady-state owner recordHeartbeat uses 1 read, 1 upsert, and 1 event op", async () => {
@@ -215,25 +246,55 @@ function instrumentTeamDb(base: TeamDb) {
 
     // First owner beat (offline -> online): 1 read, 1 upsert, 1 event insert
     spy.reset();
-    const first = await svc.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "web" });
+    const first = await svc.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c1",
+      surface: "web",
+    });
     expect(first.state).toBe("online");
     expect(first.surfaces).toEqual(["web"]);
-    expect(spy.counts).toEqual({ transactions: 1, presenceReads: 1, presenceUpserts: 1, eventReads: 0, eventInserts: 1 });
+    expect(spy.counts).toEqual({
+      transactions: 1,
+      presenceReads: 1,
+      presenceUpserts: 1,
+      eventReads: 0,
+      eventInserts: 1,
+    });
 
     // Repeat owner beat within 150s (online -> online): 1 read, 1 upsert, 1 event read
     clock.t += 60_000;
     spy.reset();
-    const repeat = await svc.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "desktop" });
+    const repeat = await svc.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c1",
+      surface: "desktop",
+    });
     expect(repeat.state).toBe("online");
     expect(repeat.since).toBe(first.since);
     expect(repeat.surfaces).toEqual(["desktop"]);
-    expect(spy.counts).toEqual({ transactions: 1, presenceReads: 1, presenceUpserts: 1, eventReads: 1, eventInserts: 0 });
+    expect(spy.counts).toEqual({
+      transactions: 1,
+      presenceReads: 1,
+      presenceUpserts: 1,
+      eventReads: 1,
+      eventInserts: 0,
+    });
   });
 
   it("concurrent expiry reads insert only one offline event", async () => {
     const clock = { t: Date.parse("2026-12-11T00:00:00.000Z") };
     const { team, repo } = await make(clock);
-    await team.presence.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "web" });
+    await team.presence.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c1",
+      surface: "web",
+    });
     clock.t += 160_000;
 
     const results = await Promise.all([
@@ -244,7 +305,9 @@ function instrumentTeamDb(base: TeamDb) {
     for (const r of results) {
       expect(r.state).toBe("offline");
     }
-    const events = await repo.teamDb().all("SELECT * FROM member_presence_event WHERE workspace_id='ws' AND state='offline'");
+    const events = await repo
+      .teamDb()
+      .all("SELECT * FROM member_presence_event WHERE workspace_id='ws' AND state='offline'");
     expect(events.length).toBe(1);
   });
 
@@ -253,7 +316,13 @@ function instrumentTeamDb(base: TeamDb) {
     const { repo } = await make(clock);
     const base = repo.teamDb();
     const plain = new PresenceService(base, () => new Date(clock.t));
-    await plain.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "web" });
+    await plain.recordHeartbeat({
+      workspaceId: "ws",
+      actorRef: "u",
+      isOwner: true,
+      clientId: "c1",
+      surface: "web",
+    });
     clock.t += 160_000;
 
     let injected = false;
@@ -264,7 +333,13 @@ function instrumentTeamDb(base: TeamDb) {
           injected = true;
           // Simulate a heartbeat committing after the lock-free read observed expiry
           // and before this reader acquired the write lock.
-          await plain.recordHeartbeat({ workspaceId: "ws", actorRef: "u", isOwner: true, clientId: "c1", surface: "web" });
+          await plain.recordHeartbeat({
+            workspaceId: "ws",
+            actorRef: "u",
+            isOwner: true,
+            clientId: "c1",
+            surface: "web",
+          });
         }
         return base.transaction(fn);
       },
@@ -273,7 +348,9 @@ function instrumentTeamDb(base: TeamDb) {
     const r = await racingSvc.getOwnerPresence({ workspaceId: "ws" });
     expect(r.state).toBe("online");
     expect(injected).toBe(true);
-    const offlineEvents = await base.all("SELECT * FROM member_presence_event WHERE workspace_id='ws' AND state='offline'");
+    const offlineEvents = await base.all(
+      "SELECT * FROM member_presence_event WHERE workspace_id='ws' AND state='offline'",
+    );
     expect(offlineEvents.length).toBe(0);
   });
 });
