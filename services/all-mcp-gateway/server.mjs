@@ -1,15 +1,16 @@
 // all-mcp-gateway: constant 3-tool MCP gateway (search_tools, describe_tool, codemode).
-import http from "node:http";
+
 import fs from "node:fs";
+import http from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { loadConfig, watchConfig, getConfig, onConfigChange } from "./config.mjs";
-import { UpstreamManager } from "./upstream.mjs";
-import { searchTools, describeTools } from "./search.mjs";
 import { createSandbox, runCodemode } from "./codemode.mjs";
+import { getConfig, loadConfig, onConfigChange, watchConfig } from "./config.mjs";
 import { classifyTool } from "./policy.mjs";
+import { describeTools, searchTools } from "./search.mjs";
+import { UpstreamManager } from "./upstream.mjs";
 
 const VERSION = "0.1.0";
 const HOST = process.env.HOST || "127.0.0.1";
@@ -89,7 +90,6 @@ function resetRuntime() {
 
 const upstream = new UpstreamManager();
 
-let sandbox = null;
 let cachedTools = [];
 
 async function refreshUpstream() {
@@ -101,8 +101,14 @@ async function refreshUpstream() {
 }
 
 function extractAuditStatus(result) {
-  if (result?.isError) return "tool_error";
   const text = result?.content?.[0]?.text;
+  if (result?.isError) {
+    try {
+      return JSON.parse(text).httpStatus ?? "tool_error";
+    } catch {
+      return "tool_error";
+    }
+  }
   if (typeof text === "string") {
     try {
       const parsed = JSON.parse(text);
@@ -417,4 +423,4 @@ if (isMain) {
   });
 }
 
-export { createMcpServer, authenticate, validateJwt, refreshUpstream, buildSandbox };
+export { authenticate, buildSandbox, createMcpServer, refreshUpstream, validateJwt };

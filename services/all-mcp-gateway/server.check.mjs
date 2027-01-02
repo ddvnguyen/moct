@@ -1,15 +1,15 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import {
-  createMcpServer,
-  authenticate,
-  validateStartupConfig,
-  isOwnerEmail,
-  buildSandbox,
-} from "./server.mjs";
 import { runCodemode } from "./codemode.mjs";
+import {
+  authenticate,
+  buildSandbox,
+  createMcpServer,
+  isOwnerEmail,
+  validateStartupConfig,
+} from "./server.mjs";
 
 test("tools/list returns exactly 3 tools", async () => {
   const server = createMcpServer();
@@ -174,4 +174,20 @@ test("buildSandbox emits structured audit line for non-read calls without messag
   assert.equal(audits[0].outcome, "ok");
   assert.equal(audits[0].status, "dry_run");
   assert.ok(!JSON.stringify(audits[0]).includes(secretContent));
+});
+
+test("audit line keeps the HTTP status of a failed write", async () => {
+  const audits = [];
+  const sb = buildSandbox({
+    tools: [{ namespace: "stitch_actions", name: "send_message", inputSchema: { type: "object" } }],
+    auditLog: (entry) => audits.push(entry),
+    callToolFn: async () => ({
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify({ error: "HTTP 403", httpStatus: 403 }) }],
+    }),
+  });
+  await runCodemode(sb, `return await tools.stitch_actions_send_message({ taskId: "t-1" });`);
+  await sb.close();
+  assert.equal(audits[0].outcome, "error");
+  assert.equal(audits[0].status, 403);
 });

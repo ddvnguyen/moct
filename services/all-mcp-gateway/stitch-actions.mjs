@@ -155,7 +155,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "send_message",
     description:
-      "Send a user message to a Stitch Loop task via POST tasks/{taskId}/activities (userMessaged). Max 8 KB; rate-limited to 1 per 60s and 10 per hour per task. Supports dryRun.",
+      "Send a user message to a Stitch Loop task via POST tasks/{taskId}/activities (userMessaged). Reopens a COMPLETED task and the agent replies. Max 8 KB; rate-limited to 1 per 60s and 10 per hour per task. Supports dryRun.",
     inputSchema: {
       type: "object",
       properties: {
