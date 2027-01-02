@@ -2465,11 +2465,13 @@ def gate_paired_band(series, k=1, iters=2000, seed=7):
     series entries are `(before_dates, before_vals, direction, component_band)`
     (or legacy `(before_vals, direction, component_band)` where positions are
     the calendar). Each series carries its own observation dates; draws are
-    aligned on ONE shared calendar (the dates observed by every component), so
+    aligned on ONE shared calendar (the union of all observed dates), so
     independently missing days never shift later pairs. The same circular block
     starts drive every component each iteration, preserving cross-component
-    correlation. Each component's draws are rescaled to its calibrated
-    `gate_bootstrap_band`.
+    correlation; a component averages only the days it observed inside those
+    blocks. Sparse components never need a common date, so the band cannot
+    vanish and leave a verdict pending forever. Each component's draws are
+    rescaled to its calibrated `gate_bootstrap_band`.
     """
     import random
     preps = []
@@ -2501,29 +2503,28 @@ def gate_paired_band(series, k=1, iters=2000, seed=7):
             dts.append(raw_dates[i])
         if len(vals) < 3:
             continue
-        preps.append({"by_date": dict(zip(dts, vals)), "dates": set(dts),
+        preps.append({"by_date": dict(zip(dts, vals)),
                       "direction": direction, "band": float(band)})
     if not preps:
         return None
-    shared = set.intersection(*(p["dates"] for p in preps))
-    calendar = sorted(shared)
-    if len(calendar) < 3:
-        return None
+    calendar = sorted(set().union(*(p["by_date"] for p in preps)))
     n = len(calendar)
     k_int = max(1, int(k or 1))
     b = max(1, min(k_int, max(1, n // 2)))
     q, r = divmod(k_int, b)
     for prep in preps:
-        xs = [prep["by_date"][d] for d in calendar]
+        xs = list(prep["by_date"].values())
         prep["mu"] = statistics.fmean(xs)
         prep["sd"] = statistics.pstdev(xs)
-        ext = xs + xs
-        pref = [0.0]
+        day = [prep["by_date"].get(d) for d in calendar]
+        ext = day + day
+        pref, cnt = [0.0], [0]
         for v in ext:
-            pref.append(pref[-1] + v)
+            pref.append(pref[-1] + (v or 0.0))
+            cnt.append(cnt[-1] + (v is not None))
 
         def _sums(length):
-            return [pref[s + length] - pref[s] for s in range(n)]
+            return [(pref[s + length] - pref[s], cnt[s + length] - cnt[s]) for s in range(n)]
 
         prep["full"] = _sums(b)
         prep["rem"] = _sums(r) if r else None
@@ -2533,15 +2534,14 @@ def gate_paired_band(series, k=1, iters=2000, seed=7):
     for _ in range(max(1, int(iters))):
         us = [rnd.random() for _ in range(max_chunks)]
         for idx, prep in enumerate(preps):
-            total = 0.0
-            for c in range(q):
+            total, seen = 0.0, 0
+            for c in range(max_chunks):
                 st = min(n - 1, int(us[c] * n))
-                total += prep["full"][st]
-            if r:
-                st = min(n - 1, int(us[q] * n))
-                total += prep["rem"][st]
-            if prep["sd"] > 0:
-                draws[idx].append((total / k_int - prep["mu"]) / prep["sd"])
+                part, m = (prep["full"] if c < q else prep["rem"])[st]
+                total += part
+                seen += m
+            if prep["sd"] > 0 and seen:
+                draws[idx].append((total / seen - prep["mu"]) / prep["sd"])
             else:
                 draws[idx].append(0.0)
     scaled = []

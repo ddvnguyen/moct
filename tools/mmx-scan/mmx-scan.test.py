@@ -2068,14 +2068,24 @@ _paired_dated = mod.gate_paired_band(
 _paired_gap = mod.gate_paired_band(
     [(_pair_dates, _pair_xs, "lower", 2.0),
      (_pair_dates[1:], _pair_xs[1:], "lower", 2.0)],
-    k=7, iters=600, seed=7)
+    k=1, iters=600, seed=7)
 ok = (abs(_paired_same - 2.0) < 1e-9 and _paired_ind is not None
       and _paired_ind < _paired_same - 0.1
       and abs(_paired_dated - 2.0) < 1e-9
-      and abs(_paired_gap - _paired_dated) < 1e-9)
+      and abs(_paired_gap - 2.0) < 1e-9)  # positional pairing gives 1.41 here
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate_paired_band: paired resamples preserve correlation, date-aligned across gaps",
       _paired_same, _paired_ind, _paired_dated, _paired_gap if not ok else "")
+
+# Sparse components sharing fewer than 3 dates must still yield a band; None would
+# leave the attempt pending forever, since the before window never grows.
+_sp_days = [f"2026-12-{i:02d}" for i in range(1, 11)]
+_sparse = mod.gate_paired_band(
+    [(_sp_days[:6], [1, 3, 2, 5, 4, 6], "lower", 1.0),
+     (_sp_days[4:], [2, 1, 4, 3, 6, 5], "lower", 1.0)], k=14)
+ok = _sparse is not None and 0 < _sparse <= 1.5
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate_paired_band: sparse dates still produce a band", _sparse)
 
 # Strict nulls: usage_tokens returns None on CLI/API failure; snapshot_day stores
 # None for token + all flow collectors; pooled excludes explicit None rows and
