@@ -1,0 +1,72 @@
+{
+  "manifest_version": 1,
+  "key": "com.moct.memory-insights",
+  "name": "MOCT Memory Insights",
+  "description": "Shows MOCT team memory and run activity for an issue, and gives agents read-only access to team memory.",
+  "version": "0.1.0",
+  "author": { "name": "MOCT", "url": "https://moct-plugin.ddvnguyen.com" },
+
+  "scopes": ["issues:read", "comments:read", "tasks:read", "net:moct-plugin.ddvnguyen.com"],
+
+  "config": {
+    "moct_memory_mcp_credential": {
+      "type": "secret",
+      "label": "MOCT memory MCP credential",
+      "required": true
+    }
+  },
+
+  "contributes": {
+    "surfaces": [
+      {
+        "key": "context-memory",
+        "type": "issue_panel",
+        "name": "Context & Memory",
+        "entry": "ui/main.js",
+        "platforms": ["web", "desktop"]
+      }
+    ],
+
+    "hooks": [
+      {
+        "key": "moct_memory_mcp",
+        "name": "MOCT team memory (read-only)",
+        "description": "Read-only MOCT team memory: memory_get by id and memory_inject for the workspace or one issue. Writes nothing.",
+        "triggers": ["agent"],
+        "transport": { "type": "mcp", "url": "https://moct-plugin.ddvnguyen.com/plugin/mcp" },
+        "timeout_ms": 15000
+      },
+      {
+        "key": "task_insights_ui",
+        "name": "Context & Memory panel data",
+        "description": "Returns active MOCT memory for the issue plus run activity and timeline rows captured by the digest hook.",
+        "triggers": ["ui"],
+        "transport": {
+          "type": "http",
+          "url": "https://moct-plugin.ddvnguyen.com/plugin/hooks/task-insights"
+        },
+        "timeout_ms": 10000
+      },
+      {
+        "key": "context_digest_on_comment",
+        "name": "Digest issue activity",
+        "description": "Records run activity and timeline rows for comments, status changes and task start/completion. Stores comment ids and lengths only, never bodies.",
+        "triggers": ["event"],
+        "events": [
+          "comment.created",
+          "issue.status_changed",
+          "task.started",
+          "task.completed",
+          "task.failed"
+        ],
+        "transport": {
+          "type": "http",
+          "url": "https://moct-plugin.ddvnguyen.com/plugin/hooks/digest"
+        },
+        "timeout_ms": 10000
+      }
+    ],
+
+    "resources": [{ "type": "skill", "key": "moct-memory", "entry": "skills/moct-memory/SKILL.md" }]
+  }
+}

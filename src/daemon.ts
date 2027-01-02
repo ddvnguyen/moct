@@ -43,6 +43,8 @@ import { isEntrypoint } from "./entrypoint.js";
 import { stateRoot } from "./domain/config.js";
 import { forbiddenDbPaths, wireShutdown, type ShutdownDeps } from "./mcp.js";
 import { TeamRoomStore } from "./team-room/store.js";
+import { pluginEnvFromEnv } from "./plugin/config.js";
+import { startPluginListener } from "./plugin/listener.js";
 import { TursoRepository } from "./store/turso-repository.js";
 import type { Store } from "./store/store-interface.js";
 import { createFleetMcpServer } from "./surfaces/mcp/server.js";
@@ -223,6 +225,12 @@ async function main(): Promise<void> {
   // The one and only open. A request never constructs a repository.
   const store = await TursoRepository.open(env.stateDir, env.dbPath);
   const team = new TeamRoomStore(store.teamDb(), env.dbPath, env.backupDir);
+  // Plugin listener (M-1229): off unless MOCT_PLUGIN_PORT and MOCT_PLUGIN_INSTALLATIONS are both set.
+  const pluginEnv = pluginEnvFromEnv();
+  if (pluginEnv) {
+    await startPluginListener({ env: pluginEnv, db: store.teamDb(), memory: team.memory });
+    console.error(`fleet-backend: plugin listener on 127.0.0.1:${pluginEnv.port}`);
+  }
   // Fold operations stored before schema v7 into the read models (once; marker in meta).
   const backfill = await team.backfillProjections();
   console.error(
@@ -243,7 +251,8 @@ async function main(): Promise<void> {
   const sweepMemory = (): void => {
     team.memory.sweep().then(
       (expired) => {
-        if (expired > 0) console.error(`fleet-backend: memory sweep expired ${expired} idle entries`);
+        if (expired > 0)
+          console.error(`fleet-backend: memory sweep expired ${expired} idle entries`);
       },
       (exc: unknown) => console.error(`fleet-backend: memory sweep failed: ${String(exc)}`),
     );

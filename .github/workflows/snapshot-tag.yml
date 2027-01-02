@@ -12,11 +12,11 @@ name: snapshot-tag
 
 on:
   schedule:
-    - cron: '5 0 * * *'
+    - cron: "5 0 * * *"
   workflow_dispatch:
     inputs:
       date:
-        description: 'Snapshot date token (ddMMyy, e.g. 20Oct26). Default: today (UTC).'
+        description: "Snapshot date token (ddMMyy, e.g. 20Oct26). Default: today (UTC)."
         required: false
         type: string
 
@@ -53,7 +53,7 @@ jobs:
           set -euo pipefail
           if [ -n "${INPUT_DATE:-}" ]; then
             TOKEN="$INPUT_DATE"
-            if ! printf '%s' "$TOKEN" | grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$'; then
+            if ! grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$' <<< "$TOKEN"; then
               echo "date input must look like ddMMyy (20Oct26), got: $TOKEN" >&2
               exit 2
             fi
@@ -65,9 +65,11 @@ jobs:
           git fetch --no-tags origin "$BRANCH"
           SHA="$(git rev-parse "origin/$BRANCH")"
           TAG="snapshot/$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "token=$TOKEN"
+            echo "sha=$SHA"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Cut the annotated tag
         run: |

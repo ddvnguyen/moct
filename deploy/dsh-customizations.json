@@ -1,11 +1,8 @@
 {
   "repos": [
     {
-      "repo": "ddvnguyen/moct-dsh-team-room",
-      "packages": [
-        { "name": "@ddvnguyen/moct-dsh-team-room", "dir": "." },
-        { "name": "@ddvnguyen/dsh-sidebar", "dir": "packages/sidebar" }
-      ]
+      "repo": "ddvnguyen/dsh-orchestration",
+      "packages": [{ "name": "@ddvnguyen/dsh-sidebar", "dir": "packages/sidebar" }]
     }
   ],
   "patches": [

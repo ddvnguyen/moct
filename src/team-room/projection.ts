@@ -18,7 +18,10 @@ import type { TeamDb } from "../store/team-db.js";
 import type { OperationRecord } from "./store.js";
 
 /** One replay page, the shape TeamRoomStore.page returns. */
-export type PageReader = (workspaceId: string, afterSequence: number) => Promise<{ operations: OperationRecord[]; hasMore: boolean }>;
+export type PageReader = (
+  workspaceId: string,
+  afterSequence: number,
+) => Promise<{ operations: OperationRecord[]; hasMore: boolean }>;
 
 export const KIND_TURN_RECORDED = "team/session-turn-recorded";
 export const KIND_SESSION_BOUND = "team/thread-session-bound";
@@ -53,7 +56,11 @@ function count(value: unknown): number | null {
 }
 
 /** Fold one stored operation into every read model it has a projector for. */
-export async function projectOperation(db: TeamDb, workspaceId: string, record: OperationRecord): Promise<void> {
+export async function projectOperation(
+  db: TeamDb,
+  workspaceId: string,
+  record: OperationRecord,
+): Promise<void> {
   const data = record["data"];
   if (!isObject(data)) return;
   switch (record.kind) {
@@ -70,13 +77,20 @@ export async function projectOperation(db: TeamDb, workspaceId: string, record: 
   }
 }
 
-async function projectTurn(db: TeamDb, workspaceId: string, record: OperationRecord, data: Json): Promise<void> {
+async function projectTurn(
+  db: TeamDb,
+  workspaceId: string,
+  record: OperationRecord,
+  data: Json,
+): Promise<void> {
   const sessionId = text(data["sessionId"]);
   const memberId = text(data["memberId"]);
   const endedAt = text(data["endedAt"]);
   if (sessionId === null || memberId === null || endedAt === null) return;
   const usage = isObject(data["usage"]) ? data["usage"] : {};
-  const threadRefs = Array.isArray(data["threadRefs"]) ? data["threadRefs"].filter((ref) => typeof ref === "string") : [];
+  const threadRefs = Array.isArray(data["threadRefs"])
+    ? data["threadRefs"].filter((ref) => typeof ref === "string")
+    : [];
   await db.run(
     `INSERT OR IGNORE INTO team_turns(workspace_id, sequence, operation_id, session_id, member_id, turn, started_at, ended_at,
        tool_calls, run_ms, uncached_input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, thread_refs_json)
@@ -105,7 +119,12 @@ interface BindingRow {
   slotSequence: number | null;
 }
 
-async function readBinding(db: TeamDb, workspaceId: string, threadRef: string, memberId: string): Promise<BindingRow | undefined> {
+async function readBinding(
+  db: TeamDb,
+  workspaceId: string,
+  threadRef: string,
+  memberId: string,
+): Promise<BindingRow | undefined> {
   const row = await db.get(
     "SELECT session_sequence, slot_sequence FROM team_thread_bindings WHERE workspace_id = ? AND thread_ref = ? AND member_id = ?",
     workspaceId,
@@ -119,7 +138,12 @@ async function readBinding(db: TeamDb, workspaceId: string, threadRef: string, m
   };
 }
 
-async function projectSessionBound(db: TeamDb, workspaceId: string, record: OperationRecord, data: Json): Promise<void> {
+async function projectSessionBound(
+  db: TeamDb,
+  workspaceId: string,
+  record: OperationRecord,
+  data: Json,
+): Promise<void> {
   const threadRef = text(data["threadRef"]);
   const memberId = text(data["memberId"]);
   const sessionId = text(data["sessionId"]);
@@ -149,7 +173,12 @@ async function projectSessionBound(db: TeamDb, workspaceId: string, record: Oper
   );
 }
 
-async function projectInstanceBound(db: TeamDb, workspaceId: string, record: OperationRecord, data: Json): Promise<void> {
+async function projectInstanceBound(
+  db: TeamDb,
+  workspaceId: string,
+  record: OperationRecord,
+  data: Json,
+): Promise<void> {
   const threadRef = text(data["threadRef"]);
   const memberId = text(data["memberId"]);
   const slot = count(data["slot"]);
@@ -203,7 +232,11 @@ async function projectInstanceBound(db: TeamDb, workspaceId: string, record: Ope
  * generation is a conflict this must not paper over. Nothing here reads
  * latestSummary, so a backfilled generation never hides an earlier one.
  */
-async function projectSummaryCommitted(db: TeamDb, record: OperationRecord, data: Json): Promise<void> {
+async function projectSummaryCommitted(
+  db: TeamDb,
+  record: OperationRecord,
+  data: Json,
+): Promise<void> {
   const threadRef = text(data["threadRef"]);
   const generation = count(data["generation"]);
   const trigger = data["trigger"];
@@ -249,11 +282,16 @@ function summaryModel(value: unknown): string {
  * fresh database that already projected these operations in the append transaction is
  * left untouched.
  */
-export async function backfillSummaryProjection(db: TeamDb, page: PageReader): Promise<{ projected: number; skipped: boolean }> {
+export async function backfillSummaryProjection(
+  db: TeamDb,
+  page: PageReader,
+): Promise<{ projected: number; skipped: boolean }> {
   return db.transaction(async () => {
     const done = await db.get("SELECT value FROM meta WHERE key = ?", SUMMARY_PROJECTION_META_KEY);
     if (done !== undefined) return { projected: 0, skipped: true };
-    const workspaces = await db.all("SELECT DISTINCT workspace_id FROM team_operations ORDER BY workspace_id");
+    const workspaces = await db.all(
+      "SELECT DISTINCT workspace_id FROM team_operations ORDER BY workspace_id",
+    );
     let projected = 0;
     for (const row of workspaces) {
       const workspaceId = String(row["workspace_id"]);
@@ -271,7 +309,11 @@ export async function backfillSummaryProjection(db: TeamDb, page: PageReader): P
         after = last.sequence;
       }
     }
-    await db.run("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", SUMMARY_PROJECTION_META_KEY, utcnowIso());
+    await db.run(
+      "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+      SUMMARY_PROJECTION_META_KEY,
+      utcnowIso(),
+    );
     return { projected, skipped: false };
   });
 }

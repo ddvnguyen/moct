@@ -1,7 +1,17 @@
 {
   "repos": {
-    "moct":    { "repo": "ddvnguyen/moct",               "stable": "main",   "integration": "integration" },
-    "dsh":     { "repo": "ddvnguyen/deepseek-harness",   "stable": "master", "integration": "integration" },
-    "plugins": { "repo": "ddvnguyen/moct-dsh-team-room", "stable": "master", "integration": "integration" }
+    "moct": { "repo": "ddvnguyen/moct", "stable": "main", "integration": "integration" },
+    "dsh": {
+      "repo": "ddvnguyen/deepseek-harness",
+      "stable": "master",
+      "integration": "integration",
+      "lanes": "deploy-lanes",
+      "upstream": "deepseek-ai/deepseek-harness"
+    },
+    "plugins": {
+      "repo": "ddvnguyen/dsh-orchestration",
+      "stable": "customizations",
+      "integration": "customizations"
+    }
   }
 }

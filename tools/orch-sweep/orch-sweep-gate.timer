@@ -1,0 +1,11 @@
+[Unit]
+Description=Run orch-sweep --gate every 10 minutes (M-705)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=15s
+Unit=orch-sweep-gate.service
+
+[Install]
+WantedBy=timers.target

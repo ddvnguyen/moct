@@ -1,0 +1,14 @@
+{
+  "name": "dsh-mcp-proxy",
+  "version": "1.0.0",
+  "description": "Signed-in pass-through to dsh-mcp-server-pro on dsh-z (M-1246)",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.check.mjs"
+  },
+  "dependencies": {
+    "jose": "^6.3.1"
+  }
+}

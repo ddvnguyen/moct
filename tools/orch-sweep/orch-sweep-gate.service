@@ -1,0 +1,14 @@
+[Unit]
+Description=M-705 deterministic orch-sweep --gate watcher (no model tokens)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/../workspace/orch-gate
+Environment=HOME=%h
+Environment=TMPDIR=%h/../workspace/tmp/orch-sweep-gate
+Environment=XDG_CACHE_HOME=%h/../workspace/cache/xdg
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/mnt/workspace/bin
+ExecStart=/mnt/workspace/bin/orch-sweep-gate
+TimeoutStartSec=4min
+Nice=10

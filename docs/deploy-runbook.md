@@ -151,26 +151,162 @@ Architect marker on the stack PR first.
 
 ## The lane map
 
-| lane | unit | root | port | role |
-|---|---|---|---|---|
-| MOCT-X | `moct-x.service` | `/mnt/workspace/clouds/moct-x` | 8210 | **data of record** (`FLEET_DB_PATH=/mnt/workspace/clouds/moct-x/data/moct.db`) |
-| DSH lane x | `dsh-x.service` | `/mnt/workspace/clouds/dsh-x` | 3181 | rotating alpha lane |
-| DSH lane z | `dsh-z.service` | `/mnt/workspace/clouds/dsh-z` | 3180 | rotating alpha lane |
+| lane | host / container | unit | root | port | role |
+|---|---|---|---|---|---|
+| MOCT-X | `server-00` | `moct-x.service` | `/mnt/workspace/clouds/moct-x` | 8210 | **data of record** (`FLEET_DB_PATH=/mnt/workspace/clouds/moct-x/data/moct.db`) |
+| DSH lane x | `server-02` (`mi12s-server-02`, `dsh-x`) | `dsh-x.service` | `/mnt/workspace/clouds/dsh-x` | 3181 | **manual/Owner-approved only**; DSH 0.4.0-rc.1 |
+| DSH lane z | `server-01` (`cachyos-server-01`, Incus `dsh-z`) | `dsh-z.service` | `/mnt/workspace/clouds/dsh-z` | 3180 | rotating lane; DSH 0.3.0-rc.5 |
 
 Both DSH lanes run with `DSH_HOME=<lane-root>/data/home` and
 `MOCT_TEAM_URL=http://127.0.0.1:8210` — the lanes talk to MOCT-X, which holds
 the data of record.
 
+### Lane placement and deploy entry point after M-1220 (M-1231)
+
+- **Lane z** runs in the `dsh-z` Incus container on `server-01`
+  (`cachyos-server-01`, `100.108.233.103`), root
+  `/mnt/workspace/clouds/dsh-z`, public `https://dsh-z.ddvnguyen.com`. Its
+  current release is `af5e0af6032219215b4f3a8843e5cb39d51a7bdb`
+  (`deploy-lanes`, DSH `0.3.0-rc.5`); the rollback release
+  `42235f1263a2e7bd2e07617d27f498dcbb77a261` is kept in the container.
+- **Lane x** runs on `server-02` (`mi12s-server-02`, DSH `0.4.0-rc.1`) and is
+  **manual/Owner-approved only**: do not deploy `dsh-x` from GitHub Actions,
+  the Komodo `dsh-lane-deploy` action, or `scripts/deploy/dsh-lane-deploy.sh`.
+  The wrapper refuses a live lane x run.
+- **GitHub Actions** `.github/workflows/dsh-lane-deploy.yml` is **retired**
+  (`moct#125`): deleted from `integration`; it only ever reached `server-00`,
+  its live dispatch was refused (`M-1220`), and the Komodo `dsh-lane-deploy`
+  action + `scripts/deploy/dsh-lane-deploy.sh` are the only deploy paths now.
+  The lane z floor `0.3.0-rc.5` is enforced by the wrapper and by
+  `scripts/deploy/dsh-version-guard.py`.
+- **Lane z is deployed by hand** with the `incus exec` command below. The
+  Komodo Action `dsh-lane-deploy` still targets `server-00`, so the wrapper
+  refuses its live lane z runs until the Action is repointed into `dsh-z`. The
+  wrapper also refuses any lane z product older than DSH `0.3.0-rc.5`.
+
+#### Deploy lane z on server-01 (dry run first)
+
+Run this on `cachyos-server-01`, which
+enters `dsh-z` and runs the reviewed wrapper from this repository:
+
+```sh
+incus exec dsh-z --user 1000 --group 1000 -- env \
+  HOME=/home/ddv XDG_RUNTIME_DIR=/run/user/1000 TMPDIR=/mnt/workspace/tmp \
+  bash -c 'export PATH=/home/ddv/.nvm/versions/node/v24.24.0/bin:/home/ddv/.local/bin:/usr/local/bin:/usr/bin:/bin && cd /mnt/workspace/clouds/dsh-z/src/moct && git fetch -q origin integration && git checkout -q --detach origin/integration && bash scripts/deploy/dsh-lane-deploy.sh --lane z --ref integration --dsh-version 0.3.0-rc.5 --dry-run 0'
+```
+
+The container needs a C compiler for the native addon build. If `cc` is
+missing, install it once as root:
+`incus exec dsh-z -- apt-get install -y --no-install-recommends gcc libc6-dev`.
+
+Use `--dry-run 1` first. It must print
+`lane target: lane=z host=server-01 container=dsh-z` and
+`version guard OK: 0.3.0-rc.5 satisfies >=0.3.0-rc.5 <0.4.0`; a 0.2.2-rc.5
+product (plain `integration` without `--dsh-version`) fails the guard and
+changes nothing. Verify after a run from any host:
+
+```sh
+ssh cachyos-server-01 'incus exec dsh-z -- sh -c "readlink /mnt/workspace/clouds/dsh-z/current; cat /mnt/workspace/clouds/dsh-z/current/manifest.json"'
+curl -sS -o /dev/null -w '%{http_code}\n' https://dsh-z.ddvnguyen.com/
+```
+
+Before a real run, back up `data/home/profiles/web` (the customization step
+edits it, and moving `current` back does not undo that). Source changes must be
+committed to `deploy-lanes` or `dsh-orchestration` `customizations`: a hand
+hotfix in a release is lost on the next build.
+
+Rollback inside `dsh-z`: point `current` back at
+the previous release, then
+`systemctl --user restart dsh-z.service` with `XDG_RUNTIME_DIR=/run/user/1000`.
+
+#### DSH `integration` vs `deploy-lanes` divergence (M-1231)
+
+`deepseek-harness` `integration` is still `0.2.2-rc.5`, while `deploy-lanes` is
+`0.3.0-rc.5` (`51693fe1e7`). Merging `deploy-lanes` into `integration` conflicts
+in 238 files, so the smallest safe alignment is the **version floor**: lane z
+requires `--dsh-version 0.3.0-rc.5` (the deploy-lanes replay) and refuses a
+plain `ref=integration`/`ref=stable` product on lane z. The feature-preserving
+port (`deepseek-harness#53`, `port/m-1153-realmerge`, 0.3.0-rc.5) is still
+blocked on failing checks; do not merge it as part of a lane deploy fix.
+
+## Restoring a lane's lifecycle
+
+The two DSH units live in this repository — `deploy/systemd/dsh-x.service` and
+`deploy/systemd/dsh-z.service` — as the **source of record**. The lane's
+lifecycle belongs to them: the unit owns the port, the trusted-host list
+(including the tunnel peer `10.88.0.1`), the `MOCT_TEAM_*` environment and the
+restart. No repo script may take the port or start a host by hand.
+
+```bash
+install -m 0644 deploy/systemd/dsh-x.service ~/.config/systemd/user/
+install -m 0644 deploy/systemd/dsh-z.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now dsh-x dsh-z
+systemctl --user is-active dsh-x dsh-z && ss -ltnp | grep -E '3181|3180'
+```
+
+The install command **overwrites** the host's copy, so the repository copy wins
+on every restore; drift between the two is repaired by running it again.
+
+### What those files restore — and what they do not
+
+The unit is the lane's **lifecycle**. The lane's **content** comes from three
+further steps, each with its own owner:
+
+1. **The release deploy** — the release tree, the `current` switch, the unit
+   restart and the smoke — is the **fork's** `scripts/deploy/dsh-deploy.sh`
+   (`ddvnguyen/deepseek-harness`). The lane workflow checks the fork out as
+   `deploy-scripts/` (its reviewed `integration` branch) and runs
+   `bash deploy-scripts/scripts/deploy/dsh-deploy.sh`. It refuses to run without
+   the unit, and it requires the unit to carry `--host 0.0.0.0`.
+2. **The customizations install** — the lane profile's packages and the codex-ui
+   sidebar patch — is **this repository's own**
+   `scripts/deploy/dsh-customizations-deploy.sh`. It touches the profile, not
+   the unit.
+3. **The sidebar bootstrap** — `deploy-dsh-x-sidebar.sh` in
+   `ddvnguyen/moct-dsh-team-room` — is the only path that installs the
+   lane-local applier copy (`<lane-root>/scripts/codex-ui-sidebar-patch/`), the
+   `apply-codex-ui-sidebar-patch.sh` wrapper and the profile's `postinstall`
+   hook. Run it once, by hand, from a checkout of that repository **before** the
+   customizations install: without that wrapper the next `pnpm install` either
+   fails or leaves codex-ui unpatched, i.e. the lane comes up with no Teams tab.
+
+Two facts a rebuilt host has to respect. The units hard-code `/home/ddv` and
+`/mnt/workspace/clouds/<lane>`, so a host with a different layout edits those
+lines by hand — there is no template step, and the lane tree is a host fact.
+And the credentials-bearing `EnvironmentFile=-<lane-root>/data/moct.env` is host
+state, deliberately **not** kept in this repository.
+
+### Surviving a reboot
+
+Both units are `enabled`, the user session lingers
+(`loginctl show-user <user> -p Linger` → `Linger=yes`) and the
+`default.target.wants` symlinks carry them into the user session at boot. That
+is not an argument — it has been measured: when the host rebooted on
+2026-10-21 at 13:45 (+07) both units were active again at `13:45:47`, with
+`NRestarts=0`, and owned their ports.
+
+### One lane fact that is not yet per lane
+
+The applier wrapper and the profile's `postinstall` hook currently point at
+**lane x's** paths — lane z's profile runs lane x's wrapper — and lane z has no
+copy of the three files in its own tree. A restored lane z needs its own copy;
+the bootstrap script does not create one today.
 Host prerequisites for a DSH lane deploy (notably `dsh-z`): `node`, `pnpm`,
 `gcc`, and `rsync` must be present on the deploy host's `PATH`.
 
 ## The rotation rule
 
 Lane x and lane z rotate between `integration` (alpha) and `stable`
-(released). The rotation is **always an explicit dispatch** of
-`.github/workflows/dsh-lane-deploy.yml` with a `lane` and a `ref`. It is never
-automatic, never time-based, and never triggered by a push: a lane changes
-only when a human says so, and the dispatch input is the audit trail.
+(released). The rotation is **always an explicit trigger** with a `lane` and a
+`ref`. It is never automatic, never time-based, and never triggered by a push:
+a lane changes only when a human says so, and the trigger input is the audit
+trail.
+
+**After M-1220** the GitHub Actions `dsh-lane-deploy.yml` workflow is
+retired (`moct#125`); it can no longer be dispatched at all. Lane z is deployed
+by hand inside `dsh-z` on `server-01` (above), and lane x stays
+manual/Owner-approved only.
 
 `ref` takes one of:
 
@@ -181,6 +317,18 @@ only when a human says so, and the dispatch input is the audit trail.
 The workflow resolves every requested ref to a sha with `git ls-remote`
 (a branch to its head, a tag to its **peeled** sha) and fails loudly, naming
 the repo and the ref, when it is missing.
+
+**Choosing the DSH version.** Set `dsh_version` (for example `0.3.0-rc.5`) to
+build the product from the upstream release `dsh-v<version>` plus the lane
+changes on the fork's `deploy-lanes` branch; `ref` then only picks the plugins
+branch. `scripts/deploy/dsh-replay-lanes.sh` does this and stops if a release
+tag is missing or the lane changes do not apply. A version is supported for a
+lane when that step passes, the product builds, a `dry_run` passes, the
+installed plugins accept it, and it is not older than the lane profiles
+require. **Lane z requires `>= 0.3.0-rc.5` (M-1231)**; the wrapper and the
+workflow both enforce that floor so a 0.2.2-rc.5 `integration` build cannot
+revert lane z. It cannot be combined with `ref=snapshot`. The break-glass
+wrapper takes `--dsh-version`.
 
 **The front door.** Because the two lanes share the conversation state, the
 user should keep talking to **one** hostname while the lanes rotate behind
@@ -334,6 +482,28 @@ The path, in order:
    `exit`, so an ERR-only rollback would miss every failure after the install
    step. The rollback happens before the script returns.
 
+   The rollback then **asserts what it restored** instead of trusting the
+   install: every patched target must be back in `node_modules` (a target that
+   was only a transitive dependency is not put back by pnpm), every manifest
+   package the snapshot's `package.json` depended on must be back, and
+   `dshmarket` must be the exact version that `package.json` pins (a range pin
+   cannot be compared and is skipped with a warning). A failed
+   assertion prints `FATAL: rollback left <target> missing from the profile`
+   or `FATAL: rollback restored dshmarket <got>, package.json pins <want>` and
+   leaves the deploy red.
+
+   `rollback done: the profile is back at the state of <backup dir>` is
+   printed **only** when those assertions hold, so its absence in a failed run
+   is itself a signal: the profile was not proven restored and must be repaired
+   by hand. Its presence means the restored package set was checked, not
+   assumed.
+
+   One failure never reaches the rollback: a manifest that still carries the
+   legacy single `patch` object stops the deploy before the profile is touched
+   with `manifest uses the legacy single 'patch' key — migrate it to
+   'patches[]'`. Fix the manifest to use `patches[]`; nothing was installed, so
+   there is nothing to roll back.
+
 The deploy's **stdout** is its data channel (the manifest and the packed
 packages are read back from it) and its **log** goes to stderr. Both streams
 show up in the CI log.
@@ -343,6 +513,17 @@ show up in the CI log.
 The patch appliers take the package directory as their argument and also
 accept `--check`, which reports and writes nothing, and `--verify`, which
 asserts that the installed package carries its patch.
+
+The `.orig` files the appliers keep next to the patched files only exist when
+an applier actually patched something. Against a floating `dshmarket` that
+resolves to 1.66.46 or newer, the trusted-host applier stands down with
+"dshmarket <version> already carries the trusted-authority fix", writes no
+`.orig` file and needs none. The runbook step that restores from `.orig`
+applies only to a package the applier actually patched.
+
+The rollback's `dshmarket` check reads the expected version from the restored
+`pnpm-lock.yaml`, not from the manifest spec, so it still fires when the
+manifest carries a range.
 
 ## Rollback
 

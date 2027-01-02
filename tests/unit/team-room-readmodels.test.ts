@@ -16,7 +16,16 @@ const WS = "ws-1";
 const M1 = "member:one";
 const M2 = "member:two";
 
-type Usage = Partial<Record<"uncachedInputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens", number | null>>;
+type Usage = Partial<
+  Record<
+    | "uncachedInputTokens"
+    | "outputTokens"
+    | "cacheReadTokens"
+    | "cacheWriteTokens"
+    | "reasoningTokens",
+    number | null
+  >
+>;
 
 const turnOp = (
   sequence: number,
@@ -51,7 +60,13 @@ const turnOp = (
   },
 });
 
-const sessionBound = (sequence: number, threadRef: string, memberId: string, sessionId: string, reason = "new") => ({
+const sessionBound = (
+  sequence: number,
+  threadRef: string,
+  memberId: string,
+  sessionId: string,
+  reason = "new",
+) => ({
   sequence,
   operationId: `op-${sequence}`,
   kind: "team/thread-session-bound",
@@ -79,8 +94,18 @@ describe("team room read models — usage", () => {
   it("sums recorded Turns and counts the Turns that did not report a figure", async () => {
     const h = await startHarness();
     expect(await append(h, turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}))).toBe(201);
-    expect(await append(h, turnOp(2, M1, "s-1", "2026-10-12T11:00:00.000Z", { uncachedInputTokens: null, cacheReadTokens: null }))).toBe(201);
-    expect(await append(h, turnOp(3, M2, "s-2", "2026-10-13T09:00:00.000Z", { outputTokens: 40 }))).toBe(201);
+    expect(
+      await append(
+        h,
+        turnOp(2, M1, "s-1", "2026-10-12T11:00:00.000Z", {
+          uncachedInputTokens: null,
+          cacheReadTokens: null,
+        }),
+      ),
+    ).toBe(201);
+    expect(
+      await append(h, turnOp(3, M2, "s-2", "2026-10-13T09:00:00.000Z", { outputTokens: 40 })),
+    ).toBe(201);
 
     const { status, body } = await usage(h, `workspaceId=${WS}`);
     expect(status).toBe(200);
@@ -114,7 +139,10 @@ describe("team room read models — usage", () => {
     await append(h, turnOp(3, M2, "s-3", "2026-10-13T00:00:00.000Z", {}));
 
     const byDay = await usage(h, `workspaceId=${WS}&groupBy=day`);
-    expect(byDay.body.rows.map((r: any) => [r.key, r.turns])).toEqual([["2026-10-12", 2], ["2026-10-13", 1]]);
+    expect(byDay.body.rows.map((r: any) => [r.key, r.turns])).toEqual([
+      ["2026-10-12", 2],
+      ["2026-10-13", 1],
+    ]);
 
     const bySession = await usage(h, `workspaceId=${WS}&groupBy=session&memberId=${M1}`);
     expect(bySession.body.rows.map((r: any) => r.key)).toEqual(["s-1", "s-2"]);
@@ -124,7 +152,10 @@ describe("team room read models — usage", () => {
     expect(total.body.rows[0]).toMatchObject({ key: "total", turns: 3 });
 
     // since is inclusive, until is exclusive.
-    const window = await usage(h, `workspaceId=${WS}&groupBy=total&since=2026-10-12T23:59:59.000Z&until=2026-10-13T00:00:00.000Z`);
+    const window = await usage(
+      h,
+      `workspaceId=${WS}&groupBy=total&since=2026-10-12T23:59:59.000Z&until=2026-10-13T00:00:00.000Z`,
+    );
     expect(window.body.rows[0]).toMatchObject({ turns: 1 });
 
     const none = await usage(h, `workspaceId=${WS}&memberId=member:nobody`);
@@ -136,7 +167,9 @@ describe("team room read models — usage", () => {
     const op = turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {});
     expect(await append(h, op)).toBe(201);
     expect(await append(h, op)).toBe(200); // replay
-    expect(await append(h, turnOp(1, M1, "s-9", "2026-10-12T10:00:00.000Z", {}), "ws-other")).toBe(409); // operationId reuse, rejected
+    expect(await append(h, turnOp(1, M1, "s-9", "2026-10-12T10:00:00.000Z", {}), "ws-other")).toBe(
+      409,
+    ); // operationId reuse, rejected
 
     const { body } = await usage(h, `workspaceId=${WS}&groupBy=total`);
     expect(body.rows[0].turns).toBe(1);
@@ -147,9 +180,28 @@ describe("team room read models — usage", () => {
   it("stores an operation it cannot project and leaves the read model alone", async () => {
     const h = await startHarness();
     // Missing sessionId, data not an object, a different kind: all are plain log entries.
-    expect(await append(h, { ...turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}), data: { memberId: M1, endedAt: "2026-10-12T10:00:00.000Z" } })).toBe(201);
-    expect(await append(h, { sequence: 2, operationId: "op-2", kind: "team/session-turn-recorded", data: "nope" })).toBe(201);
-    expect(await append(h, { sequence: 3, operationId: "op-3", kind: "team/message-sent", data: { text: "hi" } })).toBe(201);
+    expect(
+      await append(h, {
+        ...turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}),
+        data: { memberId: M1, endedAt: "2026-10-12T10:00:00.000Z" },
+      }),
+    ).toBe(201);
+    expect(
+      await append(h, {
+        sequence: 2,
+        operationId: "op-2",
+        kind: "team/session-turn-recorded",
+        data: "nope",
+      }),
+    ).toBe(201);
+    expect(
+      await append(h, {
+        sequence: 3,
+        operationId: "op-3",
+        kind: "team/message-sent",
+        data: { text: "hi" },
+      }),
+    ).toBe(201);
 
     expect((await usage(h, `workspaceId=${WS}&groupBy=total`)).body.rows).toEqual([]);
     const head = await (await h.get(`/team/v1/operations/head?workspaceId=${WS}`)).json();
@@ -158,9 +210,20 @@ describe("team room read models — usage", () => {
 
   it("treats a negative or fractional figure as not reported", async () => {
     const h = await startHarness();
-    await append(h, turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", { outputTokens: -5, uncachedInputTokens: 1.5 }));
+    await append(
+      h,
+      turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {
+        outputTokens: -5,
+        uncachedInputTokens: 1.5,
+      }),
+    );
     const { body } = await usage(h, `workspaceId=${WS}&groupBy=total`);
-    expect(body.rows[0]).toMatchObject({ outputTokens: 0, unknownOutputTurns: 1, uncachedInputTokens: 0, unknownInputTurns: 1 });
+    expect(body.rows[0]).toMatchObject({
+      outputTokens: 0,
+      unknownOutputTurns: 1,
+      uncachedInputTokens: 0,
+      unknownInputTurns: 1,
+    });
   });
 
   it("answers 400 for a bad query", async () => {
@@ -168,7 +231,9 @@ describe("team room read models — usage", () => {
     expect((await usage(h, "")).status).toBe(400);
     expect((await usage(h, `workspaceId=${WS}&groupBy=model`)).status).toBe(400);
     expect((await usage(h, `workspaceId=${WS}&since=yesterday`)).status).toBe(400);
-    expect((await h.request(`/team/v1/usage?workspaceId=${WS}`, { method: "POST" })).status).toBe(405);
+    expect((await h.request(`/team/v1/usage?workspaceId=${WS}`, { method: "POST" })).status).toBe(
+      405,
+    );
   });
 });
 
@@ -179,13 +244,31 @@ describe("team room read models — bindings", () => {
     await append(h, instanceBound(2, "thread:a", M1, 1));
     await append(h, sessionBound(3, "thread:a", M2, "s-9", "cold-restart"));
 
-    const byThread = await (await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)).json();
+    const byThread = await (
+      await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)
+    ).json();
     expect(byThread.bindings).toEqual([
-      { threadRef: "thread:a", memberId: M1, sessionId: "s-1", sessionReason: "new", slot: 1, slotBoundAt: "2026-10-13T11:52:47.004Z" },
-      { threadRef: "thread:a", memberId: M2, sessionId: "s-9", sessionReason: "cold-restart", slot: null, slotBoundAt: null },
+      {
+        threadRef: "thread:a",
+        memberId: M1,
+        sessionId: "s-1",
+        sessionReason: "new",
+        slot: 1,
+        slotBoundAt: "2026-10-13T11:52:47.004Z",
+      },
+      {
+        threadRef: "thread:a",
+        memberId: M2,
+        sessionId: "s-9",
+        sessionReason: "cold-restart",
+        slot: null,
+        slotBoundAt: null,
+      },
     ]);
 
-    const byMember = await (await h.get(`/team/v1/bindings?workspaceId=${WS}&memberId=${M1}`)).json();
+    const byMember = await (
+      await h.get(`/team/v1/bindings?workspaceId=${WS}&memberId=${M1}`)
+    ).json();
     expect(byMember.bindings).toHaveLength(1);
   });
 
@@ -196,7 +279,9 @@ describe("team room read models — bindings", () => {
     await append(h, instanceBound(6, "thread:a", M1, 0));
     await append(h, instanceBound(9, "thread:a", M1, 1));
 
-    const { bindings } = await (await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)).json();
+    const { bindings } = await (
+      await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)
+    ).json();
     expect(bindings).toHaveLength(1);
     expect(bindings[0]).toMatchObject({ sessionId: "s-2", sessionReason: "cold-restart", slot: 1 });
   });
@@ -205,16 +290,23 @@ describe("team room read models — bindings", () => {
     const h = await startHarness();
     await append(h, sessionBound(7, "thread:a", M1, "s-new"));
     await append(h, sessionBound(3, "thread:a", M1, "s-old")); // arrives late, lower sequence
-    const { bindings } = await (await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)).json();
+    const { bindings } = await (
+      await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=thread:a`)
+    ).json();
     expect(bindings[0].sessionId).toBe("s-new");
   });
 
   it("answers 400 unless exactly one of threadRef and memberId is given", async () => {
     const h = await startHarness();
     expect((await h.get(`/team/v1/bindings?workspaceId=${WS}`)).status).toBe(400);
-    expect((await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=t&memberId=m`)).status).toBe(400);
+    expect((await h.get(`/team/v1/bindings?workspaceId=${WS}&threadRef=t&memberId=m`)).status).toBe(
+      400,
+    );
     expect((await h.get("/team/v1/bindings?threadRef=t")).status).toBe(400);
-    expect((await h.request(`/team/v1/bindings?workspaceId=${WS}&threadRef=t`, { method: "POST" })).status).toBe(405);
+    expect(
+      (await h.request(`/team/v1/bindings?workspaceId=${WS}&threadRef=t`, { method: "POST" }))
+        .status,
+    ).toBe(405);
   });
 });
 
@@ -230,7 +322,11 @@ describe("team room read models — backfill of operations stored before v7", ()
   });
 
   /** An operation as an older build stored it: in the log, with no read-model row. */
-  async function storeUnprojected(repo: TursoRepository, workspaceId: string, record: { sequence: number; operationId: string; kind: string }): Promise<void> {
+  async function storeUnprojected(
+    repo: TursoRepository,
+    workspaceId: string,
+    record: { sequence: number; operationId: string; kind: string },
+  ): Promise<void> {
     await repo
       .teamDb()
       .run(
@@ -250,27 +346,47 @@ describe("team room read models — backfill of operations stored before v7", ()
     await storeUnprojected(repo, WS, turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}));
     await storeUnprojected(repo, WS, sessionBound(2, "thread:a", M1, "s-1"));
     await storeUnprojected(repo, WS, instanceBound(3, "thread:a", M1, 1));
-    await storeUnprojected(repo, "ws-2", { ...turnOp(1, M2, "s-2", "2026-10-13T10:00:00.000Z", {}), operationId: "ws2-op-1" });
+    await storeUnprojected(repo, "ws-2", {
+      ...turnOp(1, M2, "s-2", "2026-10-13T10:00:00.000Z", {}),
+      operationId: "ws2-op-1",
+    });
     // Page size is 1000; cross it so the paging path runs.
     for (let seq = 4; seq < 1010; seq += 1) {
-      await storeUnprojected(repo, WS, { sequence: seq, operationId: `bulk-${seq}`, kind: "team/message-sent" });
+      await storeUnprojected(repo, WS, {
+        sequence: seq,
+        operationId: `bulk-${seq}`,
+        kind: "team/message-sent",
+      });
     }
 
     const team = new TeamRoomStore(repo.teamDb());
-    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))).toEqual([]);
+    expect(await team.usage({ workspaceId: WS, groupBy: "total" })).toEqual([]);
 
     const first = await team.backfillProjections();
     expect(first.skipped).toBe(false);
     expect(first.projected).toBe(1009 + 1);
-    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({ turns: 1 });
-    expect((await team.usage({ workspaceId: "ws-2", groupBy: "total" }))[0]).toMatchObject({ turns: 1 });
+    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({
+      turns: 1,
+    });
+    expect((await team.usage({ workspaceId: "ws-2", groupBy: "total" }))[0]).toMatchObject({
+      turns: 1,
+    });
     expect(await team.bindings(WS, { threadRef: "thread:a" })).toEqual([
-      { threadRef: "thread:a", memberId: M1, sessionId: "s-1", sessionReason: "new", slot: 1, slotBoundAt: "2026-10-13T11:52:47.004Z" },
+      {
+        threadRef: "thread:a",
+        memberId: M1,
+        sessionId: "s-1",
+        sessionReason: "new",
+        slot: 1,
+        slotBoundAt: "2026-10-13T11:52:47.004Z",
+      },
     ]);
 
     const second = await team.backfillProjections();
     expect(second).toEqual({ projected: 0, skipped: true });
-    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({ turns: 1 });
+    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({
+      turns: 1,
+    });
     await repo.close();
   });
 
@@ -279,13 +395,17 @@ describe("team room read models — backfill of operations stored before v7", ()
     let repo = await TursoRepository.open(root, dbPath);
     let team = new TeamRoomStore(repo.teamDb());
     await team.backfillProjections();
-    expect(await team.append(WS, turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}))).toEqual({ status: "stored" });
+    expect(await team.append(WS, turnOp(1, M1, "s-1", "2026-10-12T10:00:00.000Z", {}))).toEqual({
+      status: "stored",
+    });
     await repo.close();
 
     repo = await TursoRepository.open(root, dbPath);
     team = new TeamRoomStore(repo.teamDb());
     expect((await team.backfillProjections()).skipped).toBe(true);
-    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({ turns: 1 });
+    expect((await team.usage({ workspaceId: WS, groupBy: "total" }))[0]).toMatchObject({
+      turns: 1,
+    });
     await repo.close();
   });
 
@@ -384,8 +504,22 @@ describe("team room read models — summaries", () => {
   it("projects each generation and serves the latest", async () => {
     const h = await startHarness();
     await append(h, summaryOp(1));
-    await append(h, summaryOp(2, {}, { generation: 2, trigger: "wrapup", text: "wrap up", at: "2026-10-13T13:00:00.000Z" }));
-    await append(h, summaryOp(3, {}, { generation: 3, trigger: "rolling", text: "third", at: "2026-10-13T14:00:00.000Z" }));
+    await append(
+      h,
+      summaryOp(
+        2,
+        {},
+        { generation: 2, trigger: "wrapup", text: "wrap up", at: "2026-10-13T13:00:00.000Z" },
+      ),
+    );
+    await append(
+      h,
+      summaryOp(
+        3,
+        {},
+        { generation: 3, trigger: "rolling", text: "third", at: "2026-10-13T14:00:00.000Z" },
+      ),
+    );
 
     const latest = await (await h.get("/team/v1/thread-summaries/thread:a")).json();
     expect(latest.generation).toBe(3);

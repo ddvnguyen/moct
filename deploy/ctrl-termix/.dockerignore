@@ -1,0 +1,2 @@
+# The Dockerfile copies nothing: keep ./data and sso.env out of the build context.
+*

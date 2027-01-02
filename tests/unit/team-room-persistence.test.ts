@@ -22,14 +22,19 @@ function scratch(): { root: string; dbPath: string } {
   return { root, dbPath: path.join(root, "fleet.db") };
 }
 
-const rec = (sequence: number) => ({ sequence, operationId: `op-${sequence}`, kind: "message.post" });
+const rec = (sequence: number) => ({
+  sequence,
+  operationId: `op-${sequence}`,
+  kind: "message.post",
+});
 
 describe("team room — restart (A2)", () => {
   it("keeps every appended operation across a close and reopen, and the sequence continues", async () => {
     const { root, dbPath } = scratch();
     let repo = await TursoRepository.open(root, dbPath);
     let team = new TeamRoomStore(repo.teamDb());
-    for (const seq of [1, 2, 3]) expect(await team.append("ws", rec(seq))).toEqual({ status: "stored" });
+    for (const seq of [1, 2, 3])
+      expect(await team.append("ws", rec(seq))).toEqual({ status: "stored" });
     await repo.close();
 
     repo = await TursoRepository.open(root, dbPath);
@@ -49,11 +54,20 @@ describe("team room — restart (A2)", () => {
   it("stamps schema v6, v7 and v8 on a fresh database", async () => {
     const { root, dbPath } = scratch();
     const repo = await TursoRepository.open(root, dbPath);
-    const meta = await TursoRepository.queryRows(dbPath, "SELECT key FROM meta WHERE key = 'schema_version:6'");
+    const meta = await TursoRepository.queryRows(
+      dbPath,
+      "SELECT key FROM meta WHERE key = 'schema_version:6'",
+    );
     expect(meta).toHaveLength(1);
-    const v7 = await TursoRepository.queryRows(dbPath, "SELECT key FROM meta WHERE key = 'schema_version:7'");
+    const v7 = await TursoRepository.queryRows(
+      dbPath,
+      "SELECT key FROM meta WHERE key = 'schema_version:7'",
+    );
     expect(v7).toHaveLength(1);
-    const v8 = await TursoRepository.queryRows(dbPath, "SELECT key FROM meta WHERE key = 'schema_version:8'");
+    const v8 = await TursoRepository.queryRows(
+      dbPath,
+      "SELECT key FROM meta WHERE key = 'schema_version:8'",
+    );
     expect(v8).toHaveLength(1);
     await repo.close();
   });
@@ -97,7 +111,10 @@ describe("team room — backup (contract §1)", () => {
     expect(file).toBe(path.join(backupDir, "moct-20261010T000000Z.db"));
     // The daemon keeps running and keeps writing after the copy.
     await team.append("ws", rec(3));
-    const copied = await TursoRepository.queryRows(file, "SELECT sequence FROM team_operations ORDER BY sequence");
+    const copied = await TursoRepository.queryRows(
+      file,
+      "SELECT sequence FROM team_operations ORDER BY sequence",
+    );
     expect(copied.map((r) => r["sequence"])).toEqual([1, 2]);
     await repo.close();
   });

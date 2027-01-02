@@ -30,6 +30,11 @@
     "build:clean": "npm run clean && npm run build",
     "prepack": "npm run build:clean",
     "typecheck": "tsgo --noEmit",
+    "lint": "biome lint .",
+    "lint:fix": "biome check --write .",
+    "format:check": "biome format .",
+    "lint:shell": "shellcheck -S warning $(git ls-files '*.sh')",
+    "lint:workflows": "actionlint .github/workflows/*.yml",
     "test": "vitest run",
     "parity": "PARITY=1 vitest run tests/parity/parity.test.ts",
     "snapshot:schemas": "node scripts/capture-tool-list.mjs",
@@ -40,8 +45,10 @@
     "@tursodatabase/database": "0.7.2"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^20.9.0",
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "lefthook": "^2.3.3",
     "typescript": "^5.9.3",
     "vitest": "^4.1.6"
   }

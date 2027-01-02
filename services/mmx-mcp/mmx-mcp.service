@@ -1,0 +1,16 @@
+[Unit]
+Description=MMX MCP for Claude Duet: status, Multica and MOCT tools (M-1117)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mmx-mcp
+Environment=HOME=/var/lib/mmx-mcp
+WorkingDirectory=/opt/mmx-mcp
+EnvironmentFile=/etc/mmx-mcp/env
+ExecStart=/usr/local/bin/node /opt/mmx-mcp/server.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

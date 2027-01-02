@@ -1,0 +1,50 @@
+{
+  "mcpServers": {
+    "stitch": {
+      "transport": "stdio",
+      "command": "/usr/local/bin/bun",
+      "args": ["x", "--bun", "@google/stitch@0.14.2", "mcp", "start"],
+      "env": {
+        "STITCH_API_KEY": "${STITCH_API_KEY}",
+        "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20",
+        "BUN_INSTALL_CACHE_DIR": "/var/cache/all-mcp-bun"
+      }
+    },
+    "stitch_actions": {
+      "transport": "stdio",
+      "command": "/usr/local/bin/node",
+      "args": ["/opt/all-mcp-gateway/stitch-actions.mjs"],
+      "env": {
+        "STITCH_API_KEY": "${STITCH_API_KEY}",
+        "STITCH_WORKSPACE": "d1343f3a-9b46-4325-9454-5663bd9dcc20"
+      }
+    },
+    "mmx": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8794/mcp",
+      "headers": { "Authorization": "Bearer ${MMX_SERVICE_TOKEN}" }
+    },
+    "github": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8795/mcp",
+      "headers": { "Authorization": "Bearer ${GH_MCP_SERVICE_TOKEN}" }
+    },
+    "termix": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8796/mcp",
+      "headers": { "Authorization": "Bearer ${TERMIX_MCP_SERVICE_TOKEN}" }
+    },
+    "grafana": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8000/mcp"
+    },
+    "searxng": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:3002/mcp"
+    },
+    "gemini": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8311/mcp"
+    }
+  }
+}

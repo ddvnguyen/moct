@@ -1,0 +1,19 @@
+[Unit]
+Description=DSH MCP pass-through proxy (dsh-mcp-proxy, M-1246)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dsh-mcp-proxy
+WorkingDirectory=/opt/dsh-mcp-proxy
+EnvironmentFile=/etc/dsh-mcp-proxy/env
+ExecStart=/usr/local/bin/node /opt/dsh-mcp-proxy/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

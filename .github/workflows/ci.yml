@@ -39,11 +39,31 @@ jobs:
       - name: Setup node
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
           cache: pnpm
 
       - name: Install
         run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Format check
+        run: pnpm run format:check
+
+      - name: ShellCheck
+        run: pnpm run lint:shell
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.7"
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Lint workflows
+        run: pnpm run lint:workflows
 
       - name: Typecheck
         run: pnpm run typecheck
@@ -53,3 +73,49 @@ jobs:
 
       - name: Test
         run: pnpm run test
+
+      # services/gh-mcp-proxy has its own npm lockfile and node --test suite
+      # (real HTTP tests against server.mjs); root vitest does not run it.
+      - name: Test gh-mcp-proxy
+        working-directory: services/gh-mcp-proxy
+        run: |
+          npm ci
+          npm test
+
+      # services/mmx-mcp has its own node --test suite (writes, threads,
+      # workspaces, auth, context tools); root vitest does not run it.
+      - name: Test mmx-mcp
+        working-directory: services/mmx-mcp
+        run: |
+          npm ci
+          npm test
+
+      # services/termix-mcp-proxy has its own node --test suite (read-only
+      # gate, snippets, JWT ordering); root vitest does not run it.
+      - name: Test termix-mcp-proxy
+        working-directory: services/termix-mcp-proxy
+        run: |
+          npm ci
+          npm test
+
+      # services/dsh-mcp-proxy imports ../mmx-mcp/auth.mjs (node builtins only).
+      - name: Test dsh-mcp-proxy
+        working-directory: services/dsh-mcp-proxy
+        run: |
+          npm ci
+          npm test
+
+      # services/all-mcp-gateway has its own npm lockfile and node --test suite
+      # (auth, write gate, output cap, sandbox isolation).
+      - name: Test all-mcp-gateway
+        working-directory: services/all-mcp-gateway
+        run: |
+          npm ci
+          npm test
+
+      - name: Test gemini-mcp
+        working-directory: services/gemini-mcp
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gemini-venv"
+          "$RUNNER_TEMP/gemini-venv/bin/pip" install -q gemini-webapi==2.1.1 mcp==2.4.1
+          "$RUNNER_TEMP/gemini-venv/bin/python" -m unittest -v test_gemini_mcp.py

@@ -1,0 +1,21 @@
+[Unit]
+Description=Termix Operations Center MCP Reverse Proxy (termix-mcp-proxy, M-1188)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=termix-mcp-proxy
+Environment=HOME=/var/lib/termix-mcp-proxy
+WorkingDirectory=/opt/termix-mcp-proxy
+EnvironmentFile=/etc/termix-mcp-proxy/env
+ExecStart=/usr/local/bin/node /opt/termix-mcp-proxy/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/termix-mcp-proxy
+
+[Install]
+WantedBy=multi-user.target

@@ -21,8 +21,7 @@ export class RpcClient {
     });
     this.proc.stdout!.on("data", (d: Buffer) => {
       this.buf += d.toString();
-      let idx: number;
-      while ((idx = this.buf.indexOf("\n")) >= 0) {
+      for (let idx = this.buf.indexOf("\n"); idx >= 0; idx = this.buf.indexOf("\n")) {
         const line = this.buf.slice(0, idx).trim();
         this.buf = this.buf.slice(idx + 1);
         if (!line) continue;

@@ -64,7 +64,7 @@ command -v gh >/dev/null 2>&1 || die "gh is required (the operator's own gh cred
 if [ -z "$DATE" ]; then
   DATE="$(date -u +%d%b%y)"
 else
-  printf '%s' "$DATE" | grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$' \
+  grep -Eq '^[0-9]{2}[A-Z][a-z]{2}[0-9]{2}$' <<< "$DATE" \
     || die "--date must look like ddMMMyy (20Oct26), got: $DATE"
 fi
 TAG="snapshot/$DATE"
@@ -82,7 +82,7 @@ if [ -n "$REPOS" ]; then
   for key in $(printf '%s' "$REPOS" | tr ',' ' '); do
     key="$(printf '%s' "$key" | tr -d '[:space:]')"
     [ -n "$key" ] || continue
-    printf '%s\n' "$TRAIN" | grep -q "^$key"$'\t' || die "unknown train key: $key"
+    grep -q "^$key"$'\t' <<< "$TRAIN" || die "unknown train key: $key"
     SELECTED="$SELECTED$key"$'\n'
   done
 else

@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""claude-cost — M-658 P0a: read-only Claude Code session cost measurement.
+
+One pass over local Claude Code transcripts (~/.claude/projects/*/<session>.jsonl).
+It reports, per Multica run, the API list-price cost split into input, 5-minute
+cache write, 1-hour cache write, cache read and output, plus context peak and
+requests/run, aggregated by agent and by trigger. Nothing in the transcript
+tree is modified; reports go to stdout and, optionally, to an explicit --out-dir.
+
+A "run" is one Multica task turn inside a session transcript: it starts at a
+user message of the form "You are running as a ... Multica workspace." and owns
+all API requests until the next such message. A session may hold many resumed
+runs; splitting on the trigger keeps per-run figures comparable before/after
+the P0b TTL change and the P1 session gate.
+
+Run classification (from the trigger text):
+  comment       "[NEW COMMENT]" follow-up on an issue
+  wakeup        "[WAKEUP]" scheduled/condition wakeup
+  assignment    per-turn "Your assigned issue ID is: ..." brief
+  autopilot     "triggered by an Autopilot in run-only mode"
+  chat          chat assistant turn
+  quick-create  quick-create assistant turn
+  coding-agent  a coding-agent turn with none of the markers above
+  unknown       request before any recognisable trigger
+
+Agent classification: the "**You are: <Name>** (ID: `<uuid>`)" line of the
+workspace brief recorded in api-request-blob records. Runs with no such line
+are reported as "<unknown>" rather than guessed from the workdir path.
+
+Default window is the M-664 baseline (2026-11-15 .. 2026-11-29T15:00Z). Pass
+--since/--until to measure another window (e.g. after P0b lands). A session is
+counted when its first request is inside the window (same cohort rule as the
+approved replay.py), so re-runs compare like with like. Synthetic requests and
+unknown models are excluded and counted in the report.
+
+Usage:
+  claude-cost [--since RFC3339] [--until RFC3339] [--projects GLOB]
+              [--exclude SUBSTR] [--out-dir DIR] [--json] [--markdown]
+              [--no-baseline-check]
+
+Exit codes: 0 report produced (baseline check may still say FAIL), 2 bad usage.
+"""
+
+import argparse
+import collections
+import datetime as dt
+import glob
+import json
+import os
+import re
+import sys
+
+# $/MTok: input, 5m write, 1h write, cache read, output. API list prices as
+# used by the approved M-658 replay; keep in sync with the plan's replay.py.
+PRICES = {
+    "claude-sonnet-5-5": (2.0, 2.5, 4.0, 0.10, 10.0),
+    "claude-opus-5-5": (4.0, 5.0, 8.0, 0.20, 20.0),
+    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
+}
+FIELDS = ("inp", "w5", "w1", "rd", "out")
+CONTEXT_FIELDS = ("inp", "w5", "w1", "rd")  # prompt context excludes generated output
+LABELS = {"inp": "Input", "w5": "5m cache write", "w1": "1h cache write",
+          "rd": "Cache read", "out": "Output"}
+DEFAULT_PROJECTS = os.path.expanduser("~/.claude/projects/*multica-workspaces-moct*/*.jsonl")
+DEFAULT_SINCE = "2026-11-15T00:00:00Z"
+DEFAULT_UNTIL = "2026-11-29T15:00:00Z"
+BASELINE = {"cost": 337.6, "w1": 0.719, "rd": 0.167, "out": 0.113}
+
+AGENT_RE = re.compile(r"\*\*You are: ([^*\n]+)\*\*\s*\(ID: `([^`]+)`\)")
+# Trigger line may be preceded by the "## MOCT memory (pre-run inject)" header,
+# so it is not always at position 0. Match it only at a line boundary, and only
+# after that inject header when one is present, so quoted prompts do not split
+# runs. Search semantics: use TRIGGER_LINE_RE.finditer and filter by position.
+TRIGGER_LINE_RE = re.compile(r"^You are running as a .+? for a Multica workspace\.", re.I | re.M)
+TRIGGER_RE = TRIGGER_LINE_RE
+INJECT_HEADER = "## MOCT memory (pre-run inject)"
+
+
+def trigger_match(text):
+    """Return the regex match for the real trigger line, or None.
+
+    The trigger must sit at a line boundary. When an MOCT memory inject header
+    is present, only lines after it count; otherwise the trigger must be at the
+    very start of the text (original behaviour).
+    """
+    if not text:
+        return None
+    # Only treat the inject header as such when it is at the very start of the
+    # message; a quoted copy mid-text must not start a run.
+    header_pos = 0 if text.startswith(INJECT_HEADER) else -1
+    search_from = 0 if header_pos >= 0 else 0
+    for match in TRIGGER_LINE_RE.finditer(text):
+        if match.start() < search_from:
+            continue
+        if header_pos < 0 and match.start() != 0:
+            continue
+        return match
+    return None
+
+
+def parse_ts(value):
+    """Parse an ISO-8601 transcript timestamp; None on missing/invalid input."""
+    if not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+
+
+def window_bound(value, name):
+    """Parse a CLI time bound. 'now' means current UTC time."""
+    if value == "now":
+        return dt.datetime.now(dt.timezone.utc)
+    parsed = parse_ts(value)
+    if parsed is None:
+        raise ValueError(f"invalid {name}: {value!r} (use RFC3339 or 'now')")
+    return parsed
+
+
+def classify_trigger(text):
+    """Return the trigger label for a Multica task prompt, or 'unknown'."""
+    match = trigger_match(text)
+    if match is None:
+        return "unknown"
+    # Markers are only meaningful in the prompt text from the trigger line on;
+    # the inject header (and any quoted prompt before it) must not split runs.
+    tail = text[match.start():]
+    trigger_line = tail.splitlines()[0] if tail.splitlines() else ""
+    if "You are running as a chat assistant" in trigger_line:
+        return "chat"
+    if "You are running as a quick-create assistant" in trigger_line:
+        return "quick-create"
+    if "[NEW COMMENT]" in tail:
+        return "comment"
+    if "[WAKEUP" in tail:
+        return "wakeup"
+    if "Your assigned issue ID is:" in tail:
+        return "assignment"
+    if "Autopilot" in tail:
+        return "autopilot"
+    return "coding-agent"
+
+
+def message_text(message):
+    """Flatten a transcript message's text content into one string."""
+    content = (message or {}).get("content")
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return content if isinstance(content, str) else ""
+
+
+def extract_agent(text):
+    """Return the agent name from a workspace brief, or None."""
+    match = AGENT_RE.search(text or "")
+    return match.group(1).strip() if match else None
+
+
+def iter_records(path):
+    """Yield parsed transcript records; skip malformed lines (logs/tool noise)."""
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def request_tokens(usage):
+    """Extract the five priced token counters from a Claude usage object."""
+    creation = usage.get("cache_creation") or {}
+    return {
+        "inp": usage.get("input_tokens", 0),
+        "w5": creation.get("ephemeral_5m_input_tokens", 0),
+        "w1": creation.get("ephemeral_1h_input_tokens", 0),
+        "rd": usage.get("cache_read_input_tokens", 0),
+        "out": usage.get("output_tokens", 0),
+    }
+
+
+def cost_of(request):
+    """API list-price cost of one request, in dollars."""
+    prices = PRICES[request["model"]]
+    return sum(request[field] * price for field, price in zip(FIELDS, prices)) / 1e6
+
+
+def read_sessions(paths, since, until, excluded):
+    """Return (runs, session_count, unknown_models).
+
+    Each run: {agent, trigger, requests: [...]}. Cohort rule matches the
+    approved replay.py: a session enters the window only when its first
+    request is at/after --since; requests after --until are dropped. The last
+    assistant record for a requestId wins. This keeps the baseline cohort
+    stable when the measurement is repeated after P0b changes the TTL.
+    """
+    runs = []
+    unknown = collections.Counter()
+    session_count = 0
+    for path in paths:
+        if any(token in path for token in excluded):
+            continue
+        session_id = os.path.splitext(os.path.basename(path))[0]
+        agent = "<unknown>"
+        # Agent identity lives in the prompt captured by api-request-blob;
+        # find it before assigning requests to runs.
+        for record in iter_records(path):
+            if record.get("type") == "api-request-blob":
+                candidate = extract_agent(message_text(record.get("message") or {}))
+                if candidate:
+                    agent = candidate
+                    break
+
+        current_index = None
+        requests = {}  # requestId -> (request, run index); last record wins
+        for record in iter_records(path):
+            kind = record.get("type")
+            if kind == "user" and not record.get("isSidechain"):
+                trigger = classify_trigger(message_text(record.get("message") or {}))
+                if trigger != "unknown":
+                    runs.append({"agent": agent, "trigger": trigger, "requests": [],
+                                 "session_id": session_id})
+                    current_index = len(runs) - 1
+                continue
+            if kind != "assistant" or record.get("isSidechain"):
+                continue
+            message = record.get("message") or {}
+            usage, model = message.get("usage"), message.get("model")
+            if not usage or model == "<synthetic>":
+                continue
+            if model not in PRICES:
+                unknown[model] += 1
+                continue
+            ts = parse_ts(record.get("timestamp"))
+            if ts is None or ts >= until:
+                continue
+            key = record.get("requestId") or message.get("id")
+            if not key:
+                continue
+            tokens = request_tokens(usage)
+            if key in requests:
+                requests[key][0].update(tokens)  # same API request, final block wins
+                continue
+            if current_index is None:
+                runs.append({"agent": agent, "trigger": "unknown", "requests": [],
+                             "session_id": session_id})
+                current_index = len(runs) - 1
+            requests[key] = (dict(tokens, model=model, first=ts, last=ts), current_index)
+
+        if not requests:
+            continue
+        if min(request["first"] for request, _ in requests.values()) < since:
+            continue  # session started before the cohort window
+        session_count += 1
+        for request, index in requests.values():
+            runs[index]["requests"].append(request)
+    # Runs from sessions dropped by the cohort rule (or by --exclude) carry no
+    # requests; they must not appear in the per-run tables.
+    return [run for run in runs if run["requests"]], session_count, dict(unknown)
+
+
+def empty_stats():
+    stats = {field: 0 for field in FIELDS}
+    stats.update({f"cost_{field}": 0.0 for field in FIELDS})
+    stats.update(cost=0.0, requests=0, runs=0, context_peak=0)
+    return stats
+
+
+def add_run(stats, run):
+    """Accumulate one run's tokens, per-field cost, requests and context peak."""
+    stats["runs"] += 1
+    stats["requests"] += len(run["requests"])
+    peak = 0
+    for request in run["requests"]:
+        prices = PRICES[request["model"]]
+        for field, price in zip(FIELDS, prices):
+            amount = request[field] * price / 1e6
+            stats[field] += request[field]
+            stats[f"cost_{field}"] += amount
+            stats["cost"] += amount
+        peak = max(peak, sum(request[field] for field in CONTEXT_FIELDS))
+    stats["context_peak"] = max(stats["context_peak"], peak)
+
+
+def shares(stats):
+    """Fraction of total list-price cost contributed by each token type."""
+    base = stats["cost"]
+    if not base:
+        return {field: 0.0 for field in FIELDS}
+    return {field: stats[f"cost_{field}"] / base for field in FIELDS}
+
+
+def summarize(runs, session_count, unknown, since, until, pattern, excluded):
+    """Build the report structure consumed by the renderers."""
+    total = empty_stats()
+    by_agent = collections.defaultdict(empty_stats)
+    by_trigger = collections.defaultdict(empty_stats)
+    by_pair = collections.defaultdict(empty_stats)
+    per_run = []
+    for run in runs:
+        if not run["requests"]:
+            continue
+        for stats in (total, by_agent[run["agent"]], by_trigger[run["trigger"]],
+                      by_pair[(run["agent"], run["trigger"])]):
+            add_run(stats, run)
+        peak = max((sum(r[field] for field in CONTEXT_FIELDS) for r in run["requests"]), default=0)
+        tokens = {field: sum(r[field] for r in run["requests"]) for field in FIELDS}
+        run_cost = sum(cost_of(r) for r in run["requests"])
+        per_run.append({
+            "session_id": run.get("session_id"),
+            "start": min(r["first"] for r in run["requests"]).isoformat(),
+            "agent": run["agent"],
+            "trigger": run["trigger"],
+            "requests": len(run["requests"]),
+            "inp": tokens["inp"],
+            "w5": tokens["w5"],
+            "w1": tokens["w1"],
+            "rd": tokens["rd"],
+            "out": tokens["out"],
+            "cost": run_cost,
+            "context_peak": peak,
+        })
+    per_run.sort(key=lambda row: (row["start"], row.get("session_id") or ""))
+    report = {
+        "window": {"since": since.isoformat(), "until": until.isoformat()},
+        "source_pattern": pattern,
+        "excluded": list(excluded),
+        "sessions": session_count,
+        "runs": total["runs"],
+        "requests": total["requests"],
+        "unknown_models": unknown,
+        "totals": dict(total),
+        "by_agent": {key: dict(value) for key, value in sorted(by_agent.items())},
+        "by_trigger": {key: dict(value) for key, value in sorted(by_trigger.items())},
+        "by_agent_trigger": {f"{agent} / {trigger}": dict(value)
+                             for (agent, trigger), value in sorted(by_pair.items())},
+        "per_run": per_run,
+    }
+    report["totals"]["shares"] = shares(total)
+    return report
+
+
+def baseline_check(report):
+    """Compare the window's aggregates with the M-664 acceptance baseline."""
+    totals = report["totals"]
+    share = totals["shares"]
+    checks = {
+        "cost": (totals["cost"], BASELINE["cost"],
+                 abs(totals["cost"] - BASELINE["cost"]) <= BASELINE["cost"] * 0.03),
+        "w1_share": (share["w1"], BASELINE["w1"], abs(share["w1"] - BASELINE["w1"]) <= 0.01),
+        "rd_share": (share["rd"], BASELINE["rd"], abs(share["rd"] - BASELINE["rd"]) <= 0.01),
+        "out_share": (share["out"], BASELINE["out"], abs(share["out"] - BASELINE["out"]) <= 0.01),
+    }
+    return {"checks": checks, "pass": all(value[2] for value in checks.values())}
+
+
+def money(value):
+    return f"${value:,.2f}"
+
+
+def count(value):
+    return f"{value:,}"
+
+
+def percent(value):
+    return f"{value:.1%}"
+
+
+def table(headers, rows):
+    lines = ["| " + " | ".join(headers) + " |",
+             "| " + " | ".join("---" for _ in headers) + " |"]
+    lines.extend("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
+    return "\n".join(lines)
+
+
+def breakdown_table(label, stats_map):
+    """One aggregate table with a caller-supplied first-column heading."""
+    rows = []
+    for key, stats in stats_map.items():
+        rows.append((key, count(stats["runs"]), count(stats["requests"]),
+                     f"{stats['requests'] / stats['runs']:.1f}" if stats["runs"] else "0.0",
+                     count(stats["context_peak"]), count(stats["rd"]), count(stats["w5"]),
+                     count(stats["w1"]), count(stats["out"]), money(stats["cost"]),
+                     money(stats["cost"] / stats["runs"]) if stats["runs"] else money(0)))
+    return table((label, "runs", "requests", "req/run", "ctx peak", "cache read",
+                  "5m write", "1h write", "output", "cost", "cost/run"), rows)
+
+
+def render_markdown(report, check=None):
+    """Render the human-readable report attached to the card."""
+    totals = report["totals"]
+    share = totals["shares"]
+    lines = [
+        "# Claude Code cost measurement (M-658 P0a)",
+        "",
+        f"Window: {report['window']['since']} .. {report['window']['until']}  ",
+        f"Sources: {count(report['sessions'])} sessions, {count(report['runs'])} runs, "
+        f"{count(report['requests'])} requests (non-synthetic)",
+        "",
+        "## Cost split (API list price)",
+        "",
+    ]
+    rows = []
+    for index, field in enumerate(FIELDS):
+        rows.append((LABELS[field], count(totals[field]), f"${PRICES['claude-sonnet-5-5'][index]:g}/MTok",
+                     money(totals[f"cost_{field}"]), percent(share[field])))
+    rows.append(("**Total**", "—", "—", f"**{money(totals['cost'])}**", "100.0%"))
+    lines.append(table(("token type", "token count", "unit price", "cost", "cost share"), rows))
+    lines.extend([
+        "",
+        "Cost is driven by cache writes, not cache reads: reads dominate token count but "
+        "writes are priced 10-40x higher. This is the baseline P0b changes.",
+        "",
+        "## By agent", "",
+        breakdown_table("agent", report["by_agent"]), "",
+        "## By trigger", "",
+        breakdown_table("trigger", report["by_trigger"]),
+    ])
+    if report["by_agent_trigger"]:
+        lines.extend(["", "## By agent and trigger", "",
+                      breakdown_table("agent / trigger", report["by_agent_trigger"])])
+    if report["unknown_models"]:
+        lines.extend(["", f"Excluded unknown models: {report['unknown_models']}"])
+    if check:
+        names = {"cost": "cost (USD)", "w1_share": "1h write share",
+                 "rd_share": "cache read share", "out_share": "output share"}
+        lines.extend(["", f"## Baseline check: {'PASS' if check['pass'] else 'FAIL'}", "",
+                      "| metric | measured | target | tolerance | ok |",
+                      "| --- | ---: | ---: | ---: | :---: |"])
+        for key, (got, want, ok) in check["checks"].items():
+            fmt = money if key == "cost" else percent
+            lines.append(f"| {names[key]} | {fmt(got)} | {fmt(want)} | "
+                         f"{'3%' if key == 'cost' else '1 point'} | {'yes' if ok else 'NO'} |")
+    return "\n".join(lines) + "\n"
+
+
+def render_csv(report):
+    """Render per-run rows as CSV."""
+    import csv
+    import io
+    fields = ["session_id", "start", "agent", "trigger", "requests", "inp", "w5",
+              "w1", "rd", "out", "cost", "context_peak"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields)
+    writer.writeheader()
+    for row in report.get("per_run", []):
+        writer.writerow({k: row.get(k) for k in fields})
+    return buf.getvalue()
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--since", default=DEFAULT_SINCE, help="RFC3339 start (default: M-664 baseline)")
+    parser.add_argument("--until", default=DEFAULT_UNTIL, help="RFC3339 end or 'now' (default: M-664 baseline)")
+    parser.add_argument("--projects", default=DEFAULT_PROJECTS, help="glob for session transcripts")
+    parser.add_argument("--exclude", action="append", default=[], help="path substring to exclude (repeatable)")
+    parser.add_argument("--out-dir", help="write claude-cost.{json,md} here (never written implicitly)")
+    parser.add_argument("--json", action="store_true", help="print JSON instead of markdown")
+    parser.add_argument("--csv", action="store_true", help="print per-run CSV instead of markdown")
+    parser.add_argument("--markdown", action="store_true", help="print markdown (default)")
+    parser.add_argument("--no-baseline-check", action="store_true", help="omit the baseline PASS/FAIL block")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        since = window_bound(args.since, "--since")
+        until = window_bound(args.until, "--until")
+    except ValueError as exc:
+        print(f"claude-cost: {exc}", file=sys.stderr)
+        return 2
+    if until <= since:
+        print("claude-cost: --until must be after --since", file=sys.stderr)
+        return 2
+    paths = sorted(glob.glob(os.path.expanduser(args.projects)))
+    runs, sessions, unknown = read_sessions(paths, since, until, args.exclude)
+    report = summarize(runs, sessions, unknown, since, until, args.projects, args.exclude)
+    check = None if args.no_baseline_check else baseline_check(report)
+    markdown = render_markdown(report, check)
+    if args.out_dir:
+        os.makedirs(args.out_dir, exist_ok=True)
+        with open(os.path.join(args.out_dir, "claude-cost.md"), "w") as handle:
+            handle.write(markdown)
+        with open(os.path.join(args.out_dir, "claude-cost.json"), "w") as handle:
+            json.dump({"report": report, "baseline": check}, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        with open(os.path.join(args.out_dir, "claude-cost.csv"), "w") as handle:
+            handle.write(render_csv(report))
+        print(f"wrote {args.out_dir}/claude-cost.{{md,json,csv}}", file=sys.stderr)
+    if args.json:
+        print(json.dumps({"report": report, "baseline": check}, indent=2, sort_keys=True))
+    elif args.csv:
+        print(render_csv(report), end="")
+    else:
+        print(markdown, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

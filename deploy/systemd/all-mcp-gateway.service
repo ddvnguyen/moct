@@ -1,0 +1,21 @@
+[Unit]
+Description=All-in-one Codemode MCP Gateway (all-mcp-gateway, M-1287)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=all-mcp-gateway
+Environment=HOME=/var/lib/all-mcp-gateway
+WorkingDirectory=/opt/all-mcp-gateway
+EnvironmentFile=/etc/all-mcp/env
+ExecStart=/usr/local/bin/node /opt/all-mcp-gateway/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/all-mcp-gateway
+
+[Install]
+WantedBy=multi-user.target

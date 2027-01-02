@@ -38,7 +38,7 @@ name: stack-pr
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17,47 * * * *'
+    - cron: "17,47 * * * *"
 
 permissions:
   contents: write
@@ -112,6 +112,8 @@ jobs:
               if [ "$(printf '%s' "$PR_LIST" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s);console.log(a.length?"some":"none")})')" = "none" ]; then
                 echo "_no implementation PR in the stack_"
               else
+                # JS template literals inside node -e
+                # shellcheck disable=SC2016
                 printf '%s' "$PR_LIST" | node -e '
                   let s="";
                   process.stdin.on("data", d => s += d).on("end", () => {
@@ -210,6 +212,8 @@ jobs:
           REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
           HEAD_OID="$(gh pr view "$PR" --json headRefOid -q .headRefOid)"
           STACK="$(gh pr list --base "$HEAD_BRANCH" --state open --limit 50 --json number,title)"
+          # JS template literals and regex inside node -e
+          # shellcheck disable=SC2016
           OPEN_PR="$(printf '%s' "$STACK" | node -e '
             let s = "";
             process.stdin.on("data", d => s += d).on("end", () => {
@@ -217,6 +221,8 @@ jobs:
               console.log(prs.map(pr => `#${pr.number} ${pr.title}`).join("\n"));
             });')"
           COMMENTS="$(gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[] | .body | @json')"
+          # JS regex inside node -e
+          # shellcheck disable=SC2016
           MARKER="$(printf '%s' "$COMMENTS" | HEAD_OID="$HEAD_OID" node -e '
             let s = "";
             process.stdin.on("data", d => s += d).on("end", () => {
