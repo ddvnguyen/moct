@@ -1,9 +1,11 @@
 /**
  * /team/v1 — the Team Room HTTP surface (contract v0.3 §2). Loopback only.
- * Mutating memory routes and POST /presence/heartbeat derive the actor from the
- * bearer credential in MOCT_TEAM_TOKENS (team-auth.ts); reads and the other
- * team-room routes stay open. Every route is additive: the Python /tools,
- * /resources and /config surfaces are untouched.
+ * Mutating memory routes and POST /presence/heartbeat always derive the actor
+ * from the bearer credential in MOCT_TEAM_TOKENS (team-auth.ts). When
+ * MCP_ORCH_AUTH_TOKEN is configured, the router also gates all non-health
+ * /team/v1/* routes (accepting either MCP_ORCH_AUTH_TOKEN or MOCT_TEAM_TOKENS).
+ * Every route is additive: the Python /tools, /resources and /config surfaces
+ * are untouched.
  *
  * Validation failures answer 400 with {ok:false,error}. Conflicts answer 409
  * with {ok:false,error,code}, and the code is stable so the client can branch on it.

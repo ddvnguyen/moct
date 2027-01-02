@@ -3,15 +3,14 @@
  * node:http, plus the /mcp hand-off point the daemon fills in.
  *
  * Route order and status codes are the contract. The auth gate runs before
- * routing, exactly as AuthMiddleware wraps the whole Starlette app, so an
- * unauthenticated caller learns nothing about which routes exist.
+ * routing, so an unauthenticated caller learns nothing about which routes
+ * exist. Auth is default-deny when MCP_ORCH_AUTH_TOKEN is configured: only
+ * /health, /health/*, and /team/v1/health are exempt. On /team/v1/*, either a
+ * valid MCP_ORCH_AUTH_TOKEN or a valid MOCT_TEAM_TOKENS credential passes the
+ * router gate, while actor-bound routes (memory mutations and presence
+ * heartbeats) still require MOCT_TEAM_TOKENS inside team-room.ts / team-memory.ts.
  *
- * Two deliberate parity notes:
- *  - /mcp is NOT auth-protected, because backend.py's _is_protected_path does
- *    not match it. That is faithful to the service being replaced, and it is a
- *    real exposure if the daemon is ever bound off loopback: /mcp executes
- *    tools. Pinned by a test so the behaviour is a decision, not an oversight,
- *    and flagged for the owner in the B2 report. The bind default is 127.0.0.1.
+ * Parity note:
  *  - An unmatched path answers Starlette's {"detail":"Not Found"} / 404 and a
  *    wrong method answers {"detail":"Method Not Allowed"} / 405, because that is
  *    what the Python service returns for the same request.
@@ -142,7 +141,11 @@ export function createFleetHttpServer(options: HttpSurfaceOptions): Server {
     const path = url.pathname;
     const method = req.method ?? "GET";
 
-    if (!authorize(path, req.headers.authorization, token).ok) {
+    const isTeamPath = path === TEAM_PREFIX || path.startsWith(`${TEAM_PREFIX}/`);
+    const authorized =
+      authorize(path, req.headers.authorization, token).ok ||
+      (isTeamPath && teamTokens.authenticate(req.headers.authorization) !== null);
+    if (!authorized) {
       sendUnauthorized(res);
       return;
     }
@@ -158,9 +161,11 @@ export function createFleetHttpServer(options: HttpSurfaceOptions): Server {
       return;
     }
 
-    if (path === TEAM_PREFIX || path.startsWith(`${TEAM_PREFIX}/`)) {
-      // Team Room reads stay loopback-only and open; mutating memory routes and
-      // presence heartbeats authenticate via MOCT_TEAM_TOKENS (team-auth.ts).
+    if (isTeamPath) {
+      // When MCP_ORCH_AUTH_TOKEN is set, non-health /team/v1/* routes require
+      // either MCP_ORCH_AUTH_TOKEN or MOCT_TEAM_TOKENS (enforced above).
+      // Mutating memory routes and presence heartbeats always require
+      // MOCT_TEAM_TOKENS (team-auth.ts) so actor identity is bound.
       if (team === undefined) notFound(res);
       else await routeTeam(req, res, team, teamTokens, url);
       return;

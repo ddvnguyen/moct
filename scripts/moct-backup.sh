@@ -3,14 +3,19 @@
 # The running daemon takes the copy itself (POST /team/v1/backup, VACUUM INTO on
 # its own connection). Turso holds an exclusive lock on fleet.db, so sqlite3
 # cannot read the live file. This script checks the copy and prunes old ones.
-#   MOCT_URL     daemon base URL (default http://127.0.0.1:8110)
-#   BACKUP_DIR   where the daemon writes snapshots (default ~/.moct/backups)
-#   KEEP         how many snapshots to keep (default 14)
+#   MOCT_URL             daemon base URL (default http://127.0.0.1:8110)
+#   BACKUP_DIR           where the daemon writes snapshots (default ~/.moct/backups)
+#   KEEP                 how many snapshots to keep (default 14)
+#   MCP_ORCH_AUTH_TOKEN  optional bearer token forwarded when auth is enabled
 set -euo pipefail
 MOCT_URL="${MOCT_URL:-http://127.0.0.1:8110}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/.moct/backups}"
 KEEP="${KEEP:-14}"
-OUT="$(curl -fsS -X POST "$MOCT_URL/team/v1/backup" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
+AUTH_ARGS=()
+if [ -n "${MCP_ORCH_AUTH_TOKEN:-}" ]; then
+  AUTH_ARGS=(-H "Authorization: Bearer $MCP_ORCH_AUTH_TOKEN")
+fi
+OUT="$(curl -fsS "${AUTH_ARGS[@]}" -X POST "$MOCT_URL/team/v1/backup" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
 if [ -z "$OUT" ] || [ ! -f "$OUT" ]; then
   echo "moct-backup: daemon did not write a snapshot (got '$OUT')" >&2
   exit 1
