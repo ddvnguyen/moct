@@ -32,7 +32,13 @@ import time
 import urllib.request
 from pathlib import Path
 
-from accounts import AccountError, DEFAULT_ACCOUNTS_FILE, upsert_account, validate_slug
+from accounts import (
+    DEFAULT_ACCOUNTS_FILE,
+    AccountError,
+    AccountRegistry,
+    upsert_account,
+    validate_slug,
+)
 
 BASE = Path(__file__).resolve().parent
 PY_VENV = BASE / "venv" / "bin" / "python"
@@ -202,6 +208,14 @@ def main():
         target_dir = ACCOUNTS_ROOT / slug
         target_cookie_file = target_dir / "cookies.json"
         target_cache_dir = target_dir / "cache"
+    elif Path(args.accounts_file).is_file():
+        # Registry mode: the service ignores the legacy cookie path, so refresh the default account.
+        try:
+            acct = AccountRegistry(args.accounts_file).resolve("")
+        except (ValueError, OSError) as e:
+            print("[-] %s" % e, flush=True)
+            sys.exit(2)
+        target_cookie_file, target_cache_dir = acct.cookie_file, acct.cache_dir
     else:
         target_cookie_file = COOKIE_FILE
         target_cache_dir = Path(os.environ.get("GEMINI_COOKIE_PATH", str(BASE / "cache")))
@@ -219,6 +233,7 @@ def main():
     else:
         print("[+] Open the existing login portal URL and sign in.", flush=True)
     print("[+] Cookies will be captured automatically once Google sets the session.", flush=True)
+    print("[+] Cookie file: %s" % target_cookie_file, flush=True)
 
     start = time.time()
     backup = None
@@ -250,7 +265,7 @@ def main():
                         slug,
                         target_cookie_file,
                         target_cache_dir,
-                        label=args.label or slug,
+                        label=args.label,
                         tier=args.tier,
                         enabled=True,
                         set_default=args.set_default,

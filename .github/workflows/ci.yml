@@ -112,3 +112,10 @@ jobs:
         run: |
           npm ci
           npm test
+
+      - name: Test gemini-mcp
+        working-directory: services/gemini-mcp
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gemini-venv"
+          "$RUNNER_TEMP/gemini-venv/bin/pip" install -q gemini-webapi==2.1.1 mcp==2.4.1
+          "$RUNNER_TEMP/gemini-venv/bin/python" -m unittest -v test_gemini_mcp.py

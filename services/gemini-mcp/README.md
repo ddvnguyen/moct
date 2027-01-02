@@ -44,6 +44,7 @@ Configured via `$GEMINI_ACCOUNTS_FILE` (default `/etc/gemini-mcp/accounts.json`,
 - Omitted/empty `account` resolves to `default`.
 - Per-account `asyncio.Lock` and task-local `ContextVar` isolation around `gemini_webapi`'s `_get_cookie_cache_dir` (patched in both `rotate_1psidts` and `get_access_token`).
 - Onboard/refresh an account with `auto_capture.py --account <slug> [--label <email>] [--set-default]`.
+- Without `--account`, a host with `accounts.json` refreshes the default account's cookie file.
 
 ## Service
 
