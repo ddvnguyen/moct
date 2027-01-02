@@ -68,11 +68,7 @@ let cached = { file: "", mtimeMs: -1, size: -1, data: emptyRegistry() };
 function readRegistryFile(filePath = identitiesFilePath()) {
   try {
     const stat = fs.statSync(filePath);
-    if (
-      cached.file === filePath &&
-      cached.mtimeMs === stat.mtimeMs &&
-      cached.size === stat.size
-    ) {
+    if (cached.file === filePath && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
       return cached.data;
     }
     const raw = fs.readFileSync(filePath, "utf8");
@@ -231,7 +227,8 @@ function redactWorkspaceEntry(wsKey, entry, nowMs = Date.now()) {
     expired,
     expiring_soon: expiringSoon,
     valid_token: hasToken && !expired,
-    moct_expert_id: entry?.moct_expert_id || (entry?.agent_id ? `multica:agent:${entry.agent_id}` : null),
+    moct_expert_id:
+      entry?.moct_expert_id || (entry?.agent_id ? `multica:agent:${entry.agent_id}` : null),
   };
 }
 
@@ -362,9 +359,7 @@ export function registerIdentity(input, options = {}) {
   const filePath = options.filePath || identitiesFilePath(options.env || process.env);
   const slug = normalizeSlug(input?.slug);
   if (!isValidSlug(slug)) {
-    throw new IdentityError(
-      `invalid identity slug "${input?.slug || ""}" (must match ${SLUG_RE})`,
-    );
+    throw new IdentityError(`invalid identity slug "${input?.slug || ""}" (must match ${SLUG_RE})`);
   }
   if (slug === LEGACY_SLUG) {
     throw new IdentityError(`cannot overwrite built-in legacy identity "${LEGACY_SLUG}"`);
@@ -397,8 +392,7 @@ export function registerIdentity(input, options = {}) {
         token_prefix: tokenPrefixOf(token),
         token_scope: String(wsEntry.token_scope || "worker"),
         expires_at: wsEntry.expires_at || null,
-        moct_expert_id:
-          wsEntry.moct_expert_id || (agentId ? `multica:agent:${agentId}` : ""),
+        moct_expert_id: wsEntry.moct_expert_id || (agentId ? `multica:agent:${agentId}` : ""),
       };
     }
   }
@@ -500,7 +494,8 @@ export const IDENTITY_TOOLS = [
           },
           identity: {
             type: "string",
-            description: 'Identity slug (required for action="use", e.g. "claude", "gemini", "stitch-loop").',
+            description:
+              'Identity slug (required for action="use", e.g. "claude", "gemini", "stitch-loop").',
           },
         },
         required: ["action"],
@@ -508,7 +503,9 @@ export const IDENTITY_TOOLS = [
       },
     },
     async run(args, ctx = {}) {
-      const action = String(args?.action || "").trim().toLowerCase();
+      const action = String(args?.action || "")
+        .trim()
+        .toLowerCase();
       const ws = ctx.workspace || { id: process.env.MULTICA_WORKSPACE_ID || "", slug: "" };
       if (action === "list") {
         const identities = listIdentities();
@@ -523,7 +520,9 @@ export const IDENTITY_TOOLS = [
         const resolved = resolveActiveIdentity(ws, args?.identity || "");
         const wsEntry = resolved.wsEntry;
         const expired = isTokenExpired(wsEntry?.expires_at);
-        const valid = Boolean(wsEntry?.token && String(wsEntry.token).startsWith("mag_") && !expired);
+        const valid = Boolean(
+          wsEntry?.token && String(wsEntry.token).startsWith("mag_") && !expired,
+        );
         return {
           active_identity: resolved.unknown ? null : resolved.slug,
           requested_identity: resolved.unknown ? resolved.slug : undefined,
@@ -535,7 +534,8 @@ export const IDENTITY_TOOLS = [
           expiring_soon: wsEntry ? isTokenExpiringSoon(wsEntry.expires_at) : false,
           agent_id: wsEntry?.agent_id || null,
           moct_expert_id:
-            wsEntry?.moct_expert_id || (wsEntry?.agent_id ? `multica:agent:${wsEntry.agent_id}` : null),
+            wsEntry?.moct_expert_id ||
+            (wsEntry?.agent_id ? `multica:agent:${wsEntry.agent_id}` : null),
           registered_identities: resolved.registered,
         };
       }
@@ -575,10 +575,13 @@ export const IDENTITY_TOOLS = [
           expires_at: wsEntry.expires_at || null,
           expiring_soon: isTokenExpiringSoon(wsEntry.expires_at),
           moct_expert_id:
-            wsEntry.moct_expert_id || (wsEntry.agent_id ? `multica:agent:${wsEntry.agent_id}` : null),
+            wsEntry.moct_expert_id ||
+            (wsEntry.agent_id ? `multica:agent:${wsEntry.agent_id}` : null),
         };
       }
-      throw new IdentityError(`unknown identity action "${action}" (expected list, current, or use)`);
+      throw new IdentityError(
+        `unknown identity action "${action}" (expected list, current, or use)`,
+      );
     },
   },
 ];

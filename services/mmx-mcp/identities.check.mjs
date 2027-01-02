@@ -76,8 +76,9 @@ test("unbound writes fail closed once identities are registered (never fallback 
 });
 
 test("unknown explicit identity fails closed listing registered slugs", () => {
-  const problem = ids.runWithIdentity({ identitySlug: "nonexistent", resolutionSource: "path" }, () =>
-    writes.writeIdentityProblem(ws),
+  const problem = ids.runWithIdentity(
+    { identitySlug: "nonexistent", resolutionSource: "path" },
+    () => writes.writeIdentityProblem(ws),
   );
   assert.match(problem, /unknown cloud identity "nonexistent"/);
   assert.match(problem, /gemini/);

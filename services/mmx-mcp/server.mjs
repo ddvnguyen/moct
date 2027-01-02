@@ -382,11 +382,7 @@ function moctTeamToken(ws, identityInfo) {
     );
   }
   if (!ws || String(ws.id || "") === HOME_WS) return process.env.MOCT_TEAM_TOKEN || "";
-  return (
-    MOCT_TEAM_TOKENS.get(wsId) ||
-    MOCT_TEAM_TOKENS.get(wsSlug) ||
-    ""
-  );
+  return MOCT_TEAM_TOKENS.get(wsId) || MOCT_TEAM_TOKENS.get(wsSlug) || "";
 }
 
 function moctTransport(workspaceId, expertId, teamToken) {
@@ -607,7 +603,10 @@ async function runLocal(t, args, { passWorkspace = false } = {}) {
       return withWorkspace(workspace, async () => {
         if (passWorkspace) {
           const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
-          return t.run({ ...rest, ...(identity !== undefined ? { identity } : {}) }, { workspace: ws });
+          return t.run(
+            { ...rest, ...(identity !== undefined ? { identity } : {}) },
+            { workspace: ws },
+          );
         }
         return t.run(rest);
       });

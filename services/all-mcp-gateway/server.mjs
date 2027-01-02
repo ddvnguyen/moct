@@ -402,7 +402,7 @@ function createMcpServer({
         {
           name: "codemode",
           description:
-            "Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist. For MMX writes, pass `identity` or call `tools.mmx_identity({ action: \"use\", identity })` to attribute comments/posts to your cloud identity (claude, gemini, stitch-loop, ...).",
+            'Execute an async JS body in a QuickJS WASM sandbox with injected tools.<namespace>_<tool>(args), ALL_TOOLS, text(), image(), store()/load(). Pass the previous store map in `store`; changes are returned in `storeWrites` for the caller to persist. For MMX writes, pass `identity` or call `tools.mmx_identity({ action: "use", identity })` to attribute comments/posts to your cloud identity (claude, gemini, stitch-loop, ...).',
           inputSchema: {
             type: "object",
             properties: {
@@ -450,8 +450,7 @@ function createMcpServer({
           : undefined;
       const timeoutMs = clampTimeoutMs(args?.timeout_ms, { gate });
       const rt = getRuntime();
-      const mappedBearer =
-        via === "bearer" ? rt.clientIdentities?.[actor] || actor : null;
+      const mappedBearer = via === "bearer" ? rt.clientIdentities?.[actor] || actor : null;
       let selectedIdentity = null;
       const sb = buildSandbox({
         actor,
@@ -471,7 +470,10 @@ function createMcpServer({
         const result = await runCodemode(sb, code, { store, timeoutMs });
         if (selectedIdentity) {
           result.storeWrites = result.storeWrites || {};
-          result.storeWrites.set = { ...(result.storeWrites.set || {}), __identity: selectedIdentity };
+          result.storeWrites.set = {
+            ...(result.storeWrites.set || {}),
+            __identity: selectedIdentity,
+          };
           if (Array.isArray(result.storeWrites.delete)) {
             result.storeWrites.delete = result.storeWrites.delete.filter((k) => k !== "__identity");
           }

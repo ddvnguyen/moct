@@ -101,13 +101,19 @@ test("buildSandbox forwards trusted headers to mmx, persists selected identity, 
       namespace: "mmx",
       name: "identity",
       description: "select identity",
-      inputSchema: { type: "object", properties: { action: { type: "string" }, identity: { type: "string" } } },
+      inputSchema: {
+        type: "object",
+        properties: { action: { type: "string" }, identity: { type: "string" } },
+      },
     },
     {
       namespace: "mmx",
       name: "add_comment",
       description: "comment",
-      inputSchema: { type: "object", properties: { issue: { type: "string" }, content: { type: "string" } } },
+      inputSchema: {
+        type: "object",
+        properties: { issue: { type: "string" }, content: { type: "string" } },
+      },
     },
   ];
   const sb = buildSandbox({
