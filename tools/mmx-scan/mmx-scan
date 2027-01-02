@@ -359,6 +359,14 @@ def timeline(issue_id):
     return d or []
 
 
+def _timeline_checked(issue_id):
+    """(issue_id, events, ok): timeline fetch that exposes CLI failure to snapshot_day."""
+    d, _ = cli(["issue", "timeline", issue_id, "--output", "json"], allow_fail=True)
+    if d is None:
+        return issue_id, [], False
+    return issue_id, (d if isinstance(d, list) else []), True
+
+
 # --- M-929: Flow-Liveness pure detectors (unit-tested, no network) -------------
 
 def find_untriggered_handoffs(timelines, runs_by_issue, since, until,
@@ -639,38 +647,39 @@ def find_dangling_uuids(texts, agents):
 
 
 def _live_texts_for_lint():
-    """Best-effort harness texts for the dangling-UUID linter (live)."""
+    """Harness texts for the dangling-UUID linter (live).
+
+    M-1369 strict nulls: a failed CLI read raises so snapshot_day records None
+    for the flow-liveness reading instead of a false clean zero; signals turns
+    the exception into an `unavailable` marker. Missing local sweep files are
+    optional enrichment, not a CLI outage.
+    """
     texts = {}
-    try:
-        ws, _ = cli(["workspace", "get", "--output", "json"], allow_fail=True)
-        if isinstance(ws, dict) and ws.get("context"):
-            texts["workspace/context"] = ws["context"]
-    except Exception:
-        pass
-    try:
-        lst, _ = cli(["agent", "list", "--output", "json"], allow_fail=True)
-        for a in (lst or [])[:50]:
-            try:
-                d, _ = cli(["agent", "get", a["id"], "--output", "json"], allow_fail=True)
-                if isinstance(d, dict) and d.get("instructions"):
-                    texts[f"agents/{a.get('name') or a['id']}"] = d["instructions"]
-            except Exception:
-                continue
-    except Exception:
-        pass
-    try:
-        aps, _ = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
-        aps = aps if isinstance(aps, list) else (aps or {}).get("autopilots", [])
-        for ap in aps or []:
-            try:
-                d, _ = cli(["autopilot", "get", ap["id"], "--output", "json"], allow_fail=True)
-                p = (d or {}).get("autopilot", d) if isinstance(d, dict) else {}
-                if isinstance(p, dict) and p.get("description"):
-                    texts[f"autopilots/{p.get('title') or ap.get('id')}"] = p["description"]
-            except Exception:
-                continue
-    except Exception:
-        pass
+    ws, err = cli(["workspace", "get", "--output", "json"], allow_fail=True)
+    if ws is None:
+        raise RuntimeError(f"workspace get failed: {(err or '').strip()[:160]}")
+    if isinstance(ws, dict) and ws.get("context"):
+        texts["workspace/context"] = ws["context"]
+    lst, err = cli(["agent", "list", "--output", "json"], allow_fail=True)
+    if lst is None:
+        raise RuntimeError(f"agent list failed: {(err or '').strip()[:160]}")
+    for a in (lst or [])[:50]:
+        d, derr = cli(["agent", "get", a["id"], "--output", "json"], allow_fail=True)
+        if d is None:
+            raise RuntimeError(f"agent get failed: {(derr or '').strip()[:160]}")
+        if isinstance(d, dict) and d.get("instructions"):
+            texts[f"agents/{a.get('name') or a['id']}"] = d["instructions"]
+    aps, err = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
+    if aps is None:
+        raise RuntimeError(f"autopilot list failed: {(err or '').strip()[:160]}")
+    aps = aps if isinstance(aps, list) else (aps or {}).get("autopilots", [])
+    for ap in aps or []:
+        d, derr = cli(["autopilot", "get", ap["id"], "--output", "json"], allow_fail=True)
+        if d is None:
+            raise RuntimeError(f"autopilot get failed: {(derr or '').strip()[:160]}")
+        p = (d or {}).get("autopilot", d) if isinstance(d, dict) else {}
+        if isinstance(p, dict) and p.get("description"):
+            texts[f"autopilots/{p.get('title') or ap.get('id')}"] = p["description"]
     for path in ("/mnt/workspace/bin/orch-sweep.json", "tools/orch-sweep/orch-sweep.json"):
         try:
             with open(path) as fh:
@@ -685,33 +694,50 @@ def _live_agents_map():
     # look "unknown" and only the hardcoded dead pool would ever be flagged.
     # `--include-archived` makes `find_dangling_uuids` flag any archived agent,
     # including ones archived after this line was written (M-929 review fix).
-    try:
-        lst, _ = cli(["agent", "list", "--include-archived", "--output", "json"], allow_fail=True)
-        return {str(a["id"]).lower(): a for a in (lst or []) if isinstance(a, dict) and a.get("id")}
-    except Exception:
-        return {}
+    lst, err = cli(["agent", "list", "--include-archived", "--output", "json"], allow_fail=True)
+    if lst is None:
+        raise RuntimeError(f"agent list failed: {(err or '').strip()[:160]}")
+    return {str(a["id"]).lower(): a for a in (lst or []) if isinstance(a, dict) and a.get("id")}
 
 
 def _live_paused_autopilots():
     try:
-        aps, _ = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
+        aps, err = cli(["autopilot", "list", "--output", "json"], allow_fail=True)
+        if aps is None:
+            return {"unavailable": f"autopilot list failed: {(err or '').strip()[:160]}"}
         aps = aps if isinstance(aps, list) else (aps or {}).get("autopilots", [])
         return find_paused_autopilots(aps or [])
-    except Exception:
-        return {"unavailable": "autopilot list failed"}
+    except Exception as exc:
+        return {"unavailable": f"autopilot list failed: {str(exc)[:160]}"}
 
 
 def _live_scheduler_errors():
-    """Best-effort scheduler error count (M-929: unavailable, never fatal)."""
+    """Best-effort scheduler error count (M-929: unavailable, never fatal).
+
+    M-1369 strict nulls: a CLI failure reading the baseline issue returns an
+    `unavailable` marker so snapshot_day records None rather than a partial 0.
+    M-86 `metadata.orch_baseline` is free text; unparseable text is not a CLI
+    failure and simply leaves `baseline=None` (sweep state still counts).
+    """
     baseline, sweep = None, None
     try:
-        m86, _ = cli(["issue", "get", "01a172f2-440d-70ea-b1fd-b470b382a7bb",
-                       "--output", "json"], allow_fail=True)
-        if isinstance(m86, dict):
-            raw = (m86.get("metadata") or {}).get("orch_baseline")
-            baseline = json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
-    except Exception:
-        baseline = None
+        m86, err = cli(["issue", "get", "01a172f2-440d-70ea-b1fd-b470b382a7bb",
+                        "--output", "json"], allow_fail=True)
+    except Exception as exc:
+        return {"unavailable": f"orch baseline unavailable: {str(exc)[:160]}"}
+    if m86 is None:
+        return {"unavailable": f"orch baseline unavailable: {(err or '').strip()[:160]}"}
+    if isinstance(m86, dict):
+        meta = m86.get("metadata")
+        raw = meta.get("orch_baseline") if isinstance(meta, dict) else None
+        if isinstance(raw, dict):
+            baseline = raw
+        elif isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            baseline = parsed if isinstance(parsed, dict) else None
     try:
         with open("/mnt/workspace/bin/orch-sweep.json") as fh:
             sweep = json.load(fh)
@@ -901,10 +927,12 @@ def _fetch_active_cards(statuses=None):
     for st in target:
         off = 0
         while True:
-            page, _ = cli(["issue", "list", "--status", st, "--limit", "100",
-                           "--offset", str(off), "--output", "json", "--fields", fields],
-                          allow_fail=True)
-            batch = page.get("issues", []) if isinstance(page, dict) else (page or [])
+            page, err = cli(["issue", "list", "--status", st, "--limit", "100",
+                             "--offset", str(off), "--output", "json", "--fields", fields],
+                            allow_fail=True)
+            if page is None:
+                raise RuntimeError(f"issue list failed: {(err or '').strip()[:160]}")
+            batch = page.get("issues", []) if isinstance(page, dict) else page
             if not isinstance(batch, list) or not batch:
                 break
             out += batch
@@ -930,41 +958,42 @@ def _live_stalled_cards(now, active_runs=None, window_since=None, statuses=None)
         return []
 
     def live_wakeup(iid):
-        try:
-            lst, _ = cli(["issue", "wakeup", "list", iid, "--output", "json"], allow_fail=True)
-            if not isinstance(lst, list):
-                return 0
-            n = 0
-            for w in lst:
-                if not isinstance(w, dict):
-                    continue
-                # A fired one-shot wakeup is enabled=false with no disabled_at.
-                if w.get("disabled_at") or w.get("enabled") is False:
-                    continue
-                exp = ts(w.get("expires_at"))
-                if exp and exp < now:
-                    continue
-                n += 1
-            return n
-        except Exception:
-            return 0
+        lst, err = cli(["issue", "wakeup", "list", iid, "--output", "json"], allow_fail=True)
+        if lst is None:
+            raise RuntimeError(f"wakeup list failed for {iid}: {(err or '').strip()[:120]}")
+        if not isinstance(lst, list):
+            raise RuntimeError(f"wakeup list malformed for {iid}")
+        n = 0
+        for w in lst:
+            if not isinstance(w, dict):
+                continue
+            # A fired one-shot wakeup is enabled=false with no disabled_at.
+            if w.get("disabled_at") or w.get("enabled") is False:
+                continue
+            exp = ts(w.get("expires_at"))
+            if exp and exp < now:
+                continue
+            n += 1
+        return n
 
     def active_run(iid):
-        try:
-            lst, _ = cli(["issue", "runs", iid, "--active", "--output", "json"], allow_fail=True)
-            return len(lst) if isinstance(lst, list) else 0
-        except Exception:
-            return 0
+        lst, err = cli(["issue", "runs", iid, "--active", "--output", "json"], allow_fail=True)
+        if lst is None:
+            raise RuntimeError(f"runs list failed for {iid}: {(err or '').strip()[:120]}")
+        if not isinstance(lst, list):
+            raise RuntimeError(f"runs list malformed for {iid}")
+        return len(lst)
 
     def open_ask(iid):
-        try:
-            lst, _ = cli(["question", "list", iid, "--status", "open", "--output", "json"],
-                         allow_fail=True)
-            if isinstance(lst, dict):
-                lst = lst.get("questions", lst.get("items", []))
-            return len(lst) if isinstance(lst, list) else 0
-        except Exception:
-            return 0
+        lst, err = cli(["question", "list", iid, "--status", "open", "--output", "json"],
+                       allow_fail=True)
+        if lst is None:
+            raise RuntimeError(f"question list failed for {iid}: {(err or '').strip()[:120]}")
+        if isinstance(lst, dict):
+            lst = lst.get("questions", lst.get("items", []))
+        if not isinstance(lst, list):
+            raise RuntimeError(f"question list malformed for {iid}")
+        return len(lst)
 
     ids = [i["id"] for i in candidates if i.get("id")]
     if active_runs is None:
@@ -1336,12 +1365,37 @@ def ac_evidence_cli(a):
     sys.exit(0 if res["ok"] else 1)
 
 
+USAGE_TOKEN_FIELDS = {
+    "tokens_input": "total_input_tokens",
+    "tokens_output": "total_output_tokens",
+    "tokens_cache_read": "total_cache_read_tokens",
+    "tokens_cache_write": "total_cache_write_tokens",
+}
+USAGE_TOKEN_KEYS = tuple(USAGE_TOKEN_FIELDS)
+
+
 def usage_tokens(issue_id):
-    u, _ = cli(["issue", "usage", issue_id, "--output", "json"], allow_fail=True)
-    u = u or {}
-    return {"tokens_input": u.get("total_input_tokens", 0), "tokens_output": u.get("total_output_tokens", 0),
-            "tokens_cache_read": u.get("total_cache_read_tokens", 0),
-            "tokens_cache_write": u.get("total_cache_write_tokens", 0)}
+    """Per-card token usage from `issue usage`.
+
+    Strict nulls (M-1369): a CLI/API failure or malformed response stores
+    `None` for every token field instead of zero, so `pooled` can skip the
+    observation rather than treating an outage as zero usage.
+    """
+    failed = {k: None for k in USAGE_TOKEN_KEYS}
+    try:
+        u, _ = cli(["issue", "usage", issue_id, "--output", "json"], allow_fail=True)
+    except Exception:
+        return failed
+    if not isinstance(u, dict):
+        return failed
+    out = {}
+    for key, field in USAGE_TOKEN_FIELDS.items():
+        v = u.get(field)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            out[key] = None
+        else:
+            out[key] = int(v)
+    return out
 
 
 def prs_opened(day, slugs):
@@ -1389,9 +1443,16 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
                   "obscura", "a2ui_render", "a2ui_surface"):
             c[k] += r[k]
         c["asks"] += r["ask"]
-    issues = issues_touched_since(since, datetime.now(timezone.utc))
-    with ThreadPoolExecutor(8) as ex:
-        tls = dict(zip([i["id"] for i in issues], ex.map(timeline, [i["id"] for i in issues])))
+    try:
+        issues = issues_touched_since(since, datetime.now(timezone.utc))
+        with ThreadPoolExecutor(8) as ex:
+            tl_items = list(ex.map(_timeline_checked, [i["id"] for i in issues]))
+        tls = {iid: tl for iid, tl, _ok in tl_items}
+        tls_ok = all(ok for _iid, _tl, ok in tl_items)
+    except Exception:
+        # Strict nulls (M-1369): an issue-list/timeline outage makes the
+        # flow-liveness history unknown, never a false clean zero.
+        issues, tls, tls_ok = [], {}, False
     review_cards, corrected = defaultdict(set), defaultdict(set)
     for i in issues:
         assignee = i.get("assignee_id") if i.get("assignee_type") == "agent" else None
@@ -1413,10 +1474,15 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
             elif kind in ("sent_back", "request_changes"):
                 c[kind] += 1
     for b, cards in review_cards.items():
-        rows[b]["cards_in_review"] += len(cards)
+        card_list = list(cards)
+        rows[b]["cards_in_review"] += len(card_list)
         with ThreadPoolExecutor(8) as ex:
-            for u in ex.map(usage_tokens, list(cards)):
-                rows[b].update(u)
+            usages = list(ex.map(usage_tokens, card_list))
+        # Strict nulls (M-1369): a failed usage call makes the day's token
+        # totals unknown (None), never a partial sum or zero.
+        for k in USAGE_TOKEN_KEYS:
+            vals = [u.get(k) for u in usages]
+            rows[b][k] = None if (not vals or any(v is None for v in vals)) else sum(vals)
         # M-885: AC-evidence completeness on cards delivered that day (skipped
         # for cards that declare no AC lines; best-effort so a CLI hiccup never
         # drops the snapshot).
@@ -1434,19 +1500,22 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
         rows[b]["corrected_cards"] += len(cards)
     for b, n in prs_opened(day, {slug(v): k for k, v in names.items()}).items():
         rows[b]["prs_opened"] += n
-    # --- M-929: Flow-Liveness daily counts ---------------------------------
+    # --- M-929 / M-1369: Flow-Liveness daily counts (strict nulls) ----------
     # Untriggered handoffs are historical (timelines + runs for the day).
-    # Stalled/scheduler/paused/dangling are point-in-time (best-effort live);
-    # for past days they record today's config so the gate never silently
-    # passes on missing data — absent sources stay 0, never None.
+    # Stalled/scheduler/paused/dangling are point-in-time live reads; a CLI
+    # error/exception or unavailable source records None (unknown), never 0,
+    # and the gate's outage-aware flow_liveness guard ignores those days.
+    runs_by_issue_day = {}
+    for t in runs:
+        if t.get("issue_id"):
+            runs_by_issue_day.setdefault(t["issue_id"], []).append(t)
     try:
-        runs_by_issue_day = {}
-        for t in runs:
-            if t.get("issue_id"):
-                runs_by_issue_day.setdefault(t["issue_id"], []).append(t)
+        if not tls_ok:
+            raise RuntimeError("issue timeline unavailable")
         untriggered_day = find_untriggered_handoffs(tls, runs_by_issue_day, since, until)
+        untriggered_n = len(untriggered_day) if isinstance(untriggered_day, list) else None
     except Exception:
-        untriggered_day = []
+        untriggered_n = None
     try:
         # Stalled as of day-end: active cards updated >60m before `day_end`
         # (within the 30-day window) with no runs that day, no open ask, no
@@ -1458,26 +1527,28 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
             window_since=since - timedelta(days=30),
             statuses=ACTIVE_FLOW_STATUSES | {"blocked"},
         )
+        if not isinstance(stalled_day, list):
+            raise RuntimeError("stalled-card scan unavailable")
         stalled_day_n = len(stalled_day)
         stalled_day_h = round(sum(s.get("idle_hours", 0.0) for s in stalled_day), 2)
     except Exception:
-        stalled_day_n, stalled_day_h = 0, 0.0
+        stalled_day_n, stalled_day_h = None, None
     try:
         sched = _live_scheduler_errors()
-        sched_day_n = sched.get("count", 0) if isinstance(sched, dict) and "count" in sched else 0
+        sched_day_n = int(sched["count"]) if isinstance(sched, dict) and "count" in sched else None
     except Exception:
-        sched_day_n = 0
+        sched_day_n = None
     try:
         paused_live = _live_paused_autopilots()
-        paused_day_n = len(paused_live) if isinstance(paused_live, list) else 0
+        paused_day_n = len(paused_live) if isinstance(paused_live, list) else None
     except Exception:
-        paused_day_n = 0
+        paused_day_n = None
     try:
         dang_live = find_dangling_uuids(_live_texts_for_lint(), _live_agents_map())
-        dang_day_n = len(dang_live) if isinstance(dang_live, list) else 0
+        dang_day_n = len(dang_live) if isinstance(dang_live, list) else None
     except Exception:
-        dang_day_n = 0
-    flow_day = {"untriggered_handoffs": len(untriggered_day) if isinstance(untriggered_day, list) else 0,
+        dang_day_n = None
+    flow_day = {"untriggered_handoffs": untriggered_n,
                 "stalled_cards": stalled_day_n, "stalled_card_hours": stalled_day_h,
                 "scheduler_errors": sched_day_n, "paused_autopilots": paused_day_n,
                 "dangling_uuids": dang_day_n}
@@ -1485,13 +1556,22 @@ def snapshot_day(day, harness_commit=None, curator_agent=CURATOR_AGENT):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     base = {"schema": SCHEMA, "date": day, "harness_commit": harness_commit, "measured_at": now}
     out = []
-    tot = Counter()
     for aid in sorted(rows, key=lambda a: names.get(a, a)):
         c = rows[aid]
-        tot.update(c)
+        role = _infer_agent_role(names.get(aid) or aid)
         out.append({**base, "agent_id": aid, "agent": names.get(aid, aid[:8]),
+                    "agent_role": role,
                     **{k: c.get(k, 0) for k in COUNT_KEYS}})
-    ws_row = {**base, "agent_id": None, "agent": WORKSPACE_ROW, **{k: tot.get(k, 0) for k in COUNT_KEYS},
+
+    def _total(key):
+        vals = [r.get(key, 0) for r in out]
+        if any(v is None for v in vals):
+            return None
+        return sum(v or 0 for v in vals)
+
+    ws_row = {**base, "agent_id": None, "agent": WORKSPACE_ROW,
+              "agent_role": WORKSPACE_ROW,
+              **{k: _total(k) for k in COUNT_KEYS},
               "active_team_rules": None if isinstance(team, dict) else len(team),
               "active_team_rules_as_of": now}
     # Workspace-level flow totals overwrite the summed zeros (see COUNT_KEYS note).
@@ -1790,11 +1870,55 @@ def load_metrics(d):
     return rows
 
 
-def pooled(rows, metric):
+def _metric_row_sums(row, keys):
+    """Sum `keys` on one row; missing keys are legacy zeros, explicit None = unknown.
+
+    Returns None when any numerator/denominator field is explicitly None so
+    `pooled` can skip the whole observation (M-1369 strict nulls).
+    """
+    total = 0
+    for k in keys:
+        if k in row:
+            v = row[k]
+            if v is None:
+                return None
+            total += v
+        # key absent (pre-M-1369 snapshot): legacy zero
+    return total
+
+
+def _metric_row_values(row, metric):
     num, den, _ = METRICS[metric]
-    n = sum(r.get(k, 0) or 0 for r in rows for k in num)
-    dd = sum(r.get(k, 0) or 0 for r in rows for k in den)
-    return (n / dd) if dd else None
+    n = _metric_row_sums(row, num)
+    if n is None:
+        return None
+    d = _metric_row_sums(row, den)
+    if d is None:
+        return None
+    return n, d
+
+
+def pooled(rows, metric):
+    """Pooled metric ratio; skips rows with explicit None numerator/denominator.
+
+    Missing keys (legacy snapshots) still count as zero; rows where any input
+    was an outage-collected None are excluded, and None is returned when no
+    valid observations remain (or the denominator is zero).
+    """
+    num, den, _ = METRICS[metric]
+    n = dd = 0.0
+    valid = 0
+    for r in rows:
+        nv = _metric_row_sums(r, num)
+        if nv is None:
+            continue
+        dv = _metric_row_sums(r, den)
+        if dv is None:
+            continue
+        n += nv
+        dd += dv
+        valid += 1
+    return (n / dd) if valid and dd else None
 
 
 def metric_rows(rows, metric):
@@ -1812,9 +1936,12 @@ def metric_rows(rows, metric):
     workspace_scoped = metric in WORKSPACE_ONLY_METRICS
     out = [r for r in rows if (r.get("agent") == WORKSPACE_ROW) == workspace_scoped]
     if metric == "stalled_hours_per_card":
+        # M-1369: outage-aware flow guard — ignore days whose collector wrote
+        # None (or pre-M-1340 blind-zero rows) instead of treating them as 0.
         out = [r for r in out
                if not _row_stall_unmeasured(r)
-               and not ("stalled_card_hours" in r and r["stalled_card_hours"] is None)]
+               and not ("stalled_card_hours" in r and r["stalled_card_hours"] is None)
+               and _metric_row_values(r, metric) is not None]
     return out
 
 
@@ -2071,10 +2198,11 @@ def sim_problem_status(pdir, pid, prob):
 
 def sim_attempt(a):
     """Record one harness-edit attempt: `sim new-attempt --sim DIR --round N --problem P-n
-    --layer L4 --component mmx --what .. --rationale .. --predicted-metric .. --predicted-delta .. [...]`.
+    --layer L4 --component mmx --what .. --rationale .. --predicted-metric .. --predicted-delta ..`.
 
-    Adoption time is recorded here (all-agent rollout, M-571 §7). Refuses a second
-    live attempt on the same component (at most one live edit per component)."""
+    Adoption time is recorded here (all-agent rollout, M-571 §7). Isolation
+    (M-1369): at most ONE live edit per round (workspace-wide); a second live
+    attempt is rejected until the first is judged."""
     root = sim_root(a)
     pdir, adir = os.path.join(root, "problems"), os.path.join(root, "attempts")
     ppath = os.path.join(pdir, f"{a.problem}.json")
@@ -2084,10 +2212,11 @@ def sim_attempt(a):
         if not SIM_ATTEMPT_RE.match(f) or f.endswith(".verdict.json"):
             continue
         prev = _sim_read(os.path.join(adir, f))
-        if prev.get("component") == a.component and not os.path.exists(
-                sim_verdict_path(adir, prev["id"])):
-            sys.exit(f"mmx-scan sim: component {a.component} already has live attempt {prev['id']}; "
-                     "judge it before adopting another")
+        if os.path.exists(sim_verdict_path(adir, prev["id"])):
+            continue
+        sys.exit(f"mmx-scan sim: live attempt {prev['id']} on {prev.get('component')} blocks new "
+                 f"attempt on {a.component}; judge it before adopting another "
+                 "(one live edit per round)")
     aid = sim_next_id(pdir, adir, "attempt", a.round)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     preds = [p for p in (a.predicted_metric or "").split(",") if p] or None
@@ -2219,53 +2348,382 @@ def sim_read(a):
 # bootstrap noise band AND no single component may regress beyond its own band.
 
 
+# M-1369: finite zero-variance handling. When the baseline has no spread, a
+# relative/absolute variance floor converts a real shift into a finite z and a
+# dead zone keeps tiny deviations from triggering an instant rejection.
+GATE_ZERO_VAR_FLOOR_REL = 0.10
+GATE_ZERO_VAR_FLOOR_ABS = 0.01
+GATE_Z_CAP = 3.0
+
+# Two-sided 95% t critical values (df 1..30; Cornish-Fisher above 30).
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+    8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145,
+    15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060, 26: 2.056,
+    27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+}
+
+
+def _t_crit_95(df):
+    if df in _T_CRIT_95:
+        return _T_CRIT_95[df]
+    if df > 30:
+        return 1.959964 + 2.37227 / float(df)
+    return _T_CRIT_95[1]
+
+
 def gate_z(before_vals, after_val):
-    """z-score of the after value against the before window (lower-is-better kept
-    as signed z; the caller flips the sign into a gain). None when undefined."""
-    xs = [x for x in before_vals if x is not None]
-    if len(xs) < 2 or after_val is None:
+    """Finite z-score of the after value against the before window (lower-is-better
+    kept as signed z; the caller flips the sign into a gain). None only when the
+    input is unusable; a zero-variance baseline yields a finite, dead-zoned z so
+    the composite can still resolve and tiny shifts never reject instantly."""
+    xs = [x for x in before_vals
+          if x is not None and isinstance(x, (int, float)) and not isinstance(x, bool)
+          and math.isfinite(x)]
+    if len(xs) < 2 or after_val is None or not isinstance(after_val, (int, float)) \
+            or isinstance(after_val, bool) or not math.isfinite(after_val):
+        return None
+    mu = statistics.fmean(xs)
+    sd = statistics.pstdev(xs)
+    if sd == 0:
+        floor = max(abs(mu) * GATE_ZERO_VAR_FLOOR_REL, GATE_ZERO_VAR_FLOOR_ABS)
+        diff = after_val - mu
+        if abs(diff) <= floor:
+            return 0.0  # minimum-effect dead zone: no instant rejection on noise
+        z = 1.0 + (abs(diff) - floor) / floor
+        z = min(z, GATE_Z_CAP)
+        return z if diff > 0 else -z
+    z = (after_val - mu) / sd
+    if not math.isfinite(z):
+        return None
+    return max(-GATE_Z_CAP, min(GATE_Z_CAP, z))
+
+
+def _block_mean_variance(xs, k):
+    """Estimated variance of a k-day mean via circular contiguous-block resampling.
+
+    For k <= n/2 the block length matches k; above that the block is capped at
+    n/2 and concatenated (moving-block bootstrap) so the estimate does not
+    collapse to zero when k spans the whole baseline.
+    """
+    n = len(xs)
+    if n <= 1:
+        return 0.0
+    b = max(1, min(int(k), max(1, n // 2)))
+    if b == 1:
+        return statistics.pvariance(xs) / k
+    ext = list(xs) + list(xs)
+    pref = [0.0]
+    for v in ext:
+        pref.append(pref[-1] + v)
+    bmeans = [(pref[s + b] - pref[s]) / b for s in range(n)]
+    v_b = statistics.pvariance(bmeans)
+    if n > b:
+        v_b *= (n - 1) / (n - b)
+    return v_b * b / k
+
+
+def gate_bootstrap_band(before_vals, k=1, iters=2000, seed=7):
+    """Block-mean noise band for a k-day after mean against the before window.
+
+    Calibrated by enumerating contiguous k-day circular blocks (moving-block
+    concatenation when k exceeds half the baseline) to estimate the variance
+    inflation eta, then using the exact finite-sample null threshold
+    `t_{n-1} * sqrt((n + k) / (k * (n - 1)))` scaled by sqrt(eta). Under iid
+    data this gives ~5% two-sided false positives at every k=len(after), with a
+    conservative iid variance floor and monotone non-increasing bands as k grows
+    1..14. `iters`/`seed` are kept for API compatibility; block resampling here
+    is exhaustive and deterministic for fixed input.
+    """
+    xs = [x for x in before_vals
+          if x is not None and isinstance(x, (int, float)) and not isinstance(x, bool)
+          and math.isfinite(x)]
+    n = len(xs)
+    if n < 3:
         return None
     sd = statistics.pstdev(xs)
     if sd == 0:
-        return 0.0 if after_val == xs[0] else (math.inf if after_val > xs[0] else -math.inf)
-    return (after_val - statistics.fmean(xs)) / sd
+        return 0.0
+    sd2 = sd * sd
+    k = max(1, int(k or 1))
+    tc = _t_crit_95(n - 1)
+    best = None
+    # Cumulative minimum guarantees the band narrows monotonically as k grows.
+    for j in range(1, k + 1):
+        var_j = max(_block_mean_variance(xs, j), sd2 / j)
+        b_j = tc * (math.sqrt(var_j) / sd) * math.sqrt((n + j) / (n - 1))
+        if not math.isfinite(b_j):
+            continue
+        best = b_j if best is None else min(best, b_j)
+    return best
 
 
-def gate_bootstrap_band(before_vals, iters=2000, seed=7):
-    """Noise band: 95th percentile of |z| of resampled before-days against the rest
-    of the before window. Inside the band = noise, not signal."""
+def gate_paired_band(series, k=1, iters=2000, seed=7):
+    """Composite noise band from paired contiguous k-day block resamples.
+
+    series entries are `(before_dates, before_vals, direction, component_band)`
+    (or legacy `(before_vals, direction, component_band)` where positions are
+    the calendar). Each series carries its own observation dates; draws are
+    aligned on ONE shared calendar (the union of all observed dates), so
+    independently missing days never shift later pairs. The same circular block
+    starts drive every component each iteration, preserving cross-component
+    correlation; a component averages only the days it observed inside those
+    blocks. Sparse components never need a common date, so the band cannot
+    vanish and leave a verdict pending forever. Each component's draws are
+    rescaled to its calibrated `gate_bootstrap_band`.
+    """
     import random
-    xs = [x for x in before_vals if x is not None]
-    if len(xs) < 3:
+    preps = []
+    for item in series:
+        dates = direction = band = None
+        before = None
+        if isinstance(item, dict):
+            dates = item.get("before_dates", item.get("dates"))
+            before = item.get("before", item.get("values"))
+            direction = item.get("direction", "lower")
+            band = item.get("band")
+        elif len(item) == 4:
+            dates, before, direction, band = item
+        elif len(item) == 3:
+            before, direction, band = item
+        if before is None or band is None:
+            continue
+        vals = []
+        dts = []
+        raw = list(before)
+        raw_dates = list(dates) if dates is not None else list(range(len(raw)))
+        for i, x in enumerate(raw):
+            if x is None or isinstance(x, bool) or not isinstance(x, (int, float)) \
+                    or not math.isfinite(x):
+                continue
+            if i >= len(raw_dates):
+                continue
+            vals.append(float(x))
+            dts.append(raw_dates[i])
+        if len(vals) < 3:
+            continue
+        preps.append({"by_date": dict(zip(dts, vals)),
+                      "direction": direction, "band": float(band)})
+    if not preps:
         return None
+    calendar = sorted(set().union(*(p["by_date"] for p in preps)))
+    n = len(calendar)
+    k_int = max(1, int(k or 1))
+    b = max(1, min(k_int, max(1, n // 2)))
+    q, r = divmod(k_int, b)
+    for prep in preps:
+        xs = list(prep["by_date"].values())
+        prep["mu"] = statistics.fmean(xs)
+        prep["sd"] = statistics.pstdev(xs)
+        day = [prep["by_date"].get(d) for d in calendar]
+        ext = day + day
+        pref, cnt = [0.0], [0]
+        for v in ext:
+            pref.append(pref[-1] + (v or 0.0))
+            cnt.append(cnt[-1] + (v is not None))
+
+        def _sums(length):
+            return [(pref[s + length] - pref[s], cnt[s + length] - cnt[s]) for s in range(n)]
+
+        prep["full"] = _sums(b)
+        prep["rem"] = _sums(r) if r else None
+    max_chunks = q + (1 if r else 0)
     rnd = random.Random(seed)
-    zs = []
-    for _ in range(iters):
-        pick = rnd.randrange(len(xs))
-        rest = xs[:pick] + xs[pick + 1:]
-        z = gate_z(rest, xs[pick])
-        if z is not None and math.isfinite(z):
-            zs.append(abs(z))
-    if not zs:
+    draws = [[] for _ in preps]
+    for _ in range(max(1, int(iters))):
+        us = [rnd.random() for _ in range(max_chunks)]
+        for idx, prep in enumerate(preps):
+            total, seen = 0.0, 0
+            for c in range(max_chunks):
+                st = min(n - 1, int(us[c] * n))
+                part, m = (prep["full"] if c < q else prep["rem"])[st]
+                total += part
+                seen += m
+            if prep["sd"] > 0 and seen:
+                draws[idx].append((total / seen - prep["mu"]) / prep["sd"])
+            else:
+                draws[idx].append(0.0)
+    scaled = []
+    for idx, prep in enumerate(preps):
+        absd = sorted(abs(z) for z in draws[idx])
+        q95 = absd[int(0.95 * (len(absd) - 1))] if absd else 0.0
+        sign = -1.0 if prep["direction"] == "lower" else 1.0
+        scale = (prep["band"] / q95) if q95 > 0 else 0.0
+        scaled.append([sign * z * scale for z in draws[idx]])
+    comp_draws = sorted(abs(statistics.fmean(sd[t] for sd in scaled))
+                        for t in range(len(scaled[0]))) if scaled and scaled[0] else []
+    if not comp_draws:
         return None
-    zs.sort()
-    return zs[int(0.95 * (len(zs) - 1))]
+    return comp_draws[int(0.95 * (len(comp_draws) - 1))]
 
 
-def gate_series(rows, metric, start, end):
-    """Daily pooled values of `metric` for the before window (14 days pre-start)
-    and the after window (start..end). Days with no denominator are skipped."""
+def gate_dated_series(rows, metric, start, end):
+    """Daily pooled values of `metric` with their observation dates for the
+    before/after windows. Days with no valid denominator are skipped."""
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=14)).isoformat()
     per_day = defaultdict(list)
     for r in metric_rows(rows, metric):
         per_day[r["date"]].append(r)
+
     def val(day_rows):
         return pooled(day_rows, metric)
-    before = [val(per_day[d]) for d in sorted(per_day) if b0 <= d < start]
-    after = ([val(per_day[d]) for d in sorted(per_day) if start <= d <= end]
-             if end else [val(per_day[d]) for d in sorted(per_day) if d >= start])
-    return [x for x in before if x is not None], ([x for x in after if x is not None])
+
+    before, before_dates, after, after_dates = [], [], [], []
+    for d in sorted(per_day):
+        v = val(per_day[d])
+        if v is None:
+            continue
+        if b0 <= d < start:
+            before.append(v)
+            before_dates.append(d)
+        elif d >= start and (not end or d <= end):
+            after.append(v)
+            after_dates.append(d)
+    return {"before": before, "after": after,
+            "before_dates": before_dates, "after_dates": after_dates}
+
+
+def gate_series(rows, metric, start, end):
+    """Daily pooled values of `metric` for the before window (14 days pre-start)
+    and the after window (start..end). Days with no denominator are skipped."""
+    s = gate_dated_series(rows, metric, start, end)
+    return s["before"], s["after"]
+
+
+# M-1369: legacy per-agent metrics carry no tier/role column in old snapshots;
+# infer role from snapshot row metadata or agent name so stratification works
+# both with enriched rows and legacy files.
+AGENT_ROLE_HINTS = (("engineer", "engineer"), ("architect", "architect"),
+                    ("orchestrat", "orchestrator"), ("curator", "curator"),
+                    ("lead", "lead"))
+LEGACY_STRATIFIED_COMPONENTS = ("owner_corrections_per_card", "days_in_review")
+
+
+def _infer_agent_role(name):
+    s = str(name or "").strip().lower()
+    for needle, role in AGENT_ROLE_HINTS:
+        if needle in s:
+            return role
+    return "unknown"
+
+
+def _row_stratum(row, dim):
+    if dim == "complexity_tier":
+        v = row.get("complexity_tier") or row.get("tier")
+        return str(v).strip().lower() if v not in (None, "") else "unknown"
+    v = row.get("agent_role") or row.get("role")
+    if v not in (None, ""):
+        return str(v).strip().lower()
+    return _infer_agent_role(row.get("agent") or row.get("agent_id"))
+
+
+def _rsi_stratum_weights(rsi_rows, start, dim):
+    """RSI before-window agent_runs weights per row stratum (role or tier)."""
+    s = datetime.fromisoformat(start).date()
+    b0 = (s - timedelta(days=RSI_BEFORE_DAYS)).isoformat()
+    weights = defaultdict(float)
+    for r in _rsi_cells(rsi_rows):
+        if not (b0 <= r["date"] < start):
+            continue
+        k = r.get("complexity_tier") if dim == "complexity_tier" else r.get("agent_role")
+        k = str(k).strip().lower() if k not in (None, "") else "unknown"
+        w = max(0, int(r.get("agent_runs") or 0))
+        if w > 0:
+            weights[k] += w
+    return weights
+
+
+def legacy_stratified_series(rows, metric, start, end, rsi_rows):
+    """Daily values of a legacy metric standardized to role/tier strata.
+
+    When RSI rollup data is available, before/after days are decomposed into
+    agent_role (or complexity_tier when rows carry tiers) strata and weighted
+    by the RSI before-window run mix. Missing strata/deviation are handled like
+    the RSI series (a stratum absent that day contributes zero deviation, not a
+    renormalized mix shift). Falls back to observed before-window volume when
+    row strata are absent from the RSI cells, so legacy snapshots keep working.
+    """
+    s = datetime.fromisoformat(start).date()
+    b0 = (s - timedelta(days=RSI_BEFORE_DAYS)).isoformat()
+    selected = metric_rows(rows, metric)
+    role_vals = {_row_stratum(r, "agent_role") for r in selected}
+    tier_vals = {_row_stratum(r, "complexity_tier") for r in selected
+                 if r.get("complexity_tier") or r.get("tier")}
+    known_roles = role_vals - {"unknown"}
+    if len(known_roles) > 1 or (known_roles and "unknown" in role_vals):
+        dim = "agent_role"
+    elif len(tier_vals) > 1:
+        dim = "complexity_tier"
+    else:
+        dim = "agent_role"
+    before_num, before_den = defaultdict(float), defaultdict(float)
+    obs_den = defaultdict(float)
+    day_cells = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+    for r in selected:
+        d = r.get("date")
+        if not d:
+            continue
+        in_before = b0 <= d < start
+        in_after = d >= start and (not end or d <= end)
+        if not in_before and not in_after:
+            continue
+        vals = _metric_row_values(r, metric)
+        if vals is None:
+            continue
+        nv, dv = vals
+        st = _row_stratum(r, dim)
+        cell = day_cells[d][st]
+        cell[0] += nv
+        cell[1] += dv
+        if in_before:
+            before_num[st] += nv
+            before_den[st] += dv
+            obs_den[st] += dv
+    strata = sorted({st for day in day_cells.values() for st in day})
+    rsi_w = _rsi_stratum_weights(rsi_rows, start, dim)
+    if strata and all(rsi_w.get(st, 0) > 0 for st in strata):
+        weights = {st: float(rsi_w[st]) for st in strata}
+    elif sum(obs_den.values()) > 0:
+        total_obs = sum(obs_den.values())
+        weights = {st: (obs_den.get(st, 0.0) / total_obs) for st in strata}
+    else:
+        weights = {st: 1.0 for st in strata}
+    strat_before = {st: before_num[st] / before_den[st]
+                    for st in strata if before_den[st] > 0}
+    known = [st for st in strat_before if weights.get(st, 0) > 0]
+    if not known:
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
+                "stratified_by": dim, "strata": {}, "before_mean": None}
+    total_w = sum(weights[st] for st in known)
+    before_mean = sum(weights[st] * strat_before[st] for st in known) / total_w
+    bvals, avals, bdates, adates = [], [], [], []
+    for d in sorted(day_cells):
+        present = {}
+        for st, (nv, dv) in day_cells[d].items():
+            if st in strat_before and weights.get(st, 0) > 0 and dv > 0:
+                present[st] = nv / dv
+        if not present:
+            continue
+        den_w = sum(weights[st] for st in present)
+        if den_w <= 0:
+            continue
+        dev = sum(weights[st] * (present[st] - strat_before[st])
+                  for st in present) / den_w
+        val = before_mean + dev
+        if d < start:
+            bvals.append(val)
+            bdates.append(d)
+        else:
+            avals.append(val)
+            adates.append(d)
+    return {"before": bvals, "after": avals, "before_dates": bdates, "after_dates": adates,
+            "before_days": len(bvals),
+            "after_points": len(avals), "stratified_by": dim,
+            "strata": {st: weights[st] / total_w for st in known},
+            "before_mean": before_mean}
 
 
 def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, seed=7,
@@ -2276,8 +2734,13 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     stratified RSI components (`harness_lift`, `worktime_ratio`,
     `cost_per_complexity`, `identity_score`, each with its own direction and
     standardized to the before-window cell mix) replace `tokens_per_card`;
-    otherwise today's components stay. `components_used` is recorded in the
-    verdict, and two `scoring_version` values in one window make it pending.
+    otherwise today's components stay. M-1369: `owner_corrections_per_card` and
+    `days_in_review` are also stratified by agent_role/complexity_tier when RSI
+    data is available; `flow_liveness` is an outage-aware workspace safety guard
+    (None collector days are ignored); bands use contiguous block-mean
+    resampling with k=len(after), and the composite band uses paired resamples
+    across components_used. `components_used` is recorded in the verdict, and
+    two `scoring_version` values in one window make it pending.
     """
     rsi_rows = rsi_rows or []
     use_rsi = rsi_before_file_days(rsi_rows, start) >= RSI_BEFORE_DAYS and bool(_rsi_cells(rsi_rows))
@@ -2298,29 +2761,46 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     comp_rows, wobble, details = {}, {}, {}
     for comp in legacy_components:
         metric = GATE_METRICS[comp]
-        before, after = gate_series(rows, metric, start, end)
+        strat = None
+        if use_rsi and comp in LEGACY_STRATIFIED_COMPONENTS:
+            series = legacy_stratified_series(rows, metric, start, end, rsi_rows)
+            before, after = series["before"], series["after"]
+            before_dates, after_dates = series["before_dates"], series["after_dates"]
+            strat = {"stratified_by": series["stratified_by"], "strata": series["strata"]}
+        else:
+            series = gate_dated_series(rows, metric, start, end)
+            before, after = series["before"], series["after"]
+            before_dates, after_dates = series["before_dates"], series["after_dates"]
         # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. The before
         # window of an edit never grows, so below GATE_MIN_BEFORE_DAYS skip the
-        # component instead of leaving the verdict pending forever.
+        # component instead of leaving the verdict pending forever. M-1369:
+        # days with explicit None collector readings are already omitted by
+        # metric_rows/pooled (outage-aware safety guard).
         if comp == "flow_liveness" and len(before) < GATE_MIN_BEFORE_DAYS:
             skipped_components.append(comp)
             comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
                                "after_days": len(after_days), "before_mean": None,
                                "after_mean": None, "z": None, "band": None, "gain": None,
-                               "skipped": True,
+                               "skipped": True, "workspace_guard": True,
                                "skip_reason": "unmeasured" if not before else "sparse"}
             continue
         components_used.append(comp)
         after_val = statistics.fmean(after) if after else None
         z = gate_z(before, after_val)
-        band = gate_bootstrap_band(before, iters, seed)
+        band = gate_bootstrap_band(before, k=len(after), iters=iters, seed=seed)
         gain = None if z is None else -z  # legacy components are lower-is-better
         comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
                            "after_days": len(after_days), "before_mean": statistics.fmean(before)
                            if before else None, "after_mean": after_val, "z": z, "band": band,
                            "gain": gain}
+        if strat is not None:
+            comp_rows[comp].update(strat)
+        if comp == "flow_liveness":
+            comp_rows[comp]["workspace_guard"] = True
         wobble[comp] = band
-        details[comp] = {"before": before, "after_mean": after_val}
+        details[comp] = {"before": before, "after": after,
+                         "before_dates": before_dates, "after_dates": after_dates,
+                         "after_mean": after_val, "direction": "lower"}
     rsi_info, observed_lift, consts = None, None, None
     if use_rsi:
         consts = rsi_gate_constants(rsi_rows, start, end)
@@ -2345,7 +2825,7 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             components_used.append(comp)
             after_val = statistics.fmean(after) if after else None
             z = gate_z(before, after_val)
-            band = gate_bootstrap_band(before, iters, seed)
+            band = gate_bootstrap_band(before, k=len(after), iters=iters, seed=seed)
             gain = metric_gain(spec["direction"], z)
             comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
                                "before_days": series["before_days"], "after_days": len(after_days),
@@ -2354,7 +2834,10 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                                "after_mean": after_val, "z": z, "band": band, "gain": gain,
                                "coverage": series["coverage"]}
             wobble[comp] = band
-            details[comp] = {"before": before, "after_mean": after_val}
+            details[comp] = {"before": before, "after": after,
+                             "before_dates": series["before_dates"],
+                             "after_dates": series["after_dates"],
+                             "after_mean": after_val, "direction": spec["direction"]}
         rsi_info = dict(consts, skipped_components=list(skipped_rsi_components))
         hl = comp_rows.get("harness_lift", {})
         if hl.get("before_mean") is not None and hl.get("after_mean") is not None:
@@ -2362,8 +2845,15 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     gains = [comp_rows[c]["gain"] for c in components_used]
     composite = statistics.fmean(gains) if all(g is not None and math.isfinite(g) for g in gains) \
         else None
-    comp_band = statistics.fmean([wobble[c] for c in components_used if wobble.get(c) is not None]) \
-        if any(wobble.get(c) is not None for c in components_used) else None
+    if components_used:
+        k_after = max((len(details[c]["after"]) for c in components_used if c in details), default=1)
+        comp_band = gate_paired_band(
+            [(details[c].get("before_dates"), details[c]["before"],
+              details[c].get("direction", "lower"), wobble.get(c))
+             for c in components_used if c in details],
+            k=max(1, k_after), iters=iters, seed=seed)
+    else:
+        comp_band = None
     per_agent_gain = {}
     # Board-level components (Flow-Liveness) cannot be attributed to one agent;
     # stratified RSI metrics are window-level too, so per-agent gains average
@@ -2857,7 +3347,8 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         weights[k] = weights.get(k, 0) + w
         total += w
     if total <= 0:
-        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
                 "coverage": 0.0, "before_weight": 0, "before_mean": None}
     csum, cn = defaultdict(float), defaultdict(float)
     for r in before:
@@ -2871,7 +3362,8 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         cn[k] += a
     cell_mean = {k: csum[k] / cn[k] for k in csum if cn[k] > 0}
     if not cell_mean:
-        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
                 "coverage": 0.0, "before_weight": total, "before_mean": None}
     known_w = sum(weights[k] for k in cell_mean)
     before_mean = sum(weights[k] * cell_mean[k] for k in cell_mean) / known_w
@@ -2891,18 +3383,24 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
             den += w
         return (before_mean + num / den) if den > 0 else None
 
-    bvals, avals = [], []
+    bvals, avals, bdates, adates = [], [], [], []
     for day in sorted(by_day):
         v = day_value(by_day[day])
         if v is None:
             continue
-        (bvals if day < start else avals).append(v)
+        if day < start:
+            bvals.append(v)
+            bdates.append(day)
+        else:
+            avals.append(v)
+            adates.append(day)
     after_cells = {rsi_cell_key(r) for r in after
                    if rsi_metric_value(r.get(field)) is not None
                    and weights.get(rsi_cell_key(r), 0) > 0
                    and rsi_cell_key(r) in cell_mean}
     cov = sum(weights[k] for k in after_cells) / total
-    return {"before": bvals, "after": avals, "before_days": len(bvals),
+    return {"before": bvals, "after": avals, "before_dates": bdates, "after_dates": adates,
+            "before_days": len(bvals),
             "after_points": len(avals), "coverage": cov, "before_weight": total,
             "before_mean": before_mean}
 
@@ -3806,8 +4304,8 @@ def rounds_arm(a):
             "--agent-id", ROUND_AGENT,
             "--at", f"{nxt}T01:00:00Z",
             "--instruction",
-            f"MMX round {a.round_no + 1}: run mmx-scan sim read, propose at most 3 "
-            f"edits (one live edit per component), then arm round {a.round_no + 2} "
+            f"MMX round {a.round_no + 1}: run mmx-scan sim read, propose 1 live "
+            f"edit, then arm round {a.round_no + 2} "
             "with mmx-scan rounds arm"]
     if a.issue:
         p = subprocess.run([CLI] + argv, capture_output=True, text=True)
