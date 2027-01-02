@@ -340,7 +340,10 @@ buf = io.StringIO()
 with redirect_stdout(buf):
     mod.rounds_arm(a)
 toks = _shlex.split(buf.getvalue().strip().splitlines()[0])
-ok = (toks[toks.index("--instruction") + 1].startswith("MMX round 2:")
+_instr = toks[toks.index("--instruction") + 1]
+ok = (_instr.startswith("MMX round 2:")
+      and "1 live edit" in _instr and "disjoint canary" in _instr
+      and "at most 3" not in _instr
       and toks[toks.index("--at") + 1] == "2026-11-29T01:00:00Z"
       and toks[toks.index("--agent-id") + 1] == mod.ROUND_AGENT
       and "--expires-in" not in toks and "--on-timeout" not in toks
@@ -1962,5 +1965,373 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
     fail += not ok
     print(("ok  " if ok else "FAIL"), "signals: rsi unavailable reports the reason",
           _off.get("rsi") if not ok else "")
+
+# --- M-1369: block-mean bands, finite zero-variance z, strict nulls, stratification, isolation ---
+import math
+import statistics
+
+# gate_z: zero-variance baselines are finite (never ±inf), tiny shifts hit the
+# dead zone, real shifts score finitely with a cap; zero variance never blocks the gate.
+_z_same = mod.gate_z([5.0, 5.0, 5.0], 5.0)
+_z_tiny = mod.gate_z([5.0, 5.0, 5.0], 5.05)
+_z_up = mod.gate_z([5.0, 5.0, 5.0], 7.0)
+_z_dn = mod.gate_z([5.0, 5.0, 5.0], 3.0)
+_z_cap = mod.gate_z([0.0, 0.0, 0.0], 1e12)
+ok = (_z_same == 0.0 and _z_tiny == 0.0
+      and _z_up is not None and math.isfinite(_z_up) and _z_up > 0
+      and _z_dn is not None and math.isfinite(_z_dn) and _z_dn < 0
+      and _z_cap is not None and math.isfinite(_z_cap) and 0 < _z_cap <= mod.GATE_Z_CAP
+      and mod.gate_z([5.0, 5.0, 5.0], float("inf")) is None)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate_z: zero-variance finite dead zone + capped signal",
+      _z_same, _z_tiny, _z_up, _z_dn, _z_cap if not ok else "")
+
+
+def _flat_rows(after_tok):
+    out = []
+    for d in days(14, "2026-11-01"):
+        out += [grow(d, "C", 3, 1, 30000, 2, 4.0), grow(d, "K", 3, 1, 30000, 2, 4.0)]
+    for d in days(14, "2026-11-15"):
+        out += [grow(d, "C", 3, 1, after_tok, 2, 4.0),
+                grow(d, "K", 3, 1, after_tok, 2, 4.0)]
+    return add_workspace_rows(out)
+
+
+_j_flat = mod.gate_judge(_flat_rows(30000), "2026-11-15", "2026-11-28")
+_flat_zs = [c.get("z") for c in _j_flat["components"].values()]
+ok = (_j_flat["verdict"] in ("inconclusive", "kept")
+      and all(z is None or math.isfinite(z) for z in _flat_zs)
+      and all(math.isfinite(c["gain"]) for c in _j_flat["components"].values()
+              if c.get("gain") is not None))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: zero-variance baseline never deadlocks pending",
+      _j_flat["verdict"], _j_flat.get("reasons") if not ok else "")
+
+_j_flat_win = mod.gate_judge(_flat_rows(10000), "2026-11-15", "2026-11-28")
+ok = (_j_flat_win["verdict"] == "kept"
+      and _j_flat_win["components"]["tokens_per_card"]["z"] is not None
+      and math.isfinite(_j_flat_win["components"]["tokens_per_card"]["z"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: real shift on zero-variance baseline is kept",
+      _j_flat_win["verdict"], _j_flat_win.get("reasons") if not ok else "")
+
+# gate_bootstrap_band: contiguous k-day block means give narrower bands as k grows,
+# and under a synthetic iid null the two-sided false-positive rate stays near 5%.
+_seq = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 5]
+_bands = [mod.gate_bootstrap_band(_seq, k=k) for k in range(1, 15)]
+ok = (all(b is not None and math.isfinite(b) for b in _bands)
+      and all(_bands[i] >= _bands[i + 1] - 1e-12 for i in range(13))
+      and _bands[0] > _bands[-1]
+      and mod.gate_bootstrap_band([2, 2, 2, 2], k=3) == 0.0)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate_bootstrap_band: block bands narrow k=1..14",
+      [round(b, 3) for b in _bands] if not ok else "")
+
+_null_rng = random.Random(2027)
+_null_trials = 1000
+_null_fps = {}
+for _k in (1, 7, 14):
+    _hit = 0
+    for _ in range(_null_trials):
+        _before = [_null_rng.gauss(0.0, 1.0) for _ in range(14)]
+        _after = [_null_rng.gauss(0.0, 1.0) for _ in range(_k)]
+        _b = mod.gate_bootstrap_band(_before, k=_k)
+        _z = mod.gate_z(_before, statistics.fmean(_after))
+        if _b is not None and _z is not None and abs(_z) > _b:
+            _hit += 1
+    _null_fps[_k] = _hit / _null_trials
+_avg_fp = sum(_null_fps.values()) / len(_null_fps)
+ok = (all(0.02 <= v <= 0.09 for v in _null_fps.values())
+      and 0.03 <= _avg_fp <= 0.07)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate_bootstrap_band: synthetic null FP near 5%",
+      {k: round(v, 3) for k, v in _null_fps.items()}, round(_avg_fp, 3) if not ok else "")
+
+# Paired composite band: perfectly correlated components recover the component
+# band; the paired resample keeps their correlation instead of shrinking like independent draws.
+_pair_xs = [1.0, 2.0, 1.0, 3.0, 2.0, 4.0, 1.0, 2.0, 3.0, 1.0, 2.0, 4.0, 3.0, 2.0]
+_paired_same = mod.gate_paired_band([(_pair_xs, "lower", 2.0), (_pair_xs, "lower", 2.0)],
+                                    k=7, iters=600, seed=7)
+_pair_y = [1.0, 4.0, 2.0, 3.0, 1.0, 2.0, 4.0, 1.0, 3.0, 2.0, 1.0, 4.0, 2.0, 3.0]
+_paired_ind = mod.gate_paired_band([(_pair_xs, "lower", 2.0), (_pair_y, "lower", 2.0)],
+                                   k=7, iters=600, seed=7)
+ok = (abs(_paired_same - 2.0) < 1e-9 and _paired_ind is not None
+      and _paired_ind < _paired_same - 0.1)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate_paired_band: paired resamples preserve correlation",
+      _paired_same, _paired_ind if not ok else "")
+
+# Strict nulls: usage_tokens returns None on CLI/API failure; snapshot_day stores
+# None for token + all flow collectors; pooled excludes explicit None rows and
+# still treats absent legacy keys as zero.
+_orig_cli = mod.cli
+mod.cli = lambda args, allow_fail=False: (None, "cli outage")
+_ut = mod.usage_tokens("i1")
+_sched_out = mod._live_scheduler_errors()
+mod.cli = _orig_cli
+ok = (all(_ut.get(k) is None for k in mod.USAGE_TOKEN_KEYS)
+      and isinstance(_sched_out, dict) and "count" not in _sched_out
+      and "unavailable" in _sched_out)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "strict nulls: usage_tokens/scheduler CLI failure -> None/unavailable",
+      _ut, _sched_out if not ok else "")
+
+_pool_rows = [
+    {"agent": "C", "date": "d1", "cards_in_review": 10, "corrected_cards": 2},
+    {"agent": "C", "date": "d2", "cards_in_review": 10, "corrected_cards": None},
+    {"agent": "C", "date": "d3", "cards_in_review": None, "corrected_cards": 5},
+    {"agent": "C", "date": "d4", "cards_in_review": 10},  # legacy: missing corrected -> 0
+]
+_p = mod.pooled(_pool_rows, "correction_rate")
+_p_all_none = mod.pooled([{"agent": "C", "cards_in_review": None, "corrected_cards": 2}],
+                         "correction_rate")
+_p_legacy = mod.pooled([{"agent": "C", "cards_in_review": 10}], "correction_rate")
+# d1 2/10 + d4 legacy 0/10 = 2/20; d2/d3 are excluded (if None counted as 0 -> 2/30).
+ok = (abs(_p - 2 / 20) < 1e-12 and abs(_p - 2 / 30) > 1e-6
+      and _p_all_none is None and _p_legacy == 0.0
+      and len(mod.metric_rows(_pool_rows, "correction_rate")) == 4)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "strict nulls: pooled skips None rows, keeps legacy zeros",
+      _p, _p_all_none, _p_legacy if not ok else "")
+
+
+def _snap_cli_outage(args, allow_fail=False):
+    return None, "cli outage"
+
+
+_orig_all_runs = mod.all_runs
+_orig_prs = mod.prs_opened
+_orig_moct = mod.moct_records
+_orig_sched = mod._live_scheduler_errors
+try:
+    mod.cli = _snap_cli_outage
+    mod.all_runs = lambda since, until: ({}, [])
+    mod.prs_opened = lambda day, slugs: {}
+    mod.moct_records = lambda *a, **k: []
+    mod._live_scheduler_errors = lambda: {"unavailable": "cli outage"}
+    _out_rows = mod.snapshot_day("2026-12-10")
+    _ws = [r for r in _out_rows if r.get("agent") == mod.WORKSPACE_ROW][0]
+    _flow_keys = ("untriggered_handoffs", "stalled_cards", "stalled_card_hours",
+                  "scheduler_errors", "paused_autopilots", "dangling_uuids")
+    ok = all(_ws.get(k) is None for k in _flow_keys)
+finally:
+    mod.cli = _orig_cli
+    mod.all_runs = _orig_all_runs
+    mod.prs_opened = _orig_prs
+    mod.moct_records = _orig_moct
+    mod._live_scheduler_errors = _orig_sched
+fail += not ok
+print(("ok  " if ok else "FAIL"), "strict nulls: snapshot_day flow collectors record None on CLI failure",
+      {k: _ws.get(k) for k in _flow_keys} if not ok else "")
+
+# snapshot_day token failure on a card in review -> agent + workspace token totals None.
+_snap_since, _snap_until = mod.day_bounds("2026-12-10")
+_snap_mid = (_snap_since + timedelta(hours=1)).isoformat()
+
+
+def _snap_cli_usage_fail(args, allow_fail=False):
+    if args[:2] == ["issue", "list"]:
+        if "--updated-since" in args:
+            return {"issues": [{"id": "i1", "identifier": "M-1", "title": "t",
+                                "status": "in_review", "updated_at": _snap_mid,
+                                "assignee_type": "agent", "assignee_id": "a1"}],
+                    "has_more": False}, ""
+        return {"issues": [], "has_more": False}, ""
+    if args[:3] == ["issue", "timeline", "i1"]:
+        return [{"type": "activity", "action": "status_changed", "created_at": _snap_mid,
+                 "actor_type": "agent", "actor_id": "a1",
+                 "details": {"from": "in_progress", "to": "in_review"}}], ""
+    if args[:3] == ["issue", "usage", "i1"]:
+        return None, "usage outage"
+    if args[:2] == ["question", "list"]:
+        return {"questions": []}, ""
+    return [], ""
+
+
+try:
+    mod.cli = _snap_cli_usage_fail
+    mod.all_runs = lambda since, until: ({"a1": "Engineer"}, [])
+    mod.prs_opened = lambda day, slugs: {}
+    mod.moct_records = lambda *a, **k: []
+    mod._live_scheduler_errors = lambda: {"count": 0}
+    mod._live_paused_autopilots = lambda: []
+    mod._live_texts_for_lint = lambda: {}
+    mod._live_agents_map = lambda: {}
+    _u_rows = mod.snapshot_day("2026-12-10")
+    _a1 = [r for r in _u_rows if r.get("agent_id") == "a1"][0]
+    _ws_u = [r for r in _u_rows if r.get("agent") == mod.WORKSPACE_ROW][0]
+    ok = (_a1["cards_in_review"] == 1 and _a1["tokens_input"] is None
+          and _ws_u["tokens_input"] is None and _a1.get("agent_role") == "engineer")
+finally:
+    mod.cli = _orig_cli
+    mod.all_runs = _orig_all_runs
+    mod.prs_opened = _orig_prs
+    mod.moct_records = _orig_moct
+    mod._live_scheduler_errors = _orig_sched
+fail += not ok
+print(("ok  " if ok else "FAIL"), "strict nulls: snapshot_day usage failure stores None, adds agent_role",
+      _a1 if not ok else "")
+
+# flow_liveness outage guard: before days with all-None collector readings are
+# dropped, leaving too few measured days -> skipped as unmeasured instead of rejected.
+_out_rows = gate_rows(22000)
+for _r in _out_rows:
+    if _r.get("agent") == mod.WORKSPACE_ROW:
+        _r["stalled_card_hours"] = None
+        _r["stalled_cards"] = None
+_j_out = mod.gate_judge(_out_rows, "2026-11-15", "2026-11-28")
+ok = ("flow_liveness" in _j_out["components_skipped"]
+      and _j_out["components"]["flow_liveness"]["skipped"] is True
+      and _j_out["components"]["flow_liveness"]["before_days"] == 0)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "flow: all-None flow readings are ignored, not zero",
+      _j_out.get("components_skipped"), _j_out["components"].get("flow_liveness") if not ok else "")
+
+# Legacy components stratify by agent role when RSI data exists: a workload mix
+# shift (all engineer after, same per-role rates) must not read as a win.
+_rsi_both = rsi_gate_rows()
+for _r in list(_rsi_both):
+    if _r.get("kind") == "cell" and _r.get("agent_role") == "engineer":
+        _arch = dict(_r)
+        _arch["agent_role"] = "architect"
+        _rsi_both.append(_arch)
+
+
+def _strat_rows():
+    out = []
+    for _day in days(14, "2026-11-01"):
+        _c = grow(_day, "Eng", 10, 3, 30000, 10, 4.0)
+        _c["agent_role"] = "engineer"
+        _a = grow(_day, "Arch", 10, 8, 30000, 10, 8.0)
+        _a["agent_role"] = "architect"
+        out += [_c, _a]
+    for _day in days(14, "2026-11-15"):
+        _c = grow(_day, "Eng", 10, 3, 30000, 10, 4.0)
+        _c["agent_role"] = "engineer"
+        out.append(_c)
+    return add_workspace_rows(out)
+
+
+_j_strat = mod.gate_judge(_strat_rows(), "2026-11-15", "2026-11-28", rsi_rows=_rsi_both)
+_corr = _j_strat["components"]["owner_corrections_per_card"]
+_rev = _j_strat["components"]["days_in_review"]
+_naive_corr = (3 / 10 * 0.5 + 8 / 10 * 0.5)  # before pooled; after all engineers = 0.3
+ok = (_j_strat["verdict"] == "kept"
+      and _corr.get("stratified_by") == "agent_role" and _rev.get("stratified_by") == "agent_role"
+      and abs(_corr["gain"]) < 1e-9 and abs(_rev["gain"]) < 1e-9
+      and abs(_corr["before_mean"] - 0.55) < 1e-9
+      and abs(_corr["after_mean"] - 0.55) < 1e-9
+      and abs(_naive_corr - 0.55) < 1e-9)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: legacy owner_corrections/days_in_review stratify by agent_role",
+      _corr, _rev if not ok else "")
+
+# And by complexity tier when rows carry tiers instead of role differences.
+_tier_rows = []
+for _day in days(14, "2026-11-01"):
+    for _ag, _tier, _corr_n, _din in (("A", "C3", 3, 4.0), ("B", "C4", 8, 8.0)):
+        _r = grow(_day, _ag, 10, _corr_n, 30000, 10, _din)
+        _r["complexity_tier"] = _tier
+        _tier_rows.append(_r)
+for _day in days(14, "2026-11-15"):
+    _r = grow(_day, "A", 10, 3, 30000, 10, 4.0)
+    _r["complexity_tier"] = "C3"
+    _tier_rows.append(_r)
+_j_tier = mod.gate_judge(add_workspace_rows(_tier_rows), "2026-11-15", "2026-11-28",
+                         rsi_rows=rsi_gate_rows())
+_tc = _j_tier["components"]["owner_corrections_per_card"]
+_td = _j_tier["components"]["days_in_review"]
+ok = (_tc.get("stratified_by") == "complexity_tier"
+      and _td.get("stratified_by") == "complexity_tier"
+      and abs(_tc["gain"]) < 1e-9 and abs(_td["gain"]) < 1e-9)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: legacy components stratify by complexity_tier",
+      _tc.get("stratified_by"), _td.get("stratified_by") if not ok else "")
+
+# Backward compatibility: without RSI rollups, legacy rows keep the raw pooled path.
+_j_legacy = mod.gate_judge(_strat_rows(), "2026-11-15", "2026-11-28")
+ok = (_j_legacy["components"]["owner_corrections_per_card"].get("stratified_by") is None
+      and "harness_lift" not in _j_legacy["components_used"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: no RSI rollups keeps legacy pooled path",
+      _j_legacy["components"]["owner_corrections_per_card"].get("stratified_by") if not ok else "")
+
+# Single-edit isolation: a workspace-wide live attempt blocks another workspace-wide
+# attempt; disjoint canary cohorts may run concurrently; overlapping ones do not.
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _sim = os.path.join(_d, "sim")
+    os.makedirs(os.path.join(_sim, "problems"))
+    os.makedirs(os.path.join(_sim, "attempts"))
+    for _n in (1, 2, 3):
+        with open(os.path.join(_sim, "problems", f"P-{_n}.json"), "w") as _fh:
+            json.dump({"id": f"P-{_n}", "name": "p", "status": "open", "opened_round": 1,
+                       "attempt_ids": []}, _fh)
+
+    class _SA:
+        pass
+
+    def _mk_att(prob, comp, cohort=""):
+        _a = _SA()
+        _a.sim, _a.repo, _a.sim_dir = _sim, None, "sim"
+        _a.problem, _a.round, _a.layer, _a.component = prob, 1, "L4", comp
+        _a.what, _a.rationale = "w", "r"
+        _a.predicted_metric, _a.predicted_delta = "owner_corrections_per_card", -0.1
+        _a.harness_commit = None
+        _a.agent = _a.executor = _a.model = _a.tier = None
+        _a.card = "M-1369"
+        _a.canary_cohort = cohort
+        mod.sim_attempt(_a)
+
+    _mk_att("P-1", "mmx", "")  # workspace-wide live edit
+    try:
+        _mk_att("P-2", "skill", "")  # second workspace-wide live edit rejected
+        _blocked_ws = False
+    except SystemExit:
+        _blocked_ws = True
+    try:
+        _mk_att("P-2", "skill", "a1")  # overlapping canary rejected by workspace-wide edit
+        _blocked_canary = False
+    except SystemExit:
+        _blocked_canary = True
+
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _sim = os.path.join(_d, "sim")
+    os.makedirs(os.path.join(_sim, "problems"))
+    os.makedirs(os.path.join(_sim, "attempts"))
+    for _n in (1, 2, 3, 4):
+        with open(os.path.join(_sim, "problems", f"P-{_n}.json"), "w") as _fh:
+            json.dump({"id": f"P-{_n}", "name": "p", "status": "open", "opened_round": 1,
+                       "attempt_ids": []}, _fh)
+
+    class _SA2:
+        pass
+
+    def _mk_att2(prob, comp, cohort=""):
+        _a = _SA2()
+        _a.sim, _a.repo, _a.sim_dir = _sim, None, "sim"
+        _a.problem, _a.round, _a.layer, _a.component = prob, 1, "L4", comp
+        _a.what, _a.rationale = "w", "r"
+        _a.predicted_metric, _a.predicted_delta = "owner_corrections_per_card", -0.1
+        _a.harness_commit = None
+        _a.agent = _a.executor = _a.model = _a.tier = None
+        _a.card = "M-1369"
+        _a.canary_cohort = cohort
+        mod.sim_attempt(_a)
+
+    _mk_att2("P-1", "mmx", "a1")
+    _mk_att2("P-2", "skill", "a2")
+    _stored = json.load(open(os.path.join(_sim, "attempts", "A-1-1.json")))
+    try:
+        _mk_att2("P-3", "other", "a1")  # overlapping canary cohort rejected
+        _blocked_overlap = False
+    except SystemExit:
+        _blocked_overlap = True
+
+ok = (_blocked_ws and _blocked_canary and _blocked_overlap
+      and _stored.get("canary_cohort") == ["a1"])
+fail += not ok
+print(("ok  " if ok else "FAIL"), "sim: workspace-wide conflict rejected; disjoint canary cohorts allowed",
+      _blocked_ws, _blocked_canary, _blocked_overlap, _stored.get("canary_cohort") if not ok else "")
+
 
 sys.exit(1 if fail else 0)

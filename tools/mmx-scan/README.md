@@ -110,7 +110,9 @@ problem file.
 - `mmx-scan sim new-problem --sim DIR --name .. --root-cause .. [--round N]`
 - `mmx-scan sim new-attempt --sim DIR --round N --problem P-n --layer L4 --component mmx --what .. --rationale .. [...]`
   — records the adoption time (all-agent rollout); refuses a second live
-  (unjudged) attempt on the same component.
+  (unjudged) attempt on the same component, and refuses a workspace-wide or
+  overlapping live attempt while another live attempt is active (M-1369: one
+  live edit per round; only disjoint `--canary-cohort` edits may run together).
 - `mmx-scan sim index --sim DIR` — regenerate `INDEX.json` (the only writer;
   never hand-edited) and check ledger integrity.
 - `mmx-scan sim read --sim DIR` — proposer input: the index plus every open
@@ -125,9 +127,16 @@ problem file.
   written by `--write`, the edit stays live and is judged again on a later
   round. `rejected` the moment a component is worse beyond its own band (final
   at any round). `kept` only at ≥ 14 after-days and ≥ 10 cards, when the
-  composite improves beyond its bootstrap noise band and no component regresses
-  beyond its own band; otherwise `inconclusive` (revert the edit from the
-  snapshot, record the verdict, do not re-propose without new evidence).
+  composite improves beyond its block-mean bootstrap noise band (contiguous
+  k-day blocks matching the after window, paired across components to preserve
+  correlation) and no component regresses beyond its own band; otherwise
+  `inconclusive` (revert the edit from the snapshot, record the verdict, do not
+  re-propose without new evidence). Zero-variance baselines use a finite floor
+  + dead zone, never `±inf`. Collector failures store `None` and are skipped by
+  `pooled` (not zero); `flow_liveness` is an outage-aware workspace guard that
+  ignores those days. When RSI rollup data is available,
+  `owner_corrections_per_card` and `days_in_review` are stratified by agent
+  role/tier.
   Overlapping edits: per-agent composite gains are reported alongside. `--write`
   stores a final verdict file (immutable, once); a `pending` result writes
   nothing and exits 0. `Claude Architect adopts when the gate passes; the Owner
@@ -137,8 +146,8 @@ problem file.
   a model/executor change resets the sequence.
 - `mmx-scan rounds arm --last-round-date DAY --round-no K [--issue CARD] [--reset]`
   — self-arming: prints (or with `--issue`, creates) the issue wakeup that
-  starts the next round on the curator card. No new cron. At most 3 new edits
-  per round, at most one live edit per component.
+  starts the next round on the curator card. No new cron. One live edit per
+  round (only disjoint canary cohorts may run concurrently).
 
 Seed problems: P1 no loop after a correction (M-604), P2 friction writing to
 memory (M-605), P3 cards reach `in_review` on the artifact alone (rule
