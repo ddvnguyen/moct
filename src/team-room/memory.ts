@@ -64,10 +64,12 @@ const INJECT_ORDER: readonly HomeKind[] = ["task", "channel", "team", "expert"];
 /** Content caps, in characters. All versions are kept, so these also bound history growth. */
 export const MEMORY_MAX_TITLE_CHARS = 200;
 export const MEMORY_MAX_BODY_CHARS = 2000;
-/** Auto-load target per layer (home). */
+/** Auto-load target across all homes in a single inject call. */
 export const MEMORY_INJECT_LAYER_TOKENS = 1000;
 /** Hard ceiling per home for what always loads (rules and pinned records), and for the setting. */
 export const MEMORY_INJECT_LAYER_CAP_TOKENS = 2000;
+/** Fraction of the total inject budget reserved as the upper sub-cap for always-load records (rules and pinned). */
+export const MEMORY_INJECT_ALWAYS_LOAD_SHARE = 0.6;
 /** The smallest injectLayerTokens setting the backend accepts. */
 export const MEMORY_INJECT_LAYER_MIN_TOKENS = 1;
 /** Unpinned conventions and how_to_work notes expire this long after their last edit or citation. */
@@ -1626,11 +1628,14 @@ export class TeamMemoryStore {
 
   /**
    * What one Turn starts with. Buckets narrowest first (task, channel, team,
-   * expert). In each, rules and pinned records always load (the write-time cap
-   * keeps them within 2000 tokens); everything else fills the layer budget by
-   * priority, then recency. The current task's linked branch and decisions load
-   * in the task bucket. A record whose text a narrower bucket already loaded is
-   * skipped, and of two conflicting records only the winner (priority, then
+   * expert) under a single cross-home total token budget (`layerTokens`).
+   * Rules and pinned records load first across homes in narrowest-first order
+   * up to a bounded sub-cap (`MEMORY_INJECT_ALWAYS_LOAD_SHARE` of the total
+   * budget, never exceeding the total budget); excess rules/pins defer to the
+   * index. Normal records fill the remaining shared budget across homes by
+   * home rank, priority, then recency. The current task's linked branch and
+   * decisions load in the task bucket. A record whose text was already loaded
+   * is skipped, and of two conflicting records only the winner (priority, then
    * narrower home, then newer) loads. The rest is indexed for lazy load.
    * Read-only: injecting writes nothing.
    */
@@ -1640,6 +1645,8 @@ export class TeamMemoryStore {
     }
     const requested = query.layerTokens ?? (await this.settings()).injectLayerTokens;
     const layerTokens = Math.min(MEMORY_INJECT_LAYER_CAP_TOKENS, Math.max(0, Math.floor(requested)));
+    const totalBudget = layerTokens;
+    const alwaysCap = Math.min(totalBudget, Math.floor(totalBudget * MEMORY_INJECT_ALWAYS_LOAD_SHARE));
     const homes: Record<HomeKind, string | null> = {
       task: nonEmpty(query.taskRef) ? query.taskRef : null,
       channel: nonEmpty(query.channelRef) ? query.channelRef : null,
@@ -1705,14 +1712,25 @@ export class TeamMemoryStore {
     const seen = new Set<string>();
     const byRank = (a: MemoryRecord, b: MemoryRecord): number =>
       b.priority - a.priority || (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : a.id.localeCompare(b.id));
+    const selectedByHome = new Map<HomeKind, MemoryRecord[]>();
+    const leftByHome = new Map<HomeKind, MemoryLayerIndex["items"]>();
+    for (const kind of INJECT_ORDER) {
+      if (!buckets.has(kind)) continue;
+      selectedByHome.set(kind, []);
+      leftByHome.set(kind, []);
+    }
+
+    let totalUsed = 0;
+    let alwaysUsed = 0;
+
+    // Pass 1: alwaysLoads records (rules and pinned) across all homes in
+    // INJECT_ORDER, bounded by alwaysCap (and totalBudget).
     for (const kind of INJECT_ORDER) {
       const records = buckets.get(kind);
       if (records === undefined) continue;
-      const always = records.filter(alwaysLoads).sort(byRank);
-      const rest = records.filter((r) => !alwaysLoads(r)).sort(byRank);
-      const left: MemoryLayerIndex["items"] = [];
-      let used = 0;
-      for (const record of [...always, ...rest]) {
+      const selected = selectedByHome.get(kind)!;
+      const left = leftByHome.get(kind)!;
+      for (const record of records.filter(alwaysLoads).sort(byRank)) {
         if (losers.has(record.id)) {
           result.conflicts += 1;
           left.push(indexItem(record));
@@ -1723,12 +1741,53 @@ export class TeamMemoryStore {
           result.duplicates += 1;
           continue;
         }
-        if (!alwaysLoads(record) && used + record.tokens > layerTokens) {
+        if (alwaysUsed + record.tokens > alwaysCap || totalUsed + record.tokens > totalBudget) {
           result.omitted += 1;
           left.push(indexItem(record));
           continue;
         }
         seen.add(key);
+        selected.push(record);
+        alwaysUsed += record.tokens;
+        totalUsed += record.tokens;
+      }
+    }
+
+    // Pass 2: normal records fill only the remaining shared budget
+    // (totalBudget - totalUsed) across all homes in INJECT_ORDER.
+    for (const kind of INJECT_ORDER) {
+      const records = buckets.get(kind);
+      if (records === undefined) continue;
+      const selected = selectedByHome.get(kind)!;
+      const left = leftByHome.get(kind)!;
+      for (const record of records.filter((r) => !alwaysLoads(r)).sort(byRank)) {
+        if (losers.has(record.id)) {
+          result.conflicts += 1;
+          left.push(indexItem(record));
+          continue;
+        }
+        const key = dedupeKey(record.title, record.body);
+        if (seen.has(key)) {
+          result.duplicates += 1;
+          continue;
+        }
+        if (totalUsed + record.tokens > totalBudget) {
+          result.omitted += 1;
+          left.push(indexItem(record));
+          continue;
+        }
+        seen.add(key);
+        selected.push(record);
+        totalUsed += record.tokens;
+      }
+    }
+
+    // Assemble entries and index in canonical INJECT_ORDER (narrowest first,
+    // with alwaysLoads before normal records within each home).
+    for (const kind of INJECT_ORDER) {
+      const selected = selectedByHome.get(kind);
+      if (selected === undefined) continue;
+      for (const record of selected) {
         result.entries.push({
           id: record.id,
           type: record.type,
@@ -1740,13 +1799,13 @@ export class TeamMemoryStore {
           pinned: record.pinned,
           tokens: record.tokens,
         });
-        used += record.tokens;
       }
-      result.tokens += used;
+      const left = leftByHome.get(kind)!;
       if (left.length > 0) {
         result.index.push({ home: { kind, ref: homes[kind]! }, more: left.length, items: left.slice(0, MEMORY_INDEX_IDS_PER_LAYER) });
       }
     }
+    result.tokens = totalUsed;
     return result;
   }
 }
