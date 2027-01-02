@@ -48,7 +48,7 @@ test("dryRun sends no write request for start_task, send_message, and insight_ac
   assert.equal(startDry.url, `https://stitch.googleapis.com/v2alpha/workspaces/${WS}/tasks`);
   assert.deepEqual(startDry.body, {
     title: "Fix login bug",
-    assessment: `workspaces/${WS}/assessments/sol-1`,
+    assessment: "sol-1",
   });
 
   const msgDry = await client.sendMessage({ taskId: "task-1", content: "hello", dryRun: true });
@@ -127,9 +127,11 @@ test("start_task duplicate guard paginates all tasks and compares last path segm
   await assert.rejects(() => client.startTask({ solutionId: "sol-2" }), /duplicate task refused/);
 });
 
-test("start_task ignores FAILED and archived tasks and returns taskId and state", async () => {
+test("start_task ignores FAILED and archived tasks and sends bare assessment ID", async () => {
+  let sentBody = null;
   const fetchImpl = async (url, init = {}) => {
     if (init.method === "POST") {
+      sentBody = JSON.parse(init.body);
       return jsonResp(200, { name: `workspaces/${WS}/tasks/t-new`, state: "PENDING" });
     }
     if (url.endsWith("/assessments/sol-3")) {
@@ -144,6 +146,7 @@ test("start_task ignores FAILED and archived tasks and returns taskId and state"
   };
   const client = createStitchClient({ apiKey: KEY, defaultWorkspace: WS, fetchImpl });
   const res = await client.startTask({ solutionId: "sol-3" });
+  assert.deepEqual(sentBody, { title: "Sol 3", assessment: "sol-3" });
   assert.deepEqual(res, { taskId: "t-new", state: "PENDING" });
 });
 
@@ -213,7 +216,11 @@ test("get_task caps and truncates activity text and errors never leak API key", 
   const fetchImpl = async (url) => {
     if (url.includes("/tasks/bad-key")) {
       return jsonResp(403, {
-        error: { status: "PERMISSION_DENIED", message: `bad key ${KEY}` },
+        error: {
+          status: "PERMISSION_DENIED",
+          message: `bad key ${KEY}`,
+          details: [{ "@type": "type.googleapis.com/google.rpc.BadRequest", field: `key=${KEY}` }],
+        },
       });
     }
     if (url.includes("/activities")) {
@@ -240,6 +247,8 @@ test("get_task caps and truncates activity text and errors never leak API key", 
       assert.equal(err.googleStatus, "PERMISSION_DENIED");
       assert.ok(!err.message.includes(KEY), "error must never leak API key");
       assert.ok(err.message.includes("[REDACTED]"));
+      assert.ok(Array.isArray(err.details) && err.details.length === 1);
+      assert.equal(err.details[0].field, "key=[REDACTED]");
       return true;
     },
   );
