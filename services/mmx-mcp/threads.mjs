@@ -50,10 +50,16 @@ const projectOf = (a) => {
   return v;
 };
 
-async function resolveThread(projectId) {
+async function resolveThread(projectId, opts = {}) {
   const q = projectId ? `?project_id=${enc(projectId)}` : "";
   try {
-    return await api("GET", `/api/workspaces/${enc(currentWorkspaceId())}/mmx/threads/resolve${q}`);
+    return await api(
+      "GET",
+      `/api/workspaces/${enc(currentWorkspaceId())}/mmx/threads/resolve${q}`,
+      undefined,
+      {},
+      opts,
+    );
   } catch (err) {
     if (err instanceof WriteError && /HTTP 404/.test(err.message)) {
       throw new ThreadError(
@@ -97,12 +103,12 @@ export const THREAD_TOOLS = [
       }),
     },
     async run(a) {
-      const out = [shape(await resolveThread(""))];
+      const out = [shape(await resolveThread("", { allowOwnerRead: true }))];
       if (a.include_projects === true) {
-        const res = await api("GET", "/api/projects");
+        const res = await api("GET", "/api/projects", undefined, {}, { allowOwnerRead: true });
         for (const p of Array.isArray(res) ? res : res.projects || []) {
           try {
-            out.push(shape(await resolveThread(p.id), p.title));
+            out.push(shape(await resolveThread(p.id, { allowOwnerRead: true }), p.title));
           } catch (err) {
             out.push({
               scope: "project",
@@ -131,12 +137,18 @@ export const THREAD_TOOLS = [
       }),
     },
     async run(a) {
-      const t = await resolveThread(projectOf(a));
+      const t = await resolveThread(projectOf(a), { allowOwnerRead: true });
       const limit = Math.min(Math.max(Number(a.limit) || 30, 1), 200);
       const max = Math.min(Math.max(Number(a.max_chars) || 2000, 100), 20000);
       const q =
         typeof a.since === "string" && a.since.trim() ? `?since=${enc(a.since.trim())}` : "";
-      const all = await api("GET", `/api/issues/${enc(t.issue_id)}/comments${q}`);
+      const all = await api(
+        "GET",
+        `/api/issues/${enc(t.issue_id)}/comments${q}`,
+        undefined,
+        {},
+        { allowOwnerRead: true },
+      );
       const list = (Array.isArray(all) ? all : all.comments || [])
         .slice()
         .sort((x, y) => String(x.created_at).localeCompare(String(y.created_at)));

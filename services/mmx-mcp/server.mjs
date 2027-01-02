@@ -22,6 +22,7 @@ import {
   CallToolRequestSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import * as status from "./status.mjs";
 import { parseClientTokens, bearerClient } from "./auth.mjs";
@@ -33,6 +34,7 @@ import * as control from "./control.mjs";
 import * as basalt from "./basalt.mjs";
 import * as admin from "./admin.mjs";
 import * as rsiTools from "./rsi-tools.mjs";
+import * as identities from "./identities.mjs";
 import { iconFile, iconEntries } from "./icons.mjs";
 import {
   withWorkspace,
@@ -63,13 +65,24 @@ const jwks = ACCESS_ON
 // Tailnet clients that cannot do Access sign-in send their own bearer token. Public
 // requests never get this far without Access, which the edge enforces.
 const CLIENT_TOKENS = parseClientTokens(process.env.MMX_CLIENT_TOKENS);
+const GATEWAY_SERVICE_TOKEN = (process.env.MMX_GATEWAY_SERVICE_TOKEN || "").trim();
+const GATEWAY_SERVICE_HASH = GATEWAY_SERVICE_TOKEN
+  ? createHash("sha256").update(GATEWAY_SERVICE_TOKEN).digest()
+  : null;
 const OWNER_EMAILS = new Set(
   (process.env.MMX_OWNER_EMAILS || "")
     .split(",")
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean),
 );
-const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0;
+const AUTH_ON = ACCESS_ON || CLIENT_TOKENS.length > 0 || Boolean(GATEWAY_SERVICE_HASH);
+
+function isGatewayBearer(authHeader) {
+  if (!GATEWAY_SERVICE_HASH) return false;
+  const token = /^Bearer +(\S+) *$/i.exec(authHeader || "")?.[1];
+  if (!token) return false;
+  return timingSafeEqual(GATEWAY_SERVICE_HASH, createHash("sha256").update(token).digest());
+}
 const MOCT_ENABLED = Boolean(process.env.MOCT_BASE_URL);
 const HOME_WS = process.env.MULTICA_WORKSPACE_ID || "";
 
@@ -352,13 +365,31 @@ const MOCT_TEAM_TOKENS = (() => {
   );
   return map;
 })();
-function moctTeamToken(ws) {
-  if (!ws) return process.env.MOCT_TEAM_TOKEN || "";
-  return (
-    MOCT_TEAM_TOKENS.get(String(ws.id || "").toLowerCase()) ||
-    MOCT_TEAM_TOKENS.get(String(ws.slug || "").toLowerCase()) ||
-    ""
-  );
+function moctTeamToken(ws, identityInfo, isLegacyOverride) {
+  const slug = identityInfo?.slug ? String(identityInfo.slug).toLowerCase() : "";
+  const isLegacy =
+    isLegacyOverride !== undefined
+      ? Boolean(isLegacyOverride)
+      : identityInfo?.source === "legacy" ||
+        (slug === identities.LEGACY_SLUG &&
+          !identityInfo?.unknown &&
+          Boolean(identityInfo?.identity));
+  const wsId = String(ws?.id || "").toLowerCase();
+  const wsSlug = String(ws?.slug || "").toLowerCase();
+  const agentId = String(identityInfo?.wsEntry?.agent_id || "").toLowerCase();
+  // Unbound gateway calls and unknown identities must never borrow Claude Arc's team token.
+  if (!isLegacy) {
+    if (!slug || identityInfo?.unknown) return "";
+    return (
+      (wsId && MOCT_TEAM_TOKENS.get(`${slug}:${wsId}`)) ||
+      (wsSlug && MOCT_TEAM_TOKENS.get(`${slug}:${wsSlug}`)) ||
+      (agentId && MOCT_TEAM_TOKENS.get(agentId)) ||
+      MOCT_TEAM_TOKENS.get(slug) ||
+      ""
+    );
+  }
+  if (!ws || String(ws.id || "") === HOME_WS) return process.env.MOCT_TEAM_TOKEN || "";
+  return MOCT_TEAM_TOKENS.get(wsId) || MOCT_TEAM_TOKENS.get(wsSlug) || "";
 }
 
 function moctTransport(workspaceId, expertId, teamToken) {
@@ -391,7 +422,9 @@ function moctTransport(workspaceId, expertId, teamToken) {
 let moctHome = null;
 const moctByWs = new Map();
 if (MOCT_ENABLED) {
-  moctHome = new Upstream("moct", () => moctTransport(undefined, undefined, moctTeamToken()));
+  moctHome = new Upstream("moct", () =>
+    moctTransport(undefined, undefined, process.env.MOCT_TEAM_TOKEN || ""),
+  );
   upstreams.push(moctHome);
   if (!process.env.MOCT_TEAM_TOKEN)
     console.error(
@@ -399,20 +432,68 @@ if (MOCT_ENABLED) {
     );
 }
 
-// The MOCT upstream for a workspace: home keeps the shared home process; any
-// other workspace gets its own lazy process, isolated so one failure stays there.
-function moctFor(ws) {
+// The MOCT upstream keyed by (workspace_id, expert_id): legacy home keeps the
+// shared home process; distinct cloud identities and non-home workspaces each
+// get their own isolated lazy process with their own expert_id and team token.
+// Unbound gateway calls and unknown identities fail closed on writes and get a
+// token-less process on reads (never moctHome / Claude Arc's team token).
+function moctFor(ws, overrideIdentitySlug = "", { isRead = false } = {}) {
   if (!moctHome) return null;
   const id = ws?.id || HOME_WS;
-  if (id === HOME_WS) return moctHome;
-  let u = moctByWs.get(id);
-  if (!u) {
-    const expert =
-      MOCT_EXPERTS.get(String(id).toLowerCase()) ||
-      MOCT_EXPERTS.get(String(ws.slug || "").toLowerCase()) ||
+  const ctx = identities.currentIdentityContext();
+  const resolved = identities.resolveActiveIdentity(ws, overrideIdentitySlug);
+  const isExplicitLegacy =
+    resolved.source === "legacy" ||
+    (resolved.slug === identities.LEGACY_SLUG && !resolved.unknown && Boolean(resolved.identity));
+  // Direct (non-gateway) calls with no registry/identity retain legacy home behavior.
+  const isUnboundDirect = !ctx?.viaGateway && !resolved.slug && !resolved.unknown;
+  const isLegacy = isExplicitLegacy || isUnboundDirect;
+
+  if (!isLegacy && (resolved.unknown || !resolved.slug)) {
+    if (!isRead) {
+      const avail = resolved.registered?.join(", ") || "(none)";
+      if (resolved.unknown) {
+        throw new identities.IdentityError(
+          `MOCT memory writes are disabled: unknown cloud identity "${resolved.slug}". Registered identities: ${avail}. Pass a valid \`identity\` argument or call mmx_identity({ action: "use", identity: "<slug>" }).`,
+        );
+      }
+      throw new identities.IdentityError(
+        `MOCT memory writes are disabled: no cloud identity selected (registered: ${avail}). Pass \`identity\` on this call, call mmx_identity({ action: "use", identity: "<slug>" }), or use an identity-bound connector URL (/i/<slug>/mcp). Claude Arc's team token is not used as a fallback.`,
+      );
+    }
+    // Reads stay working with no team token (never moctHome / Claude Arc's token).
+    const roKey = `${id}::readonly::${resolved.slug || "unbound"}`;
+    let u = moctByWs.get(roKey);
+    if (!u) {
+      u = new Upstream(`moct:${ws?.slug || id}:readonly`, () =>
+        moctTransport(id, process.env.MOCT_EXPERT_ID, ""),
+      );
+      moctByWs.set(roKey, u);
+    }
+    return u;
+  }
+
+  const expert = !isLegacy
+    ? resolved.wsEntry?.moct_expert_id ||
+      (resolved.wsEntry?.agent_id ? `multica:agent:${resolved.wsEntry.agent_id}` : "")
+    : MOCT_EXPERTS.get(String(id).toLowerCase()) ||
+      MOCT_EXPERTS.get(String(ws?.slug || "").toLowerCase()) ||
       process.env.MOCT_EXPERT_ID;
-    u = new Upstream(`moct:${ws.slug || id}`, () => moctTransport(id, expert, moctTeamToken(ws)));
-    moctByWs.set(id, u);
+  if (id === HOME_WS && isLegacy) return moctHome;
+  const teamToken = moctTeamToken(ws, resolved, isLegacy);
+  if (!isLegacy && !isRead && !teamToken) {
+    throw new identities.IdentityError(
+      `MOCT memory writes are disabled for identity "${resolved.slug}": no MOCT team token configured for it. Claude Arc's team token is not used as a fallback.`,
+    );
+  }
+  const key = `${id}::${isLegacy ? "legacy" : resolved.slug}::${expert || "none"}::${teamToken ? "rw" : "ro"}`;
+  let u = moctByWs.get(key);
+  if (!u) {
+    const label = isLegacy ? ws?.slug || id : `${ws?.slug || id}:${resolved.slug}`;
+    u = new Upstream(`moct:${label}`, () =>
+      moctTransport(id, expert || (isRead ? process.env.MOCT_EXPERT_ID : ""), teamToken),
+    );
+    moctByWs.set(key, u);
   }
   return u;
 }
@@ -423,6 +504,11 @@ const WS_ARG = {
   description:
     "Workspace slug, id or name (see the `workspaces` tool). Default: the server's home workspace.",
 };
+const IDENTITY_ARG = {
+  type: "string",
+  description:
+    'Optional MMX cloud identity slug (e.g. "claude", "gemini", "stitch-loop") overriding session/connector identity for this call.',
+};
 // Status, write and thread tools act on one workspace per call.
 const withWsArg = (t) => ({
   ...t,
@@ -431,6 +517,16 @@ const withWsArg = (t) => ({
     inputSchema: {
       ...t.def.inputSchema,
       properties: { ...t.def.inputSchema.properties, workspace: WS_ARG },
+    },
+  },
+});
+const withWsAndIdentityArg = (t) => ({
+  ...t,
+  def: {
+    ...t.def,
+    inputSchema: {
+      ...t.def.inputSchema,
+      properties: { ...t.def.inputSchema.properties, workspace: WS_ARG, identity: IDENTITY_ARG },
     },
   },
 });
@@ -462,29 +558,33 @@ async function toolTable() {
       },
     });
   }
+  for (const t0 of identities.IDENTITY_TOOLS) {
+    const t = withWsArg(t0);
+    table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a, { passWorkspace: true }) });
+  }
   const lists = await Promise.all(upstreams.map((u) => u.listTools().then((tools) => [u, tools])));
   for (const t0 of writes.WRITE_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const t0 of threads.THREAD_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const t0 of contextTools.CONTEXT_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const t0 of control.CONTROL_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const t0 of admin.ADMIN_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const t0 of rsiTools.RSI_TOOLS) {
-    const t = withWsArg(t0);
+    const t = withWsAndIdentityArg(t0);
     table.set(t.def.name, { def: t.def, call: (a) => runLocal(t, a) });
   }
   for (const [u, tools] of lists) {
@@ -494,17 +594,18 @@ async function toolTable() {
       // adds later stays hidden until it gets an agent-token implementation.
       if (u.name === "multica" && def.annotations?.readOnlyHint !== true) continue;
       if (u.name === "moct") {
-        // MOCT tools take the same `workspace` argument; the upstream for that
-        // workspace reads identity from its own process env, so never forward
-        // `workspace` to it.
-        const t = withWsArg({ def });
+        // MOCT tools take the same `workspace` and optional `identity` arguments;
+        // the upstream reads identity from its own process env, so never forward
+        // `workspace` or `identity` to it.
+        const t = withWsAndIdentityArg({ def });
         table.set(def.name, {
           def: t.def,
           call: async (a) => {
-            const { workspace, ...rest } = a || {};
+            const { workspace, identity, ...rest } = a || {};
             try {
               const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
-              const target = moctFor(ws);
+              const isRead = def.annotations?.readOnlyHint === true;
+              const target = moctFor(ws, typeof identity === "string" ? identity : "", { isRead });
               if (!target)
                 return {
                   content: [
@@ -515,7 +616,7 @@ async function toolTable() {
                   ],
                   isError: true,
                 };
-              return target.callTool(def.name, rest, def.annotations?.readOnlyHint === true);
+              return target.callTool(def.name, rest, isRead);
             } catch (err) {
               return { content: [{ type: "text", text: err.message }], isError: true };
             }
@@ -543,13 +644,30 @@ async function toolTable() {
   return table;
 }
 
-async function runLocal(t, args) {
+async function runLocal(t, args, { passWorkspace = false } = {}) {
   try {
-    const { workspace, ...rest } = args || {};
-    const data =
-      t.def.name === "workspaces"
-        ? await t.run(rest)
-        : await withWorkspace(workspace, () => t.run(rest));
+    const { workspace, identity, ...rest } = args || {};
+    const exec = async () => {
+      if (t.def.name === "workspaces") return t.run(rest);
+      return withWorkspace(workspace, async () => {
+        if (passWorkspace) {
+          const ws = await resolveWorkspace(typeof workspace === "string" ? workspace : "");
+          return t.run(
+            { ...rest, ...(identity !== undefined ? { identity } : {}) },
+            { workspace: ws },
+          );
+        }
+        return t.run(rest);
+      });
+    };
+    const prevCtx = identities.currentIdentityContext();
+    const hasOverride = typeof identity === "string" && identity.trim() !== "" && !passWorkspace;
+    const data = hasOverride
+      ? await identities.runWithIdentity(
+          { ...(prevCtx || {}), identitySlug: identity, resolutionSource: "arg" },
+          exec,
+        )
+      : await exec();
     return {
       content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       structuredContent: data,
@@ -560,7 +678,8 @@ async function runLocal(t, args) {
       err instanceof writes.WriteError ||
       err instanceof WorkspaceError ||
       err instanceof control.ControlError ||
-      err instanceof admin.AdminError
+      err instanceof admin.AdminError ||
+      err instanceof identities.IdentityError
         ? err.message
         : `internal error: ${err.message}`;
     return { content: [{ type: "text", text: msg }], isError: true };
@@ -646,7 +765,24 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
   let ownerRequest = false;
-  if (AUTH_ON && !bearerClient(req.headers.authorization, CLIENT_TOKENS)) {
+  let viaGateway = false;
+  let toolboxIdentity = null;
+  let toolboxOwnerEmail = null;
+
+  if (isGatewayBearer(req.headers.authorization)) {
+    viaGateway = true;
+    const rawId = String(req.headers["x-toolbox-identity"] || "").trim();
+    if (rawId && identities.isValidSlug(rawId)) {
+      toolboxIdentity = identities.normalizeSlug(rawId);
+    }
+    const rawEmail = String(req.headers["x-toolbox-owner-email"] || "")
+      .trim()
+      .toLowerCase();
+    if (rawEmail && OWNER_EMAILS.size > 0 && OWNER_EMAILS.has(rawEmail)) {
+      ownerRequest = true;
+      toolboxOwnerEmail = rawEmail;
+    }
+  } else if (AUTH_ON && !bearerClient(req.headers.authorization, CLIENT_TOKENS)) {
     try {
       if (!ACCESS_ON) throw new Error("Access is off");
       const { payload } = await jwtVerify(
@@ -658,8 +794,10 @@ const httpServer = http.createServer(async (req, res) => {
         OWNER_EMAILS.size > 0 &&
         typeof payload.email === "string" &&
         OWNER_EMAILS.has(payload.email.toLowerCase())
-      )
+      ) {
         ownerRequest = true;
+        toolboxOwnerEmail = payload.email.toLowerCase();
+      }
     } catch {
       rpcError(res, 403, -32000, "Cloudflare Access sign-in or a client token required");
       return;
@@ -687,10 +825,20 @@ const httpServer = http.createServer(async (req, res) => {
     server.close();
   });
   try {
-    await writes.ownerRequestStore.run({ ownerRequest }, async () => {
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
-    });
+    await identities.runWithIdentity(
+      {
+        identitySlug: toolboxIdentity,
+        resolutionSource: toolboxIdentity ? "path" : "none",
+        ownerVerified: ownerRequest,
+        ownerEmail: toolboxOwnerEmail,
+        viaGateway,
+      },
+      () =>
+        writes.ownerRequestStore.run({ ownerRequest }, async () => {
+          await server.connect(transport);
+          await transport.handleRequest(req, res, body);
+        }),
+    );
   } catch (err) {
     console.error("mcp request failed:", err);
     if (!res.headersSent) res.writeHead(500).end();

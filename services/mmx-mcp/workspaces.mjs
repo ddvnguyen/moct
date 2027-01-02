@@ -9,6 +9,7 @@
 //    legacy MULTICA_AGENT_TOKEN for MULTICA_WORKSPACE_ID. A workspace with no
 //    token has no write identity: its writes fail, they never use the owner PAT.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isTokenExpired, resolveActiveIdentity } from "./identities.mjs";
 
 const als = new AsyncLocalStorage();
 export const defaultWorkspaceId = () => process.env.MULTICA_WORKSPACE_ID || "";
@@ -92,34 +93,12 @@ export async function withWorkspace(ref, fn) {
 
 // ---- agent write tokens ---------------------------------------------------------
 
-function parseTokens() {
-  const out = new Map(); // key (id or slug, lowercased) -> token
-  const raw = process.env.MULTICA_AGENT_TOKENS || "";
-  if (raw.trim()) {
-    let obj;
-    try {
-      obj = JSON.parse(raw);
-    } catch {
-      console.error("warning: MULTICA_AGENT_TOKENS is not valid JSON; ignored");
-    }
-    if (obj && typeof obj === "object")
-      for (const [k, v] of Object.entries(obj))
-        if (typeof v === "string" && v) out.set(k.toLowerCase(), v);
-  }
-  const legacy = process.env.MULTICA_AGENT_TOKEN;
-  if (legacy && defaultWorkspaceId() && !out.has(defaultWorkspaceId().toLowerCase()))
-    out.set(defaultWorkspaceId().toLowerCase(), legacy);
-  return out;
-}
-
-/** mag_ agent token for a workspace (by id or slug), or "". */
+/** mag_ agent token for a workspace (for the active identity), or "". */
 export function agentTokenFor(ws = currentWorkspace()) {
-  const tokens = parseTokens();
-  return (
-    tokens.get(String(ws.id || "").toLowerCase()) ||
-    tokens.get(String(ws.slug || "").toLowerCase()) ||
-    ""
-  );
+  const resolved = resolveActiveIdentity(ws);
+  if (!resolved.identity || !resolved.wsEntry) return "";
+  if (isTokenExpired(resolved.wsEntry.expires_at)) return "";
+  return resolved.wsEntry.token || "";
 }
 
 /** Keys that have a write token (for the status view; never the tokens). */

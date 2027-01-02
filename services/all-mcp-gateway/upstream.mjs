@@ -77,8 +77,63 @@ export class UpstreamManager {
   async callTool(namespace, toolName, args, options) {
     const c = this.clients.get(namespace);
     if (!c) throw new Error(`unknown upstream namespace: ${namespace}`);
+    const extraHeaders = options?.headers;
+    const isHttp =
+      !c.entry?.transport ||
+      c.entry.transport === "streamable-http" ||
+      c.entry.transport === "http";
+    if (extraHeaders && Object.keys(extraHeaders).length > 0 && isHttp && c.entry?.url) {
+      return this.callToolWithHeaders(c.entry, toolName, args, extraHeaders, options);
+    }
     const opts = options?.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined;
     return c.client.callTool(toolName, args || {}, opts);
+  }
+
+  async callToolWithHeaders(entry, toolName, args, extraHeaders, options) {
+    const timeoutMs = Number(options?.timeoutMs || 60_000);
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      ...(entry.headers || {}),
+      ...extraHeaders,
+    };
+    const res = await fetch(entry.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: toolName, arguments: args || {} },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const raw = await res.text();
+    if (!res.ok) {
+      throw new Error(`upstream HTTP ${res.status}: ${raw.slice(0, 300)}`);
+    }
+    let payload = null;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      payload = JSON.parse(trimmed);
+    } else {
+      for (const line of trimmed.split(/\r?\n/)) {
+        if (line.startsWith("data:")) {
+          const data = line.slice(5).trim();
+          if (data && data.startsWith("{")) {
+            payload = JSON.parse(data);
+            break;
+          }
+        }
+      }
+    }
+    if (!payload) throw new Error(`invalid upstream MCP response: ${raw.slice(0, 200)}`);
+    if (payload.error) {
+      const err = new Error(payload.error.message || "upstream MCP error");
+      err.code = payload.error.code;
+      throw err;
+    }
+    return payload.result;
   }
 
   async close() {

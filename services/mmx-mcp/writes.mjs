@@ -10,6 +10,7 @@ import { cfg } from "./status.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 export const ownerRequestStore = new AsyncLocalStorage();
 import { agentTokenFor, currentWorkspace, currentWorkspaceId } from "./workspaces.mjs";
+import { isTokenExpired, resolveActiveIdentity } from "./identities.mjs";
 
 export const agentId = process.env.MULTICA_AGENT_ID || "";
 const WRITE_TIMEOUT_MS = Number(process.env.MULTICA_WRITE_TIMEOUT_MS || 30000);
@@ -44,26 +45,52 @@ export class WriteError extends Error {}
 // Problem with the write identity of one workspace (default: the call's), or "".
 export function writeIdentityProblem(ws = currentWorkspace()) {
   const label = ws.slug || ws.id || "this workspace";
-  const token = agentTokenFor(ws);
+  const resolved = resolveActiveIdentity(ws);
+  if (resolved.unknown) {
+    return `writes are disabled: unknown cloud identity "${resolved.slug}". Registered identities: ${resolved.registered.join(", ") || "(none)"}. Pass a valid \`identity\` argument or call mmx_identity({ action: "use", identity: "<slug>" }).`;
+  }
+  if (!resolved.identity) {
+    if (!resolved.registered.length) {
+      return `writes are disabled in workspace ${label}: no mag_ agent token is configured for it (MULTICA_AGENT_TOKENS or MMX_IDENTITIES_FILE). The owner token is not used as a fallback. To enable writes, a workspace owner mints a mag_ token for the agent (POST /api/agents/{id}/tokens, human-only) and registers it for this workspace.`;
+    }
+    const avail = resolved.registered.join(", ");
+    return `writes are disabled in workspace ${label}: no cloud identity selected (registered: ${avail}). Pass \`identity\` on this call, call mmx_identity({ action: "use", identity: "<slug>" }), or use an identity-bound connector URL (/i/<slug>/mcp). The owner token and Claude Arc are not used as a fallback.`;
+  }
+  const token = resolved.wsEntry?.token || "";
   if (!token)
-    return `writes are disabled in workspace ${label}: no mag_ agent token is configured for it (MULTICA_AGENT_TOKENS). The owner token is not used as a fallback. To enable writes, a workspace owner mints a mag_ token for the agent (POST /api/agents/{id}/tokens, human-only), adds it to MULTICA_AGENT_TOKENS for this workspace, and restarts mmx-mcp.`;
+    return `writes are disabled in workspace ${label} for identity "${resolved.slug}": no mag_ agent token is configured for it. The owner token is not used as a fallback. To enable writes, a workspace owner mints a mag_ token for the agent (POST /api/agents/{id}/tokens, human-only) and registers it for this workspace.`;
   if (!token.startsWith("mag_"))
-    return `writes are disabled in workspace ${label}: its configured token is not a mag_ agent token`;
+    return `writes are disabled in workspace ${label} for identity "${resolved.slug}": its configured token is not a mag_ agent token`;
   if (token === cfg.token)
-    return `writes are disabled in workspace ${label}: the agent token must not be the owner token`;
+    return `writes are disabled in workspace ${label} for identity "${resolved.slug}": the agent token must not be the owner token`;
+  if (isTokenExpired(resolved.wsEntry?.expires_at))
+    return `writes are disabled in workspace ${label} for identity "${resolved.slug}": its mag_ token expired at ${resolved.wsEntry.expires_at}. Rotate the token before writing.`;
   return "";
 }
 
-export async function api(method, path, body, extraHeaders = {}) {
-  const problem = writeIdentityProblem();
-  if (problem) throw new WriteError(problem);
-  const agentToken = agentTokenFor();
+export async function api(method, path, body, extraHeaders = {}, { allowOwnerRead = false } = {}) {
+  const isRead = allowOwnerRead && /^(GET|HEAD)$/i.test(String(method || ""));
+  let token = "";
+  if (isRead) {
+    // Explicit read-only callers (thread_list / thread_read) need no cloud identity:
+    // use the active identity's mag_ token when available, else fall back to the
+    // owner PAT used by all other read tools.
+    token = agentTokenFor() || cfg.token;
+    if (!token) {
+      const problem = writeIdentityProblem();
+      throw new WriteError(problem || "reads are disabled: no token is configured");
+    }
+  } else {
+    const problem = writeIdentityProblem();
+    if (problem) throw new WriteError(problem);
+    token = agentTokenFor();
+  }
   let res;
   try {
     res = await fetch(cfg.url + path, {
       method,
       headers: {
-        Authorization: `Bearer ${agentToken}`,
+        Authorization: `Bearer ${token}`,
         "X-Workspace-ID": currentWorkspaceId(),
         ...(ownerRequestStore.getStore()?.ownerRequest ? { "X-MMX-Owner-Request": "1" } : {}),
         Accept: "application/json",
