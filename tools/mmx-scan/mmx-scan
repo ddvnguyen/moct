@@ -2740,7 +2740,11 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     (None collector days are ignored); bands use contiguous block-mean
     resampling with k=len(after), and the composite band uses paired resamples
     across components_used. `components_used` is recorded in the verdict, and
-    two `scoring_version` values in one window make it pending.
+    two `scoring_version` values in one window make it pending. M-1372: any
+    component with fewer than GATE_MIN_BEFORE_DAYS non-null before-days is
+    skipped (`skipped: true`, `skip_reason`) rather than leaving the verdict
+    pending forever; when no component is usable the verdict is `inconclusive`
+    (final, never kept) so the live slot is freed.
     """
     rsi_rows = rsi_rows or []
     use_rsi = rsi_before_file_days(rsi_rows, start) >= RSI_BEFORE_DAYS and bool(_rsi_cells(rsi_rows))
@@ -2771,18 +2775,22 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             series = gate_dated_series(rows, metric, start, end)
             before, after = series["before"], series["after"]
             before_dates, after_dates = series["before_dates"], series["after_dates"]
-        # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. The before
-        # window of an edit never grows, so below GATE_MIN_BEFORE_DAYS skip the
-        # component instead of leaving the verdict pending forever. M-1369:
-        # days with explicit None collector readings are already omitted by
-        # metric_rows/pooled (outage-aware safety guard).
-        if comp == "flow_liveness" and len(before) < GATE_MIN_BEFORE_DAYS:
+        # M-1343/M-1369: pre-M-1340 rows are unmeasured for flow_liveness and
+        # explicit None collector readings are already omitted by
+        # metric_rows/pooled (outage-aware safety guard). M-1372: the before
+        # window of an edit never grows, so ANY component below
+        # GATE_MIN_BEFORE_DAYS (sparse metric such as days_in_review, or
+        # unmeasured rows) can never be judged — skip it instead of leaving the
+        # verdict pending forever.
+        if len(before) < GATE_MIN_BEFORE_DAYS:
             skipped_components.append(comp)
             comp_rows[comp] = {"metric": metric, "direction": "lower", "before_days": len(before),
                                "after_days": len(after_days), "before_mean": None,
                                "after_mean": None, "z": None, "band": None, "gain": None,
-                               "skipped": True, "workspace_guard": True,
+                               "skipped": True,
                                "skip_reason": "unmeasured" if not before else "sparse"}
+            if comp == "flow_liveness":
+                comp_rows[comp]["workspace_guard"] = True
             continue
         components_used.append(comp)
         after_val = statistics.fmean(after) if after else None
@@ -2808,9 +2816,10 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             spec = RSI_GATE_METRICS[comp]
             series = rsi_standardized_series(rsi_rows, start, end, spec["field"])
             before, after = series["before"], series["after"]
-            # The before window is fixed, so an optional metric with too few days
-            # there can never be judged: skip it instead of pending forever.
-            if not spec.get("required", True) and series["before_days"] < GATE_MIN_BEFORE_DAYS:
+            # M-1372: the before window is fixed, so any metric (required or
+            # optional) with too few days there can never be judged: skip it
+            # instead of pending forever and judge on the remaining components.
+            if series["before_days"] < GATE_MIN_BEFORE_DAYS:
                 skipped_rsi_components.append(comp)
                 skipped_components.append(comp)
                 comp_rows[comp] = {"metric": spec["field"], "direction": spec["direction"],
@@ -2843,8 +2852,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
         if hl.get("before_mean") is not None and hl.get("after_mean") is not None:
             observed_lift = hl["after_mean"] - hl["before_mean"]
     gains = [comp_rows[c]["gain"] for c in components_used]
-    composite = statistics.fmean(gains) if all(g is not None and math.isfinite(g) for g in gains) \
-        else None
+    composite = statistics.fmean(gains) \
+        if gains and all(g is not None and math.isfinite(g) for g in gains) else None
     if components_used:
         k_after = max((len(details[c]["after"]) for c in components_used if c in details), default=1)
         comp_band = gate_paired_band(
@@ -2898,12 +2907,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
             if cov is not None and cov < RSI_COVERAGE_MIN:
                 comp_short.append(f"rsi {comp} coverage {cov:.0%} of before cell mix "
                                   f"(< {RSI_COVERAGE_MIN:.0%})")
-    # Sparse metrics (days_in_review is None on a day with no done card) still need
-    # enough observations to score: 5 non-null days inside the 14-day span (M-867).
-    for comp in components_used:
-        if comp_rows[comp]["before_days"] < GATE_MIN_BEFORE_DAYS:
-            comp_short.append(f"{comp}: before window has {comp_rows[comp]['before_days']} "
-                              f"non-null days (< {GATE_MIN_BEFORE_DAYS})")
+    # M-1372: components below GATE_MIN_BEFORE_DAYS are already skipped above
+    # (fixed before window), so no sparse component remains in components_used.
     active_rsi_set = set(active_rsi_components)
     early_regress = [c for c in components_used
                      if comp_rows[c]["before_days"] >= GATE_MIN_BEFORE_DAYS
@@ -2918,6 +2923,15 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     elif early_regress:
         verdict = "rejected"
         reasons.append("regressed beyond its band: " + ", ".join(early_regress))
+    elif not components_used:
+        # M-1372: with every component skipped the fixed before window can
+        # never make this edit judgeable. Return a final verdict so `--write`
+        # stores it and the live slot is freed (inconclusive = reverted, never
+        # kept).
+        verdict = "inconclusive"
+        reasons.append("no usable component: all components skipped ("
+                       + ", ".join(f"{c}: {comp_rows[c].get('skip_reason', 'skipped')}"
+                                   for c in skipped_components) + ")")
     elif comp_short:
         verdict = "pending"
         reasons.extend(comp_short)
