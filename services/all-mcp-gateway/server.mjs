@@ -134,7 +134,7 @@ function buildSandbox({
   actor = "unknown",
   tools = cachedTools,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  callToolFn = (ns, tool, args) => upstream.callTool(ns, tool, args),
+  callToolFn = (ns, tool, args, opts) => upstream.callTool(ns, tool, args, opts),
   auditLog = (entry) => console.log(JSON.stringify(entry)),
 } = {}) {
   const toolMeta = new Map(tools.map((t) => [`${t.namespace}::${t.name}`, t]));
@@ -148,12 +148,12 @@ function buildSandbox({
           readOnlyHint: meta?.annotations?.readOnlyHint === true,
         }) === "read";
       if (isRead) {
-        return callToolFn(ns, tool, args);
+        return callToolFn(ns, tool, args, { timeoutMs });
       }
       const workspace = args?.workspace ? String(args.workspace) : null;
       const targetId = resolveTargetId(args, ns);
       try {
-        const result = await callToolFn(ns, tool, args);
+        const result = await callToolFn(ns, tool, args, { timeoutMs });
         const outcome = result?.isError ? "error" : "ok";
         auditLog({
           event: "tool_audit",
