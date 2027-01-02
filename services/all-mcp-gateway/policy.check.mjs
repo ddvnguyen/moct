@@ -28,6 +28,9 @@ test("connected namespaces allow reads and writes without readOnlyHint", () => {
     ["stitch_actions", "start_task"],
     ["stitch_actions", "send_message"],
     ["stitch_actions", "insight_action"],
+    ["gemini", "gemini_list_accounts"],
+    ["gemini", "gemini_chat"],
+    ["gemini", "gemini_deep_research_start"],
   ]) {
     const r = beforeToolCall({ namespace: ns, tool, args: {} });
     assert.equal(r.allow, true, `${ns}.${tool}`);

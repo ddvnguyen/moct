@@ -21,6 +21,7 @@ const FULL_ACCESS_NAMESPACES = new Set([
   "searxng",
   "stitch",
   "stitch_actions",
+  "gemini",
 ]);
 
 // Tool-name patterns treated as mutating for denial messaging/classification.

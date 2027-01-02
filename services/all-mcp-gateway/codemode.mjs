@@ -5,7 +5,19 @@ import { beforeToolCallWithOverrides } from "./policy.mjs";
 export const OUTPUT_CAP_CHARS = 40 * 1024; // ~10K tokens
 export const MAX_WORKERS = 8;
 export const DEFAULT_TIMEOUT_MS = 60_000;
+export const GATE_MAX_TIMEOUT_MS = 95_000;
+export const LOOPBACK_MAX_TIMEOUT_MS = 300_000;
 export const MAX_CALLS = 100;
+
+export function clampTimeoutMs(requested, { gate = false } = {}) {
+  const maxMs = gate ? GATE_MAX_TIMEOUT_MS : LOOPBACK_MAX_TIMEOUT_MS;
+  if (requested === undefined || requested === null || requested === "") {
+    return DEFAULT_TIMEOUT_MS;
+  }
+  const n = Number(requested);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_TIMEOUT_MS;
+  return Math.min(Math.floor(n), maxMs);
+}
 const MAX_CALL_LOG_CHARS = 4 * 1024;
 const TRUNCATION_NOTE = "\n...[output truncated to ~10K tokens]...";
 const VALUE_TRUNCATION_NOTE = "...[value truncated to ~10K tokens]...";
@@ -253,11 +265,11 @@ export function buildCodemodeTools(upstreamTools, callToolFn) {
   });
 }
 
-export function createSandbox(upstreamTools, callToolFn) {
+export function createSandbox(upstreamTools, callToolFn, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const tools = buildCodemodeTools(upstreamTools, callToolFn);
   const sandbox = new CodemodeSandbox({
     tools,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMs,
     acquireWorker: makeAcquireWorker(),
   });
   return sandbox;

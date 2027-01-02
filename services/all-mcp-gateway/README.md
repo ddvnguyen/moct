@@ -136,10 +136,10 @@ All write tools support `dryRun: true` (returns `{ dryRun, method, url, body }` 
   `output` items (text and image data), returned `value`, `calls`, and error
   message/stack. `return await tools.x()` cannot flood the caller.
 - Worker cap: max 8 concurrent QuickJS workers.
-- Per-call timeout: 60s.
+- Per-call timeout: 60s default; optional `timeout_ms` on `codemode` is capped at `95_000` on the public Access gate (below Cloudflare's 100s read timeout) and `300_000` on loopback/tailnet bearer.
 - `beforeToolCall` policy (full execution for connected upstreams): nested tool
   calls are allowed for the allow-listed namespaces (`mmx`, `github`, `termix`,
-  `grafana`, `searxng`, `stitch`, `stitch_actions`), including writes and admin actions.
+  `grafana`, `searxng`, `stitch`, `stitch_actions`, `gemini`), including writes and admin actions.
   Authorization boundaries are enforced by Cloudflare Access edge auth and each
   upstream's own token scopes, RBAC or approval gate (for example GitHub PAT
   permissions and Termix approvals). Namespaces not on the allow-list fail
@@ -165,6 +165,26 @@ return Object.keys(data); // inspect the shape first, then return only the field
 ```
 
 (Use `tools.stitch_stitch_find` / the exact names returned by `describe_tool`; codemode names are `${namespace}_${toolName}`.)
+
+## Gemini Web upstream (`gemini`, streamable-http)
+
+The `gemini` upstream points at `gemini-mcp-http.service` on loopback:
+
+```json
+"gemini": {
+  "transport": "streamable-http",
+  "url": "http://127.0.0.1:8311/mcp"
+}
+```
+
+Tools (codemode names `gemini_<tool>`):
+- `gemini_list_accounts` (`readOnlyHint`), `gemini_list_models` (`readOnlyHint`)
+- `gemini_chat` (optional `account`, `timeout_seconds` default 90)
+- `gemini_deep_research_plan` (`readOnlyHint`, optional `account`, `timeout_seconds` default 90)
+- `gemini_deep_research_start` / `gemini_deep_research_status` (async job pair for 5–10m runs that would exceed QuickJS/Cloudflare timeouts)
+- `gemini_deep_research` (synchronous; direct loopback/tailnet CLI callers)
+
+Non-read `gemini` calls emit `tool_audit` with `targetId` set to `account` (when provided) and never log prompt text.
 
 ## Tests
 

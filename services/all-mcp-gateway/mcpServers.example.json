@@ -41,6 +41,10 @@
     "searxng": {
       "transport": "streamable-http",
       "url": "http://127.0.0.1:3002/mcp"
+    },
+    "gemini": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:8311/mcp"
     }
   }
 }
