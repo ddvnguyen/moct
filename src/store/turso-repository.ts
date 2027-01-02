@@ -253,6 +253,7 @@ export class TursoRepository implements Store {
     // Clear conflicts_with edges stamped by legacy confirmNew writes (the only
     // edge kept is a supersede link). Runs once, recorded in meta.
     await repo.clearLegacyMemoryConflicts();
+    await repo.migrateMemoryRecordsInjectTracking();
     // Record every applied schema version (idempotent, one meta row each).
     // FLEET_SCHEMA_SQL is CREATE TABLE IF NOT EXISTS, so opening a fleet.db
     // written by an older build applies the newer tables in place; stamping
@@ -455,6 +456,34 @@ export class TursoRepository implements Store {
           );
       }
       await db.run("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)", key, utcnowIso());
+    });
+  }
+
+  /**
+   * Additive migration for injection tracking columns (M-1353). Existing v8/v9
+   * tables gain nullable `last_injected_at` and defaulted `inject_count` via
+   * ALTER TABLE. Uses sqlite_master instead of pragma_table_info to avoid
+   * poisoning the Turso connection (see migrateMemoryRecordsV9).
+   */
+  private async migrateMemoryRecordsInjectTracking(): Promise<void> {
+    const row = (await this.conn().get(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_memory_records'",
+    )) as Record<string, unknown> | undefined;
+    const sql = typeof row?.["sql"] === "string" ? (row["sql"] as string) : "";
+    if (!sql) return;
+    const missingLastInjected = !sql.includes("last_injected_at");
+    const missingInjectCount = !sql.includes("inject_count");
+    if (!missingLastInjected && !missingInjectCount) return;
+    await this.lock("team-room", async () => {
+      const db = this.conn();
+      if (missingLastInjected) {
+        await db.exec(`ALTER TABLE team_memory_records ADD COLUMN last_injected_at TEXT`);
+      }
+      if (missingInjectCount) {
+        await db.exec(
+          `ALTER TABLE team_memory_records ADD COLUMN inject_count INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
     });
   }
 
