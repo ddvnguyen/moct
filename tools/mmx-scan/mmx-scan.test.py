@@ -425,29 +425,132 @@ print(("ok  " if ok else "FAIL"), "chart reads SIM verdict files only", got)
 import io as _io
 
 
-def sparse_rows(non_null):
+def sparse_rows(non_null, after_tok=22000):
     out = []
     for i, d in enumerate(days(14, "2026-11-01")):
         done = 2 if i < non_null else 0
         out += [grow(d, "C", 3, 1, 30000, done, 4.0 if done else 0.0),
                 grow(d, "K", 3, 1, 30000, done, 4.0 if done else 0.0)]
     for d in days(14, "2026-11-15"):
-        out += [grow(d, "C", 3, 0, 22000, 3, 6.0),
-                grow(d, "K", 3, 0, 22000, 3, 6.0)]
+        out += [grow(d, "C", 3, 0, after_tok, 3, 6.0),
+                grow(d, "K", 3, 0, after_tok, 3, 6.0)]
     return add_workspace_rows(out)
 
 
+def no_usable_rows():
+    """Every gate component has <5 non-null before-days (fixed before window)."""
+    rows = gate_rows(22000)
+    bdays = sorted({r["date"] for r in rows
+                    if r["agent"] != mod.WORKSPACE_ROW and r["date"] < "2026-11-15"})
+    sparse_days = set(bdays[4:])
+    for r in rows:
+        if r["date"] not in sparse_days:
+            continue
+        if r["agent"] == mod.WORKSPACE_ROW:
+            r["stalled_card_hours"] = None
+        else:
+            r.update(cards_in_review=None, corrected_cards=None, tokens_input=None,
+                     tokens_cache_write=None, done_cards=None, days_in_review_sum=None)
+    return rows
+
+
+# M-1372: a sparse component is skipped (like flow_liveness) and the rest judge.
 j = mod.gate_judge(sparse_rows(4), "2026-11-15", "2026-11-28")
-ok = (j["verdict"] == "pending"
-      and any("days_in_review" in r and "non-null days (< 5)" in r for r in j["reasons"]))
+ok = (j["verdict"] == "kept"
+      and "days_in_review" in j["components_skipped"]
+      and "days_in_review" not in j["components_used"]
+      and j["components"]["days_in_review"].get("skipped") is True
+      and j["components"]["days_in_review"].get("skip_reason") == "sparse")
 fail += not ok
-print(("ok  " if ok else "FAIL"), "gate: 4 non-null before-days stays pending", j["verdict"],
-      j["reasons"] if not ok else "")
+print(("ok  " if ok else "FAIL"), "gate: 4 non-null before-days sparse component skipped -> kept",
+      j["verdict"], j["reasons"] if not ok else "")
+
+j = mod.gate_judge(sparse_rows(4, after_tok=90000), "2026-11-15", "2026-11-28")
+ok = (j["verdict"] == "rejected"
+      and "days_in_review" in j["components_skipped"]
+      and any("tokens_per_card" in r for r in j["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: sparse component does not mask regression -> rejected",
+      j["verdict"], j["reasons"] if not ok else "")
 
 j = mod.gate_judge(sparse_rows(5), "2026-11-15", "2026-11-28")
-ok = not any("non-null days (< 5)" in r for r in j["reasons"])
+ok = ("days_in_review" not in j["components_skipped"]
+      and "days_in_review" in j["components_used"])
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: 5 non-null before-days clears sparse check", j["verdict"])
+
+# M-1372: no usable component -> final non-pending, non-kept verdict (never pending).
+_j_none = mod.gate_judge(no_usable_rows(), "2026-11-15", "2026-11-28")
+ok = (_j_none["verdict"] == "inconclusive"
+      and _j_none["verdict"] not in ("pending", "kept")
+      and _j_none["components_used"] == []
+      and set(_j_none["components_skipped"]) == set(mod.SIM_COMPONENTS)
+      and all(_j_none["components"][c].get("skipped") is True for c in mod.SIM_COMPONENTS)
+      and all(_j_none["components"][c].get("skip_reason") == "sparse"
+              for c in mod.SIM_COMPONENTS)
+      and any("no usable component" in r for r in _j_none["reasons"]))
+fail += not ok
+print(("ok  " if ok else "FAIL"), "gate: no usable component -> final inconclusive (not pending)",
+      _j_none["verdict"], _j_none["reasons"] if not ok else "")
+
+# M-1372: that final verdict is written and frees the live slot for sim new-attempt.
+with tempfile.TemporaryDirectory(dir=HERE) as _d:
+    _sim = os.path.join(_d, "sim")
+    os.makedirs(os.path.join(_sim, "problems"))
+    os.makedirs(os.path.join(_sim, "attempts"))
+    for _n in (1, 2):
+        with open(os.path.join(_sim, "problems", f"P-{_n}.json"), "w") as _fh:
+            json.dump({"id": f"P-{_n}", "name": "p", "status": "open",
+                       "opened_round": 1, "attempt_ids": []}, _fh)
+    _md = os.path.join(_d, "metrics")
+    os.makedirs(_md)
+    _by_day = {}
+    for _r in no_usable_rows():
+        _by_day.setdefault(_r["date"], []).append(_r)
+    for _day, _rs in _by_day.items():
+        with open(os.path.join(_md, f"{_day}.jsonl"), "w") as _fh:
+            _fh.write("".join(json.dumps(_r) + "\n" for _r in _rs))
+
+    class _SA2:
+        pass
+
+    def _mk_att(prob, comp):
+        _a = _SA2()
+        _a.sim, _a.repo, _a.sim_dir = _sim, None, "sim"
+        _a.problem, _a.round, _a.layer, _a.component = prob, 1, "L4", comp
+        _a.what, _a.rationale = "w", "r"
+        _a.predicted_metric, _a.predicted_delta = "owner_corrections_per_card", -0.1
+        _a.harness_commit = None
+        _a.agent = _a.executor = _a.model = _a.tier = None
+        _a.card = "M-1372"
+        mod.sim_attempt(_a)
+
+    _mk_att("P-1", "mmx")
+    class _G2:
+        pass
+    _ga = _G2()
+    _ga.sim, _ga.metrics, _ga.attempt, _ga.write = _sim, _md, "A-1-1", True
+    _ga.start, _ga.end, _ga.decided_by = "2026-11-15", "2026-11-28", "test"
+    _ga.rsi, _ga.no_history, _ga.plane = None, False, None
+    _buf, _errb = io.StringIO(), io.StringIO()
+    with redirect_stdout(_buf), redirect_stderr(_errb):
+        mod.gate(_ga)
+    _vpath = os.path.join(_sim, "attempts", "A-1-1.verdict.json")
+    _verdict = json.load(open(_vpath)) if os.path.exists(_vpath) else {}
+    _blocked = False
+    try:
+        _mk_att("P-2", "skill")
+    except SystemExit:
+        _blocked = True
+    _live = [f for f in os.listdir(os.path.join(_sim, "attempts"))
+             if f.startswith("A-1-") and not f.endswith(".verdict.json")]
+    ok = (not _blocked and len(_live) == 2
+          and _verdict.get("verdict") == "inconclusive"
+          and _verdict.get("verdict") not in ("pending", "kept"))
+fail += not ok
+print(("ok  " if ok else "FAIL"),
+      "gate: no-usable-component verdict frees live slot for sim new-attempt",
+      _blocked, _verdict.get("verdict"), _live if not ok else "")
 
 
 good_diff = ("diff --git a/packages/guard/x.yml b/packages/guard/x.yml\n"
@@ -1412,11 +1515,15 @@ for r in _null_rows:
     if r["kind"] == "cell":
         r["lift"] = {"sum": 0, "n": 0}
 j_null = mod.gate_judge(gate_rows(22000), "2026-11-15", "2026-11-28", rsi_rows=_null_rows)
-ok = (j_null["verdict"] == "pending" and j_null["observed_lift"] is None
-      and any("harness_lift" in r and "non-null days" in r for r in j_null["reasons"]))
+ok = (j_null["observed_lift"] is None
+      and "harness_lift" in j_null["components_skipped"]
+      and j_null["components"]["harness_lift"].get("skipped") is True
+      and j_null["components"]["harness_lift"].get("skip_reason") == "unsourced"
+      and "harness_lift" not in j_null["components_used"]
+      and j_null["verdict"] == "kept")
 fail += not ok
-print(("ok  " if ok else "FAIL"), "rsi: all-NULL lift stays pending, never 0",
-      j_null["verdict"], j_null["reasons"] if not ok else "")
+print(("ok  " if ok else "FAIL"), "rsi: all-NULL lift skipped, never 0",
+      j_null["verdict"], j_null.get("components_skipped") if not ok else "")
 
 # Mix shift: same per-cell lift, different run mix -> standardized gain 0.
 _mix_b = {("C3", "engineer", "mid"): 50, ("C4", "engineer", "mid"): 50}

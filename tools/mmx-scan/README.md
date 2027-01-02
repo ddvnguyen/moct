@@ -124,8 +124,12 @@ problem file.
   the windows cannot judge the edit yet (fewer than 10 after-cards, a before
   window under 14 days, an after window under 14 days): not a verdict, never
   written by `--write`, the edit stays live and is judged again on a later
-  round. `rejected` the moment a component is worse beyond its own band (final
-  at any round). `kept` only at ≥ 14 after-days and ≥ 10 cards, when the
+  round. A component with fewer than 5 non-null before-days is skipped
+  (`skipped: true`, `skip_reason`) since its fixed before window can never
+  grow; when no component is usable the verdict is `inconclusive` (final,
+  never `kept`) so the live slot is freed. `rejected` the moment a component
+  is worse beyond its own band (final at any round). `kept` only at ≥ 14
+  after-days and ≥ 10 cards, when the
   composite improves beyond its block-mean bootstrap noise band (contiguous
   k-day blocks matching the after window, date-aligned on one shared calendar
   across components to preserve correlation) and no component regresses beyond
