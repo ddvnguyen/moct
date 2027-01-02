@@ -1,32 +1,33 @@
 /**
- * Bearer auth for the REST surface — a direct port of backend.py:56-92.
+ * Bearer auth for the HTTP surface.
  *
- * Protected: /schema (exact + prefix), /tools*, /resources*. Open: /health and
- * /health/*. /config is deliberately NOT protected: backend.py comments that it
- * "has the same auth posture as /health", and _is_protected_path does not match
- * it. Keep that asymmetry or the settings page breaks when a token is set.
+ * Default-deny: every path is protected except health probes (/health,
+ * /health/*, and exact /team/v1/health). This ensures /schema, /tools*,
+ * /resources*, /mcp, /config*, /team/v1/*, and any future routes require
+ * authentication whenever MCP_ORCH_AUTH_TOKEN is configured.
  *
- * An empty MCP_ORCH_AUTH_TOKEN disables auth entirely (backend.py:82-83), which
- * is the backwards-compatible default.
+ * An empty MCP_ORCH_AUTH_TOKEN disables auth entirely (backwards-compatible
+ * default for local development).
  */
 import { timingSafeEqual } from "node:crypto";
 
 const HEALTH_PREFIX = "/health";
-const PROTECTED_PREFIXES = ["/tools", "/resources"] as const;
+const TEAM_HEALTH_PATH = "/team/v1/health";
 
 export const UNAUTHORIZED_ERROR = "unauthorized: missing or invalid Authorization header";
 export const UNAUTHORIZED_HINT =
   "set Authorization: Bearer <MCP_ORCH_AUTH_TOKEN> (env MCP_ORCH_AUTH_TOKEN on server)";
 
-/** backend.py:60-70. */
+/** Default-deny predicate: only health probe paths are unprotected. */
 export function isProtectedPath(path: string): boolean {
-  if (path === HEALTH_PREFIX || path.startsWith(`${HEALTH_PREFIX}/`)) return false;
-  // /schema exact or prefix; /tools* and /resources* are protected
-  if (path === "/schema" || path.startsWith("/schema/")) return true;
-  for (const prefix of PROTECTED_PREFIXES) {
-    if (path === prefix || path.startsWith(`${prefix}/`)) return true;
+  if (
+    path === HEALTH_PREFIX ||
+    path.startsWith(`${HEALTH_PREFIX}/`) ||
+    path === TEAM_HEALTH_PATH
+  ) {
+    return false;
   }
-  return false;
+  return true;
 }
 
 /** backend.py:auth_token() — trimmed, empty means "auth disabled". */
