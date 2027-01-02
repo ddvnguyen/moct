@@ -716,18 +716,28 @@ def _live_scheduler_errors():
 
     M-1369 strict nulls: a CLI failure reading the baseline issue returns an
     `unavailable` marker so snapshot_day records None rather than a partial 0.
+    M-86 `metadata.orch_baseline` is free text; unparseable text is not a CLI
+    failure and simply leaves `baseline=None` (sweep state still counts).
     """
     baseline, sweep = None, None
     try:
         m86, err = cli(["issue", "get", "01a172f2-440d-70ea-b1fd-b470b382a7bb",
                         "--output", "json"], allow_fail=True)
-        if m86 is None:
-            return {"unavailable": f"orch baseline unavailable: {(err or '').strip()[:160]}"}
-        if isinstance(m86, dict):
-            raw = (m86.get("metadata") or {}).get("orch_baseline")
-            baseline = json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
     except Exception as exc:
         return {"unavailable": f"orch baseline unavailable: {str(exc)[:160]}"}
+    if m86 is None:
+        return {"unavailable": f"orch baseline unavailable: {(err or '').strip()[:160]}"}
+    if isinstance(m86, dict):
+        meta = m86.get("metadata")
+        raw = meta.get("orch_baseline") if isinstance(meta, dict) else None
+        if isinstance(raw, dict):
+            baseline = raw
+        elif isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            baseline = parsed if isinstance(parsed, dict) else None
     try:
         with open("/mnt/workspace/bin/orch-sweep.json") as fh:
             sweep = json.load(fh)
@@ -2186,47 +2196,27 @@ def sim_problem_status(pdir, pid, prob):
     return prob.get("status", "open")
 
 
-def _sim_canary_cohort(raw):
-    """Normalize a canary cohort argument (comma list/iterable) to a sorted tuple."""
-    if raw is None:
-        return ()
-    items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split(",")
-    return tuple(sorted({str(x).strip() for x in items if str(x).strip()}))
-
-
 def sim_attempt(a):
     """Record one harness-edit attempt: `sim new-attempt --sim DIR --round N --problem P-n
-    --layer L4 --component mmx --what .. --rationale .. --predicted-metric .. --predicted-delta .. [--canary-cohort a,b]`.
+    --layer L4 --component mmx --what .. --rationale .. --predicted-metric .. --predicted-delta ..`.
 
     Adoption time is recorded here (all-agent rollout, M-571 §7). Isolation
-    (M-1369): at most ONE live edit per round. A live attempt conflicts with
-    another live attempt on the same component, or with any live attempt that
-    is workspace-wide (empty canary cohort) or overlaps its canary cohort.
-    Disjoint non-empty canary cohorts may run concurrently."""
+    (M-1369): at most ONE live edit per round (workspace-wide); a second live
+    attempt is rejected until the first is judged."""
     root = sim_root(a)
     pdir, adir = os.path.join(root, "problems"), os.path.join(root, "attempts")
     ppath = os.path.join(pdir, f"{a.problem}.json")
     if not os.path.exists(ppath):
         sys.exit(f"mmx-scan sim: unknown problem {a.problem} (no {ppath})")
-    cohort = _sim_canary_cohort(getattr(a, "canary_cohort", None))
     for f in sorted(os.listdir(adir)) if os.path.isdir(adir) else []:
         if not SIM_ATTEMPT_RE.match(f) or f.endswith(".verdict.json"):
             continue
         prev = _sim_read(os.path.join(adir, f))
         if os.path.exists(sim_verdict_path(adir, prev["id"])):
             continue
-        prev_cohort = _sim_canary_cohort(prev.get("canary_cohort"))
-        if prev.get("component") == a.component:
-            sys.exit(f"mmx-scan sim: component {a.component} already has live attempt {prev['id']}; "
-                     "judge it before adopting another")
-        overlap = bool(set(prev_cohort) & set(cohort))
-        workspace_conflict = not prev_cohort or not cohort or overlap
-        if workspace_conflict:
-            scope = f"canary {','.join(cohort)}" if cohort else "workspace-wide"
-            pscope = f"canary {','.join(prev_cohort)}" if prev_cohort else "workspace-wide"
-            sys.exit(f"mmx-scan sim: live attempt {prev['id']} ({pscope}) blocks new {scope} "
-                     f"attempt on {a.component}; only one live edit per round (or disjoint "
-                     "canary cohorts)")
+        sys.exit(f"mmx-scan sim: live attempt {prev['id']} on {prev.get('component')} blocks new "
+                 f"attempt on {a.component}; judge it before adopting another "
+                 "(one live edit per round)")
     aid = sim_next_id(pdir, adir, "attempt", a.round)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     preds = [p for p in (a.predicted_metric or "").split(",") if p] or None
@@ -2234,7 +2224,6 @@ def sim_attempt(a):
                    {"schema": SIM_SCHEMA, "id": aid, "round": a.round, "problem_id": a.problem,
                     "layer": a.layer, "component": a.component, "what": a.what,
                     "rationale": a.rationale,
-                    "canary_cohort": list(cohort),
                     "predicted": {"metric": (preds[0] if preds else None), "delta": a.predicted_delta},
                     "observed": None, "adopted_at": now, "harness_commit": a.harness_commit,
                     "provenance": {"agent": a.agent, "executor": a.executor, "model": a.model,
@@ -2364,7 +2353,7 @@ def sim_read(a):
 # dead zone keeps tiny deviations from triggering an instant rejection.
 GATE_ZERO_VAR_FLOOR_REL = 0.10
 GATE_ZERO_VAR_FLOOR_ABS = 0.01
-GATE_Z_CAP = 1e6
+GATE_Z_CAP = 3.0
 
 # Two-sided 95% t critical values (df 1..30; Cornish-Fisher above 30).
 _T_CRIT_95 = {
@@ -2473,27 +2462,62 @@ def gate_bootstrap_band(before_vals, k=1, iters=2000, seed=7):
 def gate_paired_band(series, k=1, iters=2000, seed=7):
     """Composite noise band from paired contiguous k-day block resamples.
 
-    series: [(before_vals, direction, component_band), ...] for components_used.
-    The same circular block starts drive every component each iteration, so
-    cross-component correlation is preserved (perfectly correlated components
-    recover the mean component band; independent components get a narrower
-    composite band). Each component's draws are rescaled to its calibrated
+    series entries are `(before_dates, before_vals, direction, component_band)`
+    (or legacy `(before_vals, direction, component_band)` where positions are
+    the calendar). Each series carries its own observation dates; draws are
+    aligned on ONE shared calendar (the dates observed by every component), so
+    independently missing days never shift later pairs. The same circular block
+    starts drive every component each iteration, preserving cross-component
+    correlation. Each component's draws are rescaled to its calibrated
     `gate_bootstrap_band`.
     """
     import random
     preps = []
-    for before, direction, band in series:
-        xs = [x for x in before
-              if x is not None and isinstance(x, (int, float)) and not isinstance(x, bool)
-              and math.isfinite(x)]
-        n = len(xs)
-        if n < 3 or band is None:
+    for item in series:
+        dates = direction = band = None
+        before = None
+        if isinstance(item, dict):
+            dates = item.get("before_dates", item.get("dates"))
+            before = item.get("before", item.get("values"))
+            direction = item.get("direction", "lower")
+            band = item.get("band")
+        elif len(item) == 4:
+            dates, before, direction, band = item
+        elif len(item) == 3:
+            before, direction, band = item
+        if before is None or band is None:
             continue
-        mu = statistics.fmean(xs)
-        sd = statistics.pstdev(xs)
-        b = max(1, min(int(k), max(1, n // 2)))
-        q, r = divmod(int(k), b)
-        ext = list(xs) + list(xs)
+        vals = []
+        dts = []
+        raw = list(before)
+        raw_dates = list(dates) if dates is not None else list(range(len(raw)))
+        for i, x in enumerate(raw):
+            if x is None or isinstance(x, bool) or not isinstance(x, (int, float)) \
+                    or not math.isfinite(x):
+                continue
+            if i >= len(raw_dates):
+                continue
+            vals.append(float(x))
+            dts.append(raw_dates[i])
+        if len(vals) < 3:
+            continue
+        preps.append({"by_date": dict(zip(dts, vals)), "dates": set(dts),
+                      "direction": direction, "band": float(band)})
+    if not preps:
+        return None
+    shared = set.intersection(*(p["dates"] for p in preps))
+    calendar = sorted(shared)
+    if len(calendar) < 3:
+        return None
+    n = len(calendar)
+    k_int = max(1, int(k or 1))
+    b = max(1, min(k_int, max(1, n // 2)))
+    q, r = divmod(k_int, b)
+    for prep in preps:
+        xs = [prep["by_date"][d] for d in calendar]
+        prep["mu"] = statistics.fmean(xs)
+        prep["sd"] = statistics.pstdev(xs)
+        ext = xs + xs
         pref = [0.0]
         for v in ext:
             pref.append(pref[-1] + v)
@@ -2501,29 +2525,23 @@ def gate_paired_band(series, k=1, iters=2000, seed=7):
         def _sums(length):
             return [pref[s + length] - pref[s] for s in range(n)]
 
-        full_sums = _sums(b)
-        rem_sums = _sums(r) if r else None
-        preps.append({"n": n, "mu": mu, "sd": sd, "q": q, "r": r,
-                      "full": full_sums, "rem": rem_sums,
-                      "direction": direction, "band": float(band)})
-    if not preps:
-        return None
-    max_chunks = max(p["q"] + (1 if p["r"] else 0) for p in preps)
+        prep["full"] = _sums(b)
+        prep["rem"] = _sums(r) if r else None
+    max_chunks = q + (1 if r else 0)
     rnd = random.Random(seed)
     draws = [[] for _ in preps]
     for _ in range(max(1, int(iters))):
         us = [rnd.random() for _ in range(max_chunks)]
         for idx, prep in enumerate(preps):
-            n = prep["n"]
             total = 0.0
-            for c in range(prep["q"]):
+            for c in range(q):
                 st = min(n - 1, int(us[c] * n))
                 total += prep["full"][st]
-            if prep["r"]:
-                st = min(n - 1, int(us[prep["q"]] * n))
+            if r:
+                st = min(n - 1, int(us[q] * n))
                 total += prep["rem"][st]
             if prep["sd"] > 0:
-                draws[idx].append((total / k - prep["mu"]) / prep["sd"])
+                draws[idx].append((total / k_int - prep["mu"]) / prep["sd"])
             else:
                 draws[idx].append(0.0)
     scaled = []
@@ -2540,20 +2558,38 @@ def gate_paired_band(series, k=1, iters=2000, seed=7):
     return comp_draws[int(0.95 * (len(comp_draws) - 1))]
 
 
-def gate_series(rows, metric, start, end):
-    """Daily pooled values of `metric` for the before window (14 days pre-start)
-    and the after window (start..end). Days with no denominator are skipped."""
+def gate_dated_series(rows, metric, start, end):
+    """Daily pooled values of `metric` with their observation dates for the
+    before/after windows. Days with no valid denominator are skipped."""
     s = datetime.fromisoformat(start).date()
     b0 = (s - timedelta(days=14)).isoformat()
     per_day = defaultdict(list)
     for r in metric_rows(rows, metric):
         per_day[r["date"]].append(r)
+
     def val(day_rows):
         return pooled(day_rows, metric)
-    before = [val(per_day[d]) for d in sorted(per_day) if b0 <= d < start]
-    after = ([val(per_day[d]) for d in sorted(per_day) if start <= d <= end]
-             if end else [val(per_day[d]) for d in sorted(per_day) if d >= start])
-    return [x for x in before if x is not None], ([x for x in after if x is not None])
+
+    before, before_dates, after, after_dates = [], [], [], []
+    for d in sorted(per_day):
+        v = val(per_day[d])
+        if v is None:
+            continue
+        if b0 <= d < start:
+            before.append(v)
+            before_dates.append(d)
+        elif d >= start and (not end or d <= end):
+            after.append(v)
+            after_dates.append(d)
+    return {"before": before, "after": after,
+            "before_dates": before_dates, "after_dates": after_dates}
+
+
+def gate_series(rows, metric, start, end):
+    """Daily pooled values of `metric` for the before window (14 days pre-start)
+    and the after window (start..end). Days with no denominator are skipped."""
+    s = gate_dated_series(rows, metric, start, end)
+    return s["before"], s["after"]
 
 
 # M-1369: legacy per-agent metrics carry no tier/role column in old snapshots;
@@ -2658,11 +2694,12 @@ def legacy_stratified_series(rows, metric, start, end, rsi_rows):
                     for st in strata if before_den[st] > 0}
     known = [st for st in strat_before if weights.get(st, 0) > 0]
     if not known:
-        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
                 "stratified_by": dim, "strata": {}, "before_mean": None}
     total_w = sum(weights[st] for st in known)
     before_mean = sum(weights[st] * strat_before[st] for st in known) / total_w
-    bvals, avals = [], []
+    bvals, avals, bdates, adates = [], [], [], []
     for d in sorted(day_cells):
         present = {}
         for st, (nv, dv) in day_cells[d].items():
@@ -2678,9 +2715,12 @@ def legacy_stratified_series(rows, metric, start, end, rsi_rows):
         val = before_mean + dev
         if d < start:
             bvals.append(val)
+            bdates.append(d)
         else:
             avals.append(val)
-    return {"before": bvals, "after": avals, "before_days": len(bvals),
+            adates.append(d)
+    return {"before": bvals, "after": avals, "before_dates": bdates, "after_dates": adates,
+            "before_days": len(bvals),
             "after_points": len(avals), "stratified_by": dim,
             "strata": {st: weights[st] / total_w for st in known},
             "before_mean": before_mean}
@@ -2725,9 +2765,12 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
         if use_rsi and comp in LEGACY_STRATIFIED_COMPONENTS:
             series = legacy_stratified_series(rows, metric, start, end, rsi_rows)
             before, after = series["before"], series["after"]
+            before_dates, after_dates = series["before_dates"], series["after_dates"]
             strat = {"stratified_by": series["stratified_by"], "strata": series["strata"]}
         else:
-            before, after = gate_series(rows, metric, start, end)
+            series = gate_dated_series(rows, metric, start, end)
+            before, after = series["before"], series["after"]
+            before_dates, after_dates = series["before_dates"], series["after_dates"]
         # M-1343: pre-M-1340 rows are unmeasured for flow_liveness. The before
         # window of an edit never grows, so below GATE_MIN_BEFORE_DAYS skip the
         # component instead of leaving the verdict pending forever. M-1369:
@@ -2755,8 +2798,9 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
         if comp == "flow_liveness":
             comp_rows[comp]["workspace_guard"] = True
         wobble[comp] = band
-        details[comp] = {"before": before, "after": after, "after_mean": after_val,
-                         "direction": "lower"}
+        details[comp] = {"before": before, "after": after,
+                         "before_dates": before_dates, "after_dates": after_dates,
+                         "after_mean": after_val, "direction": "lower"}
     rsi_info, observed_lift, consts = None, None, None
     if use_rsi:
         consts = rsi_gate_constants(rsi_rows, start, end)
@@ -2790,8 +2834,10 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
                                "after_mean": after_val, "z": z, "band": band, "gain": gain,
                                "coverage": series["coverage"]}
             wobble[comp] = band
-            details[comp] = {"before": before, "after": after, "after_mean": after_val,
-                             "direction": spec["direction"]}
+            details[comp] = {"before": before, "after": after,
+                             "before_dates": series["before_dates"],
+                             "after_dates": series["after_dates"],
+                             "after_mean": after_val, "direction": spec["direction"]}
         rsi_info = dict(consts, skipped_components=list(skipped_rsi_components))
         hl = comp_rows.get("harness_lift", {})
         if hl.get("before_mean") is not None and hl.get("after_mean") is not None:
@@ -2802,7 +2848,8 @@ def gate_judge(rows, start, end=None, components=SIM_COMPONENTS, iters=2000, see
     if components_used:
         k_after = max((len(details[c]["after"]) for c in components_used if c in details), default=1)
         comp_band = gate_paired_band(
-            [(details[c]["before"], details[c].get("direction", "lower"), wobble.get(c))
+            [(details[c].get("before_dates"), details[c]["before"],
+              details[c].get("direction", "lower"), wobble.get(c))
              for c in components_used if c in details],
             k=max(1, k_after), iters=iters, seed=seed)
     else:
@@ -3300,7 +3347,8 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         weights[k] = weights.get(k, 0) + w
         total += w
     if total <= 0:
-        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
                 "coverage": 0.0, "before_weight": 0, "before_mean": None}
     csum, cn = defaultdict(float), defaultdict(float)
     for r in before:
@@ -3314,7 +3362,8 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
         cn[k] += a
     cell_mean = {k: csum[k] / cn[k] for k in csum if cn[k] > 0}
     if not cell_mean:
-        return {"before": [], "after": [], "before_days": 0, "after_points": 0,
+        return {"before": [], "after": [], "before_dates": [], "after_dates": [],
+                "before_days": 0, "after_points": 0,
                 "coverage": 0.0, "before_weight": total, "before_mean": None}
     known_w = sum(weights[k] for k in cell_mean)
     before_mean = sum(weights[k] * cell_mean[k] for k in cell_mean) / known_w
@@ -3334,18 +3383,24 @@ def rsi_standardized_series(rsi_rows, start, end, field, window_days=RSI_BEFORE_
             den += w
         return (before_mean + num / den) if den > 0 else None
 
-    bvals, avals = [], []
+    bvals, avals, bdates, adates = [], [], [], []
     for day in sorted(by_day):
         v = day_value(by_day[day])
         if v is None:
             continue
-        (bvals if day < start else avals).append(v)
+        if day < start:
+            bvals.append(v)
+            bdates.append(day)
+        else:
+            avals.append(v)
+            adates.append(day)
     after_cells = {rsi_cell_key(r) for r in after
                    if rsi_metric_value(r.get(field)) is not None
                    and weights.get(rsi_cell_key(r), 0) > 0
                    and rsi_cell_key(r) in cell_mean}
     cov = sum(weights[k] for k in after_cells) / total
-    return {"before": bvals, "after": avals, "before_days": len(bvals),
+    return {"before": bvals, "after": avals, "before_dates": bdates, "after_dates": adates,
+            "before_days": len(bvals),
             "after_points": len(avals), "coverage": cov, "before_weight": total,
             "before_mean": before_mean}
 
@@ -4250,7 +4305,7 @@ def rounds_arm(a):
             "--at", f"{nxt}T01:00:00Z",
             "--instruction",
             f"MMX round {a.round_no + 1}: run mmx-scan sim read, propose 1 live "
-            f"edit (or disjoint canary cohorts), then arm round {a.round_no + 2} "
+            f"edit, then arm round {a.round_no + 2} "
             "with mmx-scan rounds arm"]
     if a.issue:
         p = subprocess.run([CLI] + argv, capture_output=True, text=True)
@@ -4407,9 +4462,6 @@ def main():
     m.add_argument("--problem", help="new-attempt: problem id (P-n)")
     m.add_argument("--layer", help="new-attempt: harness layer L0-L5")
     m.add_argument("--component", help="new-attempt: component (one live edit max)")
-    m.add_argument("--canary-cohort", default="",
-                   help="new-attempt: comma-separated agents this edit is scoped to (empty = workspace-wide; "
-                        "disjoint canary cohorts may run concurrently)")
     m.add_argument("--what", help="new-attempt: what changed")
     m.add_argument("--rationale", help="new-attempt: why this helps")
     m.add_argument("--predicted-metric", default="", help="new-attempt: predicted metric (comma list)")

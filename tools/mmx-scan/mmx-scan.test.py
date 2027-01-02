@@ -342,7 +342,8 @@ with redirect_stdout(buf):
 toks = _shlex.split(buf.getvalue().strip().splitlines()[0])
 _instr = toks[toks.index("--instruction") + 1]
 ok = (_instr.startswith("MMX round 2:")
-      and "1 live edit" in _instr and "disjoint canary" in _instr
+      and "1 live edit" in _instr and "disjoint canary" not in _instr
+      and "canary cohort" not in _instr
       and "at most 3" not in _instr
       and toks[toks.index("--at") + 1] == "2026-11-29T01:00:00Z"
       and toks[toks.index("--agent-id") + 1] == mod.ROUND_AGENT
@@ -1980,7 +1981,8 @@ _z_cap = mod.gate_z([0.0, 0.0, 0.0], 1e12)
 ok = (_z_same == 0.0 and _z_tiny == 0.0
       and _z_up is not None and math.isfinite(_z_up) and _z_up > 0
       and _z_dn is not None and math.isfinite(_z_dn) and _z_dn < 0
-      and _z_cap is not None and math.isfinite(_z_cap) and 0 < _z_cap <= mod.GATE_Z_CAP
+      and _z_cap is not None and math.isfinite(_z_cap)
+      and mod.GATE_Z_CAP == 3.0 and _z_cap == 3.0
       and mod.gate_z([5.0, 5.0, 5.0], float("inf")) is None)
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate_z: zero-variance finite dead zone + capped signal",
@@ -2008,9 +2010,13 @@ print(("ok  " if ok else "FAIL"), "gate: zero-variance baseline never deadlocks 
       _j_flat["verdict"], _j_flat.get("reasons") if not ok else "")
 
 _j_flat_win = mod.gate_judge(_flat_rows(10000), "2026-11-15", "2026-11-28")
+_flat_z = _j_flat_win["components"]["tokens_per_card"]["z"]
+_flat_comp = _j_flat_win["composite_gain"]
 ok = (_j_flat_win["verdict"] == "kept"
-      and _j_flat_win["components"]["tokens_per_card"]["z"] is not None
-      and math.isfinite(_j_flat_win["components"]["tokens_per_card"]["z"]))
+      and _flat_z is not None and math.isfinite(_flat_z)
+      and abs(_flat_z) <= mod.GATE_Z_CAP <= 3.0
+      and _flat_comp is not None and math.isfinite(_flat_comp)
+      and abs(_flat_comp) <= mod.GATE_Z_CAP)
 fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: real shift on zero-variance baseline is kept",
       _j_flat_win["verdict"], _j_flat_win.get("reasons") if not ok else "")
@@ -2055,11 +2061,21 @@ _paired_same = mod.gate_paired_band([(_pair_xs, "lower", 2.0), (_pair_xs, "lower
 _pair_y = [1.0, 4.0, 2.0, 3.0, 1.0, 2.0, 4.0, 1.0, 3.0, 2.0, 1.0, 4.0, 2.0, 3.0]
 _paired_ind = mod.gate_paired_band([(_pair_xs, "lower", 2.0), (_pair_y, "lower", 2.0)],
                                    k=7, iters=600, seed=7)
+_pair_dates = [f"2026-11-{i:02d}" for i in range(1, 15)]
+_paired_dated = mod.gate_paired_band(
+    [(_pair_dates, _pair_xs, "lower", 2.0), (_pair_dates, _pair_xs, "lower", 2.0)],
+    k=7, iters=600, seed=7)
+_paired_gap = mod.gate_paired_band(
+    [(_pair_dates, _pair_xs, "lower", 2.0),
+     (_pair_dates[1:], _pair_xs[1:], "lower", 2.0)],
+    k=7, iters=600, seed=7)
 ok = (abs(_paired_same - 2.0) < 1e-9 and _paired_ind is not None
-      and _paired_ind < _paired_same - 0.1)
+      and _paired_ind < _paired_same - 0.1
+      and abs(_paired_dated - 2.0) < 1e-9
+      and abs(_paired_gap - _paired_dated) < 1e-9)
 fail += not ok
-print(("ok  " if ok else "FAIL"), "gate_paired_band: paired resamples preserve correlation",
-      _paired_same, _paired_ind if not ok else "")
+print(("ok  " if ok else "FAIL"), "gate_paired_band: paired resamples preserve correlation, date-aligned across gaps",
+      _paired_same, _paired_ind, _paired_dated, _paired_gap if not ok else "")
 
 # Strict nulls: usage_tokens returns None on CLI/API failure; snapshot_day stores
 # None for token + all flow collectors; pooled excludes explicit None rows and
@@ -2075,6 +2091,28 @@ ok = (all(_ut.get(k) is None for k in mod.USAGE_TOKEN_KEYS)
 fail += not ok
 print(("ok  " if ok else "FAIL"), "strict nulls: usage_tokens/scheduler CLI failure -> None/unavailable",
       _ut, _sched_out if not ok else "")
+
+# M-86 baseline metadata is free text: an unparseable value means baseline=None,
+# not unavailable (only a failed CLI call is unavailable).
+_had_mod_open = hasattr(mod, "open")
+_orig_mod_open = getattr(mod, "open", None)
+try:
+    mod.cli = lambda args, allow_fail=False: (
+        {"metadata": {"orch_baseline": "free-text scheduler notes, not JSON"}}, "")
+    mod.open = lambda path, *a, **k: io.StringIO(
+        json.dumps({"escalation_target": "3e67fb09-e6c5-49c3-9e63-14c3b2f14a32"}))
+    _sched_text = mod._live_scheduler_errors()
+finally:
+    mod.cli = _orig_cli
+    if _had_mod_open:
+        mod.open = _orig_mod_open
+    else:
+        delattr(mod, "open")
+ok = (isinstance(_sched_text, dict) and _sched_text.get("count") == 0
+      and "unavailable" not in _sched_text)
+fail += not ok
+print(("ok  " if ok else "FAIL"), "strict nulls: free-text orch_baseline stays readable (baseline=None)",
+      _sched_text if not ok else "")
 
 _pool_rows = [
     {"agent": "C", "date": "d1", "cards_in_review": 10, "corrected_cards": 2},
@@ -2256,8 +2294,9 @@ fail += not ok
 print(("ok  " if ok else "FAIL"), "gate: no RSI rollups keeps legacy pooled path",
       _j_legacy["components"]["owner_corrections_per_card"].get("stratified_by") if not ok else "")
 
-# Single-edit isolation: a workspace-wide live attempt blocks another workspace-wide
-# attempt; disjoint canary cohorts may run concurrently; overlapping ones do not.
+# Single-edit isolation: any second live (unjudged) attempt is rejected, even on
+# another component or with a legacy canary_cohort attribute; once judged, the
+# next round's attempt is accepted. Canary-scoped judging is out of scope.
 with tempfile.TemporaryDirectory(dir=HERE) as _d:
     _sim = os.path.join(_d, "sim")
     os.makedirs(os.path.join(_sim, "problems"))
@@ -2270,7 +2309,7 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
     class _SA:
         pass
 
-    def _mk_att(prob, comp, cohort=""):
+    def _mk_att(prob, comp):
         _a = _SA()
         _a.sim, _a.repo, _a.sim_dir = _sim, None, "sim"
         _a.problem, _a.round, _a.layer, _a.component = prob, 1, "L4", comp
@@ -2279,59 +2318,25 @@ with tempfile.TemporaryDirectory(dir=HERE) as _d:
         _a.harness_commit = None
         _a.agent = _a.executor = _a.model = _a.tier = None
         _a.card = "M-1369"
-        _a.canary_cohort = cohort
+        _a.canary_cohort = "a1"  # dropped option: must be ignored, never stored
         mod.sim_attempt(_a)
 
-    _mk_att("P-1", "mmx", "")  # workspace-wide live edit
-    try:
-        _mk_att("P-2", "skill", "")  # second workspace-wide live edit rejected
-        _blocked_ws = False
-    except SystemExit:
-        _blocked_ws = True
-    try:
-        _mk_att("P-2", "skill", "a1")  # overlapping canary rejected by workspace-wide edit
-        _blocked_canary = False
-    except SystemExit:
-        _blocked_canary = True
-
-with tempfile.TemporaryDirectory(dir=HERE) as _d:
-    _sim = os.path.join(_d, "sim")
-    os.makedirs(os.path.join(_sim, "problems"))
-    os.makedirs(os.path.join(_sim, "attempts"))
-    for _n in (1, 2, 3, 4):
-        with open(os.path.join(_sim, "problems", f"P-{_n}.json"), "w") as _fh:
-            json.dump({"id": f"P-{_n}", "name": "p", "status": "open", "opened_round": 1,
-                       "attempt_ids": []}, _fh)
-
-    class _SA2:
-        pass
-
-    def _mk_att2(prob, comp, cohort=""):
-        _a = _SA2()
-        _a.sim, _a.repo, _a.sim_dir = _sim, None, "sim"
-        _a.problem, _a.round, _a.layer, _a.component = prob, 1, "L4", comp
-        _a.what, _a.rationale = "w", "r"
-        _a.predicted_metric, _a.predicted_delta = "owner_corrections_per_card", -0.1
-        _a.harness_commit = None
-        _a.agent = _a.executor = _a.model = _a.tier = None
-        _a.card = "M-1369"
-        _a.canary_cohort = cohort
-        mod.sim_attempt(_a)
-
-    _mk_att2("P-1", "mmx", "a1")
-    _mk_att2("P-2", "skill", "a2")
+    _mk_att("P-1", "mmx")
     _stored = json.load(open(os.path.join(_sim, "attempts", "A-1-1.json")))
     try:
-        _mk_att2("P-3", "other", "a1")  # overlapping canary cohort rejected
-        _blocked_overlap = False
+        _mk_att("P-2", "skill")  # second live attempt rejected regardless of component/cohort
+        _blocked = False
     except SystemExit:
-        _blocked_overlap = True
-
-ok = (_blocked_ws and _blocked_canary and _blocked_overlap
-      and _stored.get("canary_cohort") == ["a1"])
+        _blocked = True
+    with open(os.path.join(_sim, "attempts", "A-1-1.verdict.json"), "w") as _fh:
+        json.dump({"attempt_id": "A-1-1", "verdict": "kept"}, _fh)
+    _mk_att("P-2", "skill")  # judged attempt no longer blocks the next round
+    _live = [f for f in os.listdir(os.path.join(_sim, "attempts"))
+             if f.startswith("A-1-") and not f.endswith(".verdict.json")]
+    ok = (_blocked and len(_live) == 2 and "canary_cohort" not in _stored)
 fail += not ok
-print(("ok  " if ok else "FAIL"), "sim: workspace-wide conflict rejected; disjoint canary cohorts allowed",
-      _blocked_ws, _blocked_canary, _blocked_overlap, _stored.get("canary_cohort") if not ok else "")
+print(("ok  " if ok else "FAIL"), "sim: second live attempt rejected (single edit per round)",
+      _blocked, _live if not ok else "")
 
 
 sys.exit(1 if fail else 0)
